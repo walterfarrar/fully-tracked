@@ -29,12 +29,12 @@ private actor CameraSnapshots {
     private struct Metadata: Decodable { var version: Int; var count: Int; var build: String; var brands: [String] }
     private struct SavedIndex: Codable { var savedAt: Date; var metadata: Data; var index: Data }
 
-    func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
+    func cameras(in bounds: CameraBounds, refresh: Bool = false) async throws -> CameraLoad {
         var points: [MappedCamera] = []
         var oldest = Date()
         for country in ["us", "ca"] {
             let all: [MappedCamera]
-            if let cached = cache[country], Date().timeIntervalSince(cached.checkedAt) < 3600 {
+            if !refresh, let cached = cache[country], Date().timeIntervalSince(cached.checkedAt) < 3600 {
                 all = cached.points; oldest = min(oldest, cached.savedAt)
             }
             else {
@@ -177,9 +177,9 @@ enum PrivacyRouting {
         struct Center: Decodable { var lat: Double; var lon: Double }
     }
 
-    static func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
+    static func cameras(in bounds: CameraBounds, refresh: Bool = false) async throws -> CameraLoad {
         if bounds.west >= -180, bounds.east <= -50, bounds.south >= 15, bounds.north <= 84 {
-            return try await CameraSnapshots.shared.cameras(in: bounds)
+            return try await CameraSnapshots.shared.cameras(in: bounds, refresh: refresh)
         }
         var request = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
         request.httpMethod = "POST"
@@ -391,7 +391,7 @@ final class PrivacyMapModel: ObservableObject {
             defer { if cameraToken == token { cameraLoading = false } }
             cameraStatus = "Loading mapped cameras…"
             do {
-                let result = try await PrivacyRouting.cameras(in: CameraBounds(points: [point], padding: radius * 1.25))
+                let result = try await PrivacyRouting.cameras(in: CameraBounds(points: [point], padding: radius * 1.25), refresh: force)
                 try Task.checkCancellation()
                 nearbyCameras = result.points; nearbyCenter = point; nearbyRadius = radiusMiles; nearbyAt = Date(); nearbySource = result.source
                 cameras = result.points.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
