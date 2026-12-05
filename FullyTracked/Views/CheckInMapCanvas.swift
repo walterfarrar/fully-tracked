@@ -29,6 +29,7 @@ struct CheckInMapCanvas: View {
             UserAnnotation()
             CheckInCellContent(cells: cells)
             if privacy.showCameras {
+                CameraAimContent(cones: privacy.cameraAimCones)
                 CameraMarkerContent(cameras: privacy.cameras)
             }
             DriveRouteContent(route: privacy.activeRoute, points: privacy.points) { handle, position in
@@ -37,7 +38,12 @@ struct CheckInMapCanvas: View {
         }
         .coordinateSpace(name: "privacyRouteMap")
         .mapStyle(.standard)
-        .onMapCameraChange(frequency: .continuous) { latestRegion = $0.region }
+        .onMapCameraChange(frequency: .continuous) {
+            latestRegion = $0.region
+            privacy.updateCameraAim(in: $0.region)
+        }
+        .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
+        .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
         // MapPolygon is MapContent, not a View: recognize taps on the Map and
         // resolve the occupied cell from the geographic coordinate instead.
         .simultaneousGesture(
@@ -47,6 +53,10 @@ struct CheckInMapCanvas: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 12).onChanged { _ in stopFollowing() }
         )
+    }
+
+    private func refreshCameraAim() {
+        if let latestRegion { privacy.updateCameraAim(in: latestRegion) }
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
@@ -67,6 +77,18 @@ struct CheckInMapCanvas: View {
         guard follow, let latestRegion else { return }
         follow = false
         camera = .region(latestRegion)
+    }
+}
+
+private struct CameraAimContent: MapContent {
+    var cones: [CameraAimCone]
+
+    var body: some MapContent {
+        ForEach(cones) { cone in
+            MapPolygon(coordinates: cone.coordinates)
+                .foregroundStyle(.orange.opacity(0.25))
+                .stroke(.orange.opacity(0.65), lineWidth: 1)
+        }
     }
 }
 

@@ -328,12 +328,19 @@ final class PrivacyMapModel: ObservableObject {
     @Published var to = ""
     @Published var options = DriveOptions()
     @Published var showCameras = true
+    @Published var showCameraAim = true
+    @Published private(set) var cameraAimCones: [CameraAimCone] = []
+    @Published private(set) var cameraAimStatus = "Cones show approximate mapped aim. Actual visibility varies."
     @Published var radiusMiles = 5
     var points: [DrivePoint] = []
     private var cameraTask: Task<Void, Never>?
     private var cameraLoading = false
     private var cameraToken = UUID()
     private var routeTask: Task<Void, Never>?
+    private var cameraAimTask: Task<Void, Never>?
+    private var cameraAimKey = ""
+    private var cameraAimAt = Date.distantPast
+    private var cameraAimRegion: MKCoordinateRegion?
     private var nearbyKey = ""
     private var nearbyAt = Date.distantPast
     private var nearbyCenter: DrivePoint?
@@ -369,7 +376,44 @@ final class PrivacyMapModel: ObservableObject {
         invalidate()
     }
 
+    func updateCameraAim(in region: MKCoordinateRegion, refresh: Bool = false) {
+        cameraAimRegion = region
+        guard showCameras, showCameraAim else {
+            cameraAimTask?.cancel(); cameraAimCones = []; cameraAimKey = ""
+            return
+        }
+        // At wider zoom these small geographic cones are not legible. Fetch
+        // direction details only for a bounded, street-level view.
+        guard region.span.latitudeDelta <= 0.2, region.span.longitudeDelta <= 0.3 else {
+            cameraAimTask?.cancel(); cameraAimCones = []; cameraAimKey = ""
+            cameraAimStatus = "Zoom in to see mapped camera aim."
+            return
+        }
+        let key = CameraAimTiles.coverageKey(in: region)
+        guard refresh || key != cameraAimKey || Date().timeIntervalSince(cameraAimAt) >= 3600 else { return }
+        cameraAimKey = key; cameraAimAt = Date(); cameraAimTask?.cancel()
+        cameraAimTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+                let corners = [
+                    DrivePoint(lat: region.center.latitude - region.span.latitudeDelta / 2, lon: region.center.longitude - region.span.longitudeDelta / 2),
+                    DrivePoint(lat: region.center.latitude + region.span.latitudeDelta / 2, lon: region.center.longitude + region.span.longitudeDelta / 2),
+                ]
+                let bounds = try CameraBounds(points: corners, padding: 0)
+                let aims = try await CameraAimTiles.shared.load(bounds: bounds, refresh: refresh)
+                try Task.checkCancellation()
+                cameraAimCones = aims.flatMap(CameraAimCone.make)
+                cameraAimStatus = "Cones show approximate mapped aim. Actual visibility varies."
+            } catch {
+                guard !Task.isCancelled else { return }
+                cameraAimCones = []; cameraAimKey = ""
+                cameraAimStatus = "Camera aim details unavailable. Camera locations and routing still work."
+            }
+        }
+    }
+
     func nearby(_ point: DrivePoint?, force: Bool = false) {
+        if force, let cameraAimRegion { updateCameraAim(in: cameraAimRegion, refresh: true) }
         guard showCameras else { cameraTask?.cancel(); cameras = []; cameraStatus = "Cameras hidden"; return }
         guard let point else { cameraStatus = "Allow location to find nearby cameras."; return }
         guard force || !cameraLoading else { return }

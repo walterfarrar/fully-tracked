@@ -33,6 +33,8 @@ targets:
         excludes:
           - Info.plist
           - FullyTracked.entitlements
+      - path: public/camera-directions.js
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fullyversed.fullytracked

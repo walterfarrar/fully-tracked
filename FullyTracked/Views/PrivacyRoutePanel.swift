@@ -24,6 +24,7 @@ struct PrivacyRoutePanel: View {
                 Section("Nearby cameras") {
                     Toggle("Show mapped ALPR cameras", isOn: $model.showCameras)
                         .onChange(of: model.showCameras) { _, _ in model.nearby(current, force: true) }
+                    Toggle("Show camera aim cones", isOn: $model.showCameraAim)
                     Picker("Radius", selection: $model.radiusMiles) {
                         Text("2 miles").tag(2)
                         Text("5 miles").tag(5)
@@ -32,6 +33,8 @@ struct PrivacyRoutePanel: View {
                     .onChange(of: model.radiusMiles) { _, _ in model.nearby(current, force: true) }
                     Text(model.cameraStatus).font(.footnote)
                     Button("Refresh cameras") { model.nearby(current, force: true) }
+                    Text("Cones illustrate mapped headings using an approximate 150 ft reach and 50° spread. Unknown headings keep a camera marker. Actual visibility varies. Direction details load for the viewed area and are saved on this phone.")
+                        .font(.footnote)
                 }
                 Section("Plan a drive") {
                     TextField("From", text: Binding(get: { model.from }, set: model.editFrom))

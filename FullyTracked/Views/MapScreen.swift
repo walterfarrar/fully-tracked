@@ -113,6 +113,9 @@ private struct LiveCheckInMap: View {
                 cellToClear = cell
             }
             routeSummary
+            if privacy.showCameras && privacy.showCameraAim {
+                Text(privacy.cameraAimStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
             checkInStatus
             WeatherAttributionView()
         }
