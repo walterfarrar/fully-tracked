@@ -69,7 +69,7 @@ private struct LiveCheckInMap: View {
             } message: {
                 Text("These check-ins are removed from the journal.")
             }
-            .sheet(isPresented: $showRoutes) {
+            .sheet(isPresented: $showRoutes, onDismiss: fitActiveRoute) {
                 PrivacyRoutePanel(model: privacy, current: currentDrivePoint)
             }
             .onChange(of: privacy.activeRoute?.id) { _, _ in fitActiveRoute() }

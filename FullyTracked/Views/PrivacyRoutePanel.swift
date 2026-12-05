@@ -6,6 +6,11 @@ struct PrivacyRoutePanel: View {
     @ObservedObject var model: PrivacyMapModel
     var current: DrivePoint?
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedAddress: AddressField?
+
+    private enum AddressField: Hashable {
+        case from, to
+    }
 
     var body: some View {
         NavigationStack {
@@ -23,20 +28,30 @@ struct PrivacyRoutePanel: View {
                     Button("Refresh cameras") { model.nearby(current, force: true) }
                 }
                 Section("Plan a drive") {
-                    TextField("From", text: Binding(get: { model.from }, set: { model.from = $0; model.invalidate(clearPoints: true) }))
+                    TextField("From", text: Binding(get: { model.from }, set: model.editFrom))
+                        .focused($focusedAddress, equals: .from)
                         .textInputAutocapitalization(.words)
-                    Button("Use my location") { model.from = "Current location"; model.invalidate(clearPoints: true) }
-                    TextField("Destination address", text: Binding(get: { model.to }, set: { model.to = $0; model.invalidate(clearPoints: true) }))
+                        .autocorrectionDisabled()
+                    Button("Use my location") {
+                        focusedAddress = nil
+                        model.editFrom("Current location")
+                    }
+                    TextField("Destination address", text: Binding(get: { model.to }, set: model.editTo))
+                        .focused($focusedAddress, equals: .to)
                         .textInputAutocapitalization(.words)
-                    Toggle("Avoid known cameras", isOn: $model.options.avoidCameras)
-                        .onChange(of: model.options.avoidCameras) { _, _ in model.invalidate() }
-                    Toggle("Avoid toll roads", isOn: $model.options.avoidTolls)
-                        .onChange(of: model.options.avoidTolls) { _, _ in model.invalidate() }
-                    Toggle("Avoid dirt roads", isOn: $model.options.avoidDirt)
-                        .onChange(of: model.options.avoidDirt) { _, _ in model.invalidate() }
-                    Button(model.busy ? "Finding route…" : "Find route") { model.find(current: current) }
+                        .autocorrectionDisabled()
+                    Toggle("Avoid known cameras", isOn: optionBinding(\.avoidCameras))
+                    Toggle("Avoid toll roads", isOn: optionBinding(\.avoidTolls))
+                    Toggle("Avoid dirt roads", isOn: optionBinding(\.avoidDirt))
+                    Button(model.busy ? "Finding route…" : "Find route") {
+                        focusedAddress = nil
+                        model.find(current: current)
+                    }
                         .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
-                    Button("Reverse / return route") { model.reverse(current: current) }
+                    Button("Reverse / return route") {
+                        focusedAddress = nil
+                        model.reverse(current: current)
+                    }
                         .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Clear route") { model.invalidate(clearPoints: true); model.routeStatus = "Route cleared." }
                     if !model.routeStatus.isEmpty { Text(model.routeStatus).font(.footnote) }
@@ -79,7 +94,23 @@ struct PrivacyRoutePanel: View {
             }
             .navigationTitle("Cameras & routes")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Map") { dismiss() } } }
+            .onChange(of: model.activeRoute?.id) { _, routeID in
+                guard routeID != nil else { return }
+                focusedAddress = nil
+                dismiss()
+            }
         }
+    }
+
+    private func optionBinding(_ keyPath: WritableKeyPath<DriveOptions, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { model.options[keyPath: keyPath] },
+            set: { value in
+                var options = model.options
+                options[keyPath: keyPath] = value
+                model.editOptions(options)
+            }
+        )
     }
 }
 

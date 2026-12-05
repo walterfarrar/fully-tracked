@@ -64,7 +64,7 @@ struct DriveRoute: Identifiable {
     var roadWarning: Bool
 }
 
-struct DriveOptions {
+struct DriveOptions: Equatable {
     var avoidCameras = true
     var avoidTolls = true
     var avoidDirt = true
@@ -302,6 +302,8 @@ enum PrivacyRouting {
 
 @MainActor
 final class PrivacyMapModel: ObservableObject {
+    typealias RoutePlan = (routes: [DriveRoute], cameras: [MappedCamera], source: String)
+
     @Published var cameras: [MappedCamera] = []
     @Published var routes: [DriveRoute] = []
     @Published var selected = 0
@@ -324,7 +326,34 @@ final class PrivacyMapModel: ObservableObject {
     private var nearbyCameras: [MappedCamera] = []
     private var nearbyRadius = 0
     private var nearbySource = "OpenStreetMap / Overpass"
+    private let planRoute: ([DrivePoint], DriveOptions) async throws -> RoutePlan
     var activeRoute: DriveRoute? { routes.indices.contains(selected) ? routes[selected] : nil }
+
+    init(planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
+        try await PrivacyRouting.plan(points: points, options: options)
+    }) {
+        self.planRoute = planRoute
+    }
+
+    // TextField can write its current value again when focus changes or a sheet
+    // closes. Only a real edit should cancel a request or remove its result.
+    func editFrom(_ value: String) {
+        guard value != from else { return }
+        from = value
+        invalidate(clearPoints: true)
+    }
+
+    func editTo(_ value: String) {
+        guard value != to else { return }
+        to = value
+        invalidate(clearPoints: true)
+    }
+
+    func editOptions(_ value: DriveOptions) {
+        guard value != options else { return }
+        options = value
+        invalidate()
+    }
 
     func nearby(_ point: DrivePoint?, force: Bool = false) {
         guard showCameras else { cameraTask?.cancel(); cameras = []; cameraStatus = "Cameras hidden"; return }
@@ -369,8 +398,8 @@ final class PrivacyMapModel: ObservableObject {
     func find(current: DrivePoint?) {
         invalidate(clearPoints: true)
         let startText = from, endText = to
+        busy = true; routeStatus = "Looking up addresses…"
         routeTask = Task {
-            busy = true; routeStatus = "Looking up addresses…"
             do {
                 let start = try await resolve(startText, current: current)
                 let end = try await resolve(endText, current: current)
@@ -401,8 +430,8 @@ final class PrivacyMapModel: ObservableObject {
 
     private func recalculate() {
         invalidate()
+        busy = true
         routeTask = Task {
-            busy = true
             do { try await calculate() }
             catch { if !Task.isCancelled { busy = false; routeStatus = error.localizedDescription } }
         }
@@ -410,7 +439,7 @@ final class PrivacyMapModel: ObservableObject {
 
     private func calculate() async throws {
         routeStatus = "Finding routes with your avoidance settings…"
-        let result = try await PrivacyRouting.plan(points: points, options: options)
+        let result = try await planRoute(points, options)
         try Task.checkCancellation()
         if showCameras && options.avoidCameras {
             cameraTask?.cancel(); cameras = result.cameras
