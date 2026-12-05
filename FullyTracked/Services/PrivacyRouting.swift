@@ -44,7 +44,7 @@ private actor CameraSnapshots {
                 let folder = try OfflineRoadFiles.directory().appendingPathComponent("Cameras", isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let disk = folder.appendingPathComponent("\(country).json")
-                let saved: SavedIndex
+                var saved: SavedIndex
                 do {
                     let (metadataData, metadataResponse) = try await URLSession.shared.data(for: request)
                     guard (metadataResponse as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable.") }
