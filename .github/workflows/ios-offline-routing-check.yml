@@ -38,6 +38,7 @@ jobs:
           SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
         run: |
           set -euo pipefail
+          mkdir -p build
           xcodebuild test -project FullyTracked.xcodeproj -scheme FullyTracked \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath build/OfflineRoutingCheck -resultBundlePath build/OfflineRoutingTests.xcresult \
