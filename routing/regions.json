@@ -1,0 +1,7 @@
+{
+  "alabama": { "name": "Alabama", "extract": "north-america/us/alabama", "bounds": [-88.5, 30.1, -84.8, 35.1], "sample": [[32.3668, -86.3000], [32.3730, -86.3100]] },
+  "florida": { "name": "Florida", "extract": "north-america/us/florida", "bounds": [-87.7, 24.3, -79.7, 31.1], "sample": [[27.9506, -82.4572], [27.9600, -82.4500]] },
+  "georgia": { "name": "Georgia", "extract": "north-america/us/georgia", "bounds": [-85.7, 30.3, -80.7, 35.1], "sample": [[33.7490, -84.3880], [33.7600, -84.3900]] },
+  "mississippi": { "name": "Mississippi", "extract": "north-america/us/mississippi", "bounds": [-91.7, 30.1, -88.0, 35.1], "sample": [[32.2988, -90.1848], [32.3100, -90.1800]] },
+  "tennessee": { "name": "Tennessee", "extract": "north-america/us/tennessee", "bounds": [-90.4, 34.9, -81.6, 36.8], "sample": [[36.1627, -86.7816], [36.1700, -86.7800]] }
+}

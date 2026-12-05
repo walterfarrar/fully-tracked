@@ -1,0 +1,57 @@
+name: Build iPhone road region
+on:
+  push:
+    branches: ['codex/iphone-road-data-*']
+    paths: ['routing/**', '.github/workflows/offline-road-maps.yml']
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Road region
+        required: true
+        default: alabama
+        type: choice
+        options: [alabama, florida, georgia, mississippi, tennessee]
+permissions:
+  contents: write
+concurrency:
+  group: offline-road-map-catalog
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test region
+        env:
+          REGION: ${{ inputs.region || 'alabama' }}
+        run: |
+          python3 routing/build_region.py --region "$REGION" --output build/offline-maps \
+            --repository "$GITHUB_REPOSITORY" --tag "roads-$REGION-$GITHUB_RUN_ID"
+      - name: Publish verified OpenStreetMap package and update catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGION: ${{ inputs.region || 'alabama' }}
+        run: |
+          set -euo pipefail
+          tag="roads-$REGION-$GITHUB_RUN_ID"
+          gh release create "$tag" "build/offline-maps/$REGION-roads.tar" "build/offline-maps/$REGION.json" \
+            --title "Road map: $REGION" --notes "On-device routing data. © OpenStreetMap contributors, ODbL. Geofabrik extract; Valhalla 3.9.2." \
+            --target "$GITHUB_SHA" --latest=false
+          mkdir -p build/catalog
+          if gh release view offline-road-maps >/dev/null 2>&1; then
+            gh release download offline-road-maps --pattern catalog.json --dir build/catalog
+          else
+            printf '{"format":1,"regions":[]}' > build/catalog/catalog.json
+            gh release create offline-road-maps --title "Downloadable iPhone road maps" \
+              --notes "Verified road graphs for Fully Tracked. © OpenStreetMap contributors, ODbL." --target "$GITHUB_SHA" --latest=false
+          fi
+          python3 - "$REGION" <<'PY'
+          import json, pathlib, sys
+          path = pathlib.Path("build/catalog/catalog.json")
+          catalog = json.loads(path.read_text())
+          region = json.loads(pathlib.Path(f"build/offline-maps/{sys.argv[1]}.json").read_text())
+          catalog["regions"] = sorted([r for r in catalog["regions"] if r["id"] != region["id"]] + [region], key=lambda r: r["name"])
+          path.write_text(json.dumps(catalog, indent=2))
+          PY
+          gh release upload offline-road-maps build/catalog/catalog.json --clobber
