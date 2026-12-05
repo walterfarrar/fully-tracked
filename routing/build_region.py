@@ -20,10 +20,9 @@ def run(*args, **kwargs):
 
 
 def download(url, destination):
-    request = urllib.request.Request(url, headers={"User-Agent": "FullyTracked-road-map-builder/1.0"})
-    with urllib.request.urlopen(request, timeout=120) as response, destination.open("wb") as target:
-        while chunk := response.read(1024 * 1024):
-            target.write(chunk)
+    # Some hosted runners have DNS AAAA records but no IPv6 egress.
+    run("curl", "-4", "--fail", "--location", "--retry", "4", "--retry-all-errors", "--connect-timeout", "30",
+        "--user-agent", "FullyTracked-road-map-builder/1.0", "--output", str(destination), url)
 
 
 def sha256(path):
