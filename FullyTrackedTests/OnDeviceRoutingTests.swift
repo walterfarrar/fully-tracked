@@ -1,0 +1,58 @@
+import Foundation
+import XCTest
+@testable import FullyTracked
+
+final class OnDeviceRoutingTests: XCTestCase {
+    func testDownloadedGraphRoutesWithMoreThanFourteenExclusions() async throws {
+        guard let fixture = Bundle(for: Self.self).url(forResource: "valhalla_tiles", withExtension: "tar") else {
+            throw XCTSkip("Offline graph fixture is installed by the iOS routing verification workflow.")
+        }
+        let root = try OfflineRoadFiles.directory()
+        let id = "test-andorra"
+        let archive = root.appendingPathComponent("\(id).tar")
+        let metadata = root.appendingPathComponent("\(id).json")
+        let previous = UserDefaults.standard.string(forKey: OfflineRoadFiles.activeKey)
+        await OnDeviceRouter.shared.close()
+        try FileManager.default.copyItem(at: fixture, to: archive)
+        let bytes = try FileManager.default.attributesOfItem(atPath: archive.path)[.size] as! NSNumber
+        let region = OfflineRoadRegion(id: id, name: "Test Andorra", format: 1, engineVersion: "3.9.2", version: "fixture",
+            bytes: bytes.int64Value, sha256: try OfflineRoadFiles.hash(archive), url: URL(string: "https://example.com/test.tar")!,
+            bounds: [1.3, 42.4, 1.8, 42.7], builtAt: "2026-12-05T00:00:00Z", attribution: "OpenStreetMap contributors")
+        try JSONEncoder().encode(region).write(to: metadata)
+        UserDefaults.standard.set(id, forKey: OfflineRoadFiles.activeKey)
+        do {
+            let points = [DrivePoint(lat: 42.5063, lon: 1.5218), DrivePoint(lat: 42.5086, lon: 1.5394)]
+            let cameras = (0..<20).map { MappedCamera(id: "test-\($0)", point: DrivePoint(lat: 0, lon: Double($0) * 0.01), brand: "Test", operatorName: "") }
+            let payload = try PrivacyRouting.payload(points: points, options: DriveOptions(), cameras: cameras)
+            let response = try await OnDeviceRouter.shared.route(payload: payload, points: points)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
+            let trip = try XCTUnwrap(object["trip"] as? [String: Any])
+            XCTAssertEqual(trip["status"] as? Int, 0)
+            XCTAssertFalse((trip["legs"] as? [[String: Any]])?.isEmpty ?? true)
+        } catch {
+            await cleanup(archive: archive, metadata: metadata, previous: previous)
+            throw error
+        }
+        await cleanup(archive: archive, metadata: metadata, previous: previous)
+    }
+
+    private func cleanup(archive: URL, metadata: URL, previous: String?) async {
+        await OnDeviceRouter.shared.close()
+        try? FileManager.default.removeItem(at: archive)
+        try? FileManager.default.removeItem(at: metadata)
+        UserDefaults.standard.set(previous, forKey: OfflineRoadFiles.activeKey)
+    }
+
+    func testRegionMetadataRejectsInvalidPathsAndIncompatibleDownloads() {
+        var region = OfflineRoadRegion(id: "alabama", name: "Alabama", format: 1, engineVersion: "3.9.2", version: "v1",
+            bytes: 1024, sha256: String(repeating: "a", count: 64), url: URL(string: "https://example.com/roads.tar")!,
+            bounds: [-88.5, 30.1, -84.8, 35.1], builtAt: "2026-12-05T00:00:00Z", attribution: "OSM")
+        XCTAssertTrue(region.valid)
+        XCTAssertTrue(region.contains(DrivePoint(lat: 32.37, lon: -86.3)))
+        XCTAssertFalse(region.contains(DrivePoint(lat: 40, lon: -86.3)))
+        region.id = "../outside"
+        XCTAssertFalse(region.valid)
+        region.id = "alabama"; region.engineVersion = "incompatible"
+        XCTAssertFalse(region.valid)
+    }
+}

@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PrivacyRoutePanel: View {
     @ObservedObject var model: PrivacyMapModel
+    @ObservedObject private var roadMaps = OfflineRoadMaps.shared
     var current: DrivePoint?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedAddress: AddressField?
@@ -15,6 +16,11 @@ struct PrivacyRoutePanel: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("On-device routing") {
+                    NavigationLink("Road maps") { OfflineRoadMapsView() }
+                    Text(roadMaps.activeName.map { "Selected region: \($0)" } ?? "Download a road region to plan routes on this iPhone.")
+                        .font(.footnote)
+                }
                 Section("Nearby cameras") {
                     Toggle("Show mapped ALPR cameras", isOn: $model.showCameras)
                         .onChange(of: model.showCameras) { _, _ in model.nearby(current, force: true) }
@@ -47,12 +53,12 @@ struct PrivacyRoutePanel: View {
                         focusedAddress = nil
                         model.find(current: current)
                     }
-                        .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(model.busy || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Reverse / return route") {
                         focusedAddress = nil
                         model.reverse(current: current)
                     }
-                        .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(model.busy || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Clear route") { model.invalidate(clearPoints: true); model.routeStatus = "Route cleared." }
                     if !model.routeStatus.isEmpty { Text(model.routeStatus).font(.footnote) }
                 }
@@ -85,10 +91,10 @@ struct PrivacyRoutePanel: View {
                 }
                 Section {
                     Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
-                    Text("Camera lookups share your area with Overpass. If unavailable, a US/Canada snapshot is downloaded from FlockHopper. Address searches go to Apple; route points go to Valhalla. Planned routes are not saved in your journal.")
+                    Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Address searches go to Apple. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)
-                    Link("Routing: Valhalla / FOSSGIS", destination: URL(string: "https://valhalla.openstreetmap.de")!)
+                    Link("On-device engine: Valhalla Mobile", destination: URL(string: "https://github.com/Rallista/valhalla-mobile")!)
                 }
                 .font(.footnote)
             }
@@ -99,6 +105,7 @@ struct PrivacyRoutePanel: View {
                 focusedAddress = nil
                 dismiss()
             }
+            .onChange(of: roadMaps.activeID) { _, _ in model.invalidate(clearPoints: true) }
         }
     }
 
