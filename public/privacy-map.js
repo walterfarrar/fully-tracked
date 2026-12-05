@@ -6,7 +6,7 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
   const byId = id => document.getElementById(id);
   const cameraLayer = L.layerGroup().addTo(map), routeLayer = L.layerGroup().addTo(map);
   const aimLayer = L.layerGroup().addTo(map), aimTiles = new Map();
-  let aimRequest;
+  let aimRequest, aimPending = false, aimKey = '';
   let nearbyRequest, routeRequest, nearbyKey = '', nearbyAt = 0, cameraTimer, nearbyPending = false;
   let nearbyCenter, nearbyCameras = [], nearbyRadius;
   let points = [], trips = [], selected = 0, routeSource = '';
@@ -14,14 +14,17 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
   const options = () => ({ avoidCameras: byId('avoid-cameras').checked, avoidTolls: byId('avoid-tolls').checked, avoidDirt: byId('avoid-dirt').checked });
   async function drawCameraAim(force = false) {
     if (!window.CameraDirections || !map.getBounds || !map.getZoom) return;
-    aimRequest?.abort(); const request = aimRequest = new AbortController();
-    if (!byId('show-cameras').checked || !byId('show-camera-aim').checked) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = ''; return; }
-    if (map.getZoom() < 12) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = 'Zoom in to see mapped camera aim.'; return; }
+    if (!byId('show-cameras').checked || !byId('show-camera-aim').checked) { aimRequest?.abort(); aimPending = false; aimKey = ''; aimLayer.clearLayers(); byId('camera-aim-status').textContent = ''; return; }
+    if (map.getZoom() < 12) { aimRequest?.abort(); aimPending = false; aimKey = ''; aimLayer.clearLayers(); byId('camera-aim-status').textContent = 'Zoom in to see mapped camera aim.'; return; }
     const bounds = map.getBounds(), D = window.CameraDirections;
     const box = { south: bounds.getSouth(), west: bounds.getWest(), north: bounds.getNorth(), east: bounds.getEast() };
+    const tiles = D.tiles(box), key = tiles.map(t => t.key).join('|');
+    if (!force && aimPending && key === aimKey) return;
+    aimRequest?.abort(); const request = aimRequest = new AbortController();
+    aimPending = true; aimKey = key;
     try {
       const aims = new Map();
-      for (const tile of D.tiles(box)) {
+      for (const tile of tiles) {
         let cached = aimTiles.get(tile.key);
         if (force || !cached || Date.now() - cached.at >= 3600000) {
           const response = await fetch(`https://tiles.dontgetflocked.com/cameras-${tile.country}-hourly/${tile.z}/${tile.x}/${tile.y}.mvt`,
@@ -33,7 +36,7 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
           if (aimTiles.size >= 64) aimTiles.delete(aimTiles.keys().next().value);
           aimTiles.set(tile.key, cached);
         }
-        for (const aim of cached.aims) if (R.contains(box, aim)) aims.set(aim.id, aim);
+        for (const aim of cached.aims) aims.set(aim.id, aim);
       }
       if (request.signal.aborted) return;
       aimLayer.clearLayers();
@@ -43,6 +46,8 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
       byId('camera-aim-status').textContent = 'Cones show approximate mapped aim (150 ft, 50°). Actual visibility varies.';
     } catch {
       if (!request.signal.aborted) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = 'Camera aim details unavailable. Camera locations and routing still work.'; }
+    } finally {
+      if (aimRequest === request) aimPending = false;
     }
   }
   function invalidate() {

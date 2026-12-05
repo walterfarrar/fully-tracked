@@ -53,4 +53,13 @@ final class CameraAimTests: XCTestCase {
         XCTAssertTrue(model.options.avoidCameras)
         XCTAssertTrue(model.showCameras)
     }
+
+    func testContinuousGPSWithinSameDetailTilesReusesCoverageKey() {
+        let span = MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
+        let original = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 32.36, longitude: -86.3), span: span)
+        let fix = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 32.36001, longitude: -86.30001), span: span)
+        let moved = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 32.46, longitude: -86.4), span: span)
+        XCTAssertEqual(CameraAimTiles.coverageKey(in: original), CameraAimTiles.coverageKey(in: fix))
+        XCTAssertNotEqual(CameraAimTiles.coverageKey(in: original), CameraAimTiles.coverageKey(in: moved))
+    }
 }

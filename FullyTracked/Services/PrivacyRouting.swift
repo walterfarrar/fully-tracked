@@ -339,6 +339,7 @@ final class PrivacyMapModel: ObservableObject {
     private var routeTask: Task<Void, Never>?
     private var cameraAimTask: Task<Void, Never>?
     private var cameraAimKey = ""
+    private var cameraAimAt = Date.distantPast
     private var cameraAimRegion: MKCoordinateRegion?
     private var nearbyKey = ""
     private var nearbyAt = Date.distantPast
@@ -388,9 +389,9 @@ final class PrivacyMapModel: ObservableObject {
             cameraAimStatus = "Zoom in to see mapped camera aim."
             return
         }
-        let key = "\(region.center.latitude),\(region.center.longitude),\(region.span.latitudeDelta),\(region.span.longitudeDelta)"
-        guard refresh || key != cameraAimKey else { return }
-        cameraAimKey = key; cameraAimTask?.cancel()
+        let key = CameraAimTiles.coverageKey(in: region)
+        guard refresh || key != cameraAimKey || Date().timeIntervalSince(cameraAimAt) >= 3600 else { return }
+        cameraAimKey = key; cameraAimAt = Date(); cameraAimTask?.cancel()
         cameraAimTask = Task {
             do {
                 try await Task.sleep(nanoseconds: 350_000_000)

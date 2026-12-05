@@ -40,6 +40,19 @@ struct CameraAimCone: Identifiable {
 /// system framework; the script is bundled code and never comes from a server.
 actor CameraAimTiles {
     static let shared = CameraAimTiles()
+
+    /// Small GPS movements within the same detail tiles must not restart an
+    /// in-flight download. Return whole tiles; the map clips offscreen cones.
+    nonisolated static func coverageKey(in region: MKCoordinateRegion) -> String {
+        let south = region.center.latitude - region.span.latitudeDelta / 2
+        let north = region.center.latitude + region.span.latitudeDelta / 2
+        let west = region.center.longitude - region.span.longitudeDelta / 2
+        let east = region.center.longitude + region.span.longitudeDelta / 2
+        let a = MKMapPoint(CLLocationCoordinate2D(latitude: south, longitude: west))
+        let b = MKMapPoint(CLLocationCoordinate2D(latitude: north, longitude: east))
+        let scale = 4096 / MKMapRect.world.size.width
+        return "\(floor(a.x * scale)),\(floor(a.y * scale)),\(floor(b.x * scale)),\(floor(b.y * scale)),\(north >= 41)"
+    }
     private var context: JSContext?
     private struct Tile: Decodable {
         var country: String
@@ -82,7 +95,7 @@ actor CameraAimTiles {
         for tile in tiles {
             try Task.checkCancellation()
             let aims = try await load(tile, refresh: refresh)
-            for aim in aims where bounds.contains(DrivePoint(lat: aim.lat, lon: aim.lon)) { result[aim.id] = aim }
+            for aim in aims { result[aim.id] = aim }
         }
         return result.values.sorted { $0.id < $1.id }
     }
