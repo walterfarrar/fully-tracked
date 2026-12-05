@@ -20,10 +20,20 @@ final class PrivacyRoutingTests: XCTestCase {
         XCTAssertLessThan(polygons[0][0][0], -87)
     }
 
-    func testCameraLimitFailsInsteadOfSilentlyDroppingCameras() throws {
+    func testOnDevicePayloadAcceptsMoreThanFourteenCameras() throws {
         let points = [DrivePoint(lat: 41, lon: -87), DrivePoint(lat: 41.01, lon: -87.01)]
         let camera = MappedCamera(id: "node/1", point: points[0], brand: "Flock", operatorName: "")
-        XCTAssertThrowsError(try PrivacyRouting.payload(points: points, options: DriveOptions(), cameras: Array(repeating: camera, count: 15)))
+        let body = try PrivacyRouting.payload(points: points, options: DriveOptions(), cameras: Array(repeating: camera, count: 100))
+        XCTAssertEqual((body["exclude_polygons"] as? [[[Double]]])?.count, 100)
         XCTAssertThrowsError(try PrivacyRouting.decodePolyline("_"))
+    }
+
+    func testSpatialIndexFindsAllCrossedCameraBuffersWithoutCameraCountLimit() throws {
+        let cameras = (0..<40).map { index in
+            MappedCamera(id: "camera-\(index)", point: DrivePoint(lat: 41, lon: -87 + Double(index) * 0.001), brand: "Flock", operatorName: "")
+        }
+        let index = try RouteCameraIndex(cameras: cameras)
+        XCTAssertEqual(index.encounters([DrivePoint(lat: 41, lon: -87.01), DrivePoint(lat: 41, lon: -86.95)]).count, 40)
+        XCTAssertTrue(index.encounters([DrivePoint(lat: 41.02, lon: -87.01), DrivePoint(lat: 41.02, lon: -86.95)]).isEmpty)
     }
 }

@@ -1,4 +1,8 @@
 name: FullyTracked
+packages:
+  ValhallaMobile:
+    url: https://github.com/Rallista/valhalla-mobile.git
+    exactVersion: 0.6.6
 options:
   bundleIdPrefix: com.fullyversed
   deploymentTarget:
@@ -16,6 +20,9 @@ settings:
 targets:
   FullyTracked:
     type: application
+    dependencies:
+      - package: ValhallaMobile
+        product: Valhalla
     scheme:
       testTargets:
         - FullyTrackedTests
