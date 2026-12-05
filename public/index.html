@@ -436,10 +436,12 @@
           <div class="privacy-map-controls">
             <div class="map-controls">
               <label><input id="show-cameras" type="checkbox" checked> Mapped ALPR cameras</label>
+              <label><input id="show-camera-aim" type="checkbox" checked> Camera aim cones</label>
               <label>Within <select id="camera-radius"><option value="2">2 miles</option><option value="5" selected>5 miles</option><option value="10">10 miles</option></select></label>
               <button id="camera-refresh" type="button">Refresh cameras</button>
             </div>
             <p id="camera-status" class="hint" role="status"></p>
+            <p id="camera-aim-status" class="hint" role="status">Cones show approximate mapped aim. Actual visibility varies.</p>
             <details>
               <summary>Plan a drive</summary>
               <form id="route-form">
@@ -516,6 +518,7 @@
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="location-policy.js?v=1"></script>
     <script src="privacy-routing.js?v=1"></script>
+    <script src="camera-directions.js?v=1"></script>
     <script src="privacy-map.js?v=1"></script>
     <script src="app.js?v=app28"></script>
   </body>

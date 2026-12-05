@@ -1,0 +1,127 @@
+import CoreLocation
+import Foundation
+import JavaScriptCore
+import MapKit
+
+struct CameraAim: Decodable, Sendable {
+    var id: String
+    var lat: Double
+    var lon: Double
+    var directions: [Double]
+}
+
+struct CameraAimCone: Identifiable {
+    var id: String
+    var coordinates: [CLLocationCoordinate2D]
+
+    static let radius = 45.72
+    static let spread = 50.0
+
+    static func make(from aim: CameraAim) -> [CameraAimCone] {
+        aim.directions.map { heading in
+            let origin = CLLocationCoordinate2D(latitude: aim.lat, longitude: aim.lon)
+            let radians = Double.pi / 180
+            let latitude = aim.lat * radians, longitude = aim.lon * radians
+            let distance = radius / 6_371_000
+            var coordinates = [origin]
+            for step in 0...8 {
+                let bearing = (heading - spread / 2 + spread * Double(step) / 8) * radians
+                let lat = asin(sin(latitude) * cos(distance) + cos(latitude) * sin(distance) * cos(bearing))
+                let lon = longitude + atan2(sin(bearing) * sin(distance) * cos(latitude), cos(distance) - sin(latitude) * sin(lat))
+                coordinates.append(CLLocationCoordinate2D(latitude: lat / radians, longitude: lon / radians))
+            }
+            coordinates.append(origin)
+            return CameraAimCone(id: "\(aim.id):\(heading)", coordinates: coordinates)
+        }
+    }
+}
+
+/// One shared parser serves the browser and the iPhone. JavaScriptCore is a
+/// system framework; the script is bundled code and never comes from a server.
+actor CameraAimTiles {
+    static let shared = CameraAimTiles()
+    private var context: JSContext?
+    private struct Tile: Decodable {
+        var country: String
+        var z: Int
+        var x: Int
+        var y: Int
+        var key: String
+    }
+    private struct SavedTile: Codable { var savedAt: Date; var data: Data }
+    private struct MemoryTile { var checkedAt: Date; var aims: [CameraAim] }
+    private var memory: [String: MemoryTile] = [:]
+
+    private func parser() throws -> JSContext {
+        if let context { return context }
+        guard let context = JSContext(),
+              let script = Bundle.main.url(forResource: "camera-directions", withExtension: "js") else {
+            throw RoutingFailure("Camera direction details are unavailable in this build.")
+        }
+        context.evaluateScript(try String(contentsOf: script, encoding: .utf8))
+        guard context.exception == nil else { throw RoutingFailure("The camera direction reader could not start.") }
+        self.context = context
+        return context
+    }
+
+    private func call(_ method: String, arguments: [Any]) throws -> Data {
+        let context = try parser()
+        context.exception = nil
+        let api = context.objectForKeyedSubscript("CameraDirections")
+        let result = api?.forProperty(method)?.call(withArguments: arguments)
+        guard context.exception == nil, let text = result?.toString(), let data = text.data(using: .utf8) else {
+            throw RoutingFailure("Camera direction details could not be read.")
+        }
+        return data
+    }
+
+    func load(bounds: CameraBounds, refresh: Bool = false) async throws -> [CameraAim] {
+        let object: [String: Double] = ["south": bounds.south, "west": bounds.west, "north": bounds.north, "east": bounds.east]
+        let tiles = try JSONDecoder().decode([Tile].self, from: call("tilesJSON", arguments: [object]))
+        var result: [String: CameraAim] = [:]
+        for tile in tiles {
+            try Task.checkCancellation()
+            let aims = try await load(tile, refresh: refresh)
+            for aim in aims where bounds.contains(DrivePoint(lat: aim.lat, lon: aim.lon)) { result[aim.id] = aim }
+        }
+        return result.values.sorted { $0.id < $1.id }
+    }
+
+    private func load(_ tile: Tile, refresh: Bool) async throws -> [CameraAim] {
+        if !refresh, let hit = memory[tile.key], Date().timeIntervalSince(hit.checkedAt) < 3600 { return hit.aims }
+        let folder = try OfflineRoadFiles.directory().appendingPathComponent("Cameras/Aim", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let disk = folder.appendingPathComponent("\(tile.country)-\(tile.z)-\(tile.x)-\(tile.y).json")
+        let old = try? JSONDecoder().decode(SavedTile.self, from: Data(contentsOf: disk))
+        var saved: SavedTile
+        if !refresh, let old, Date().timeIntervalSince(old.savedAt) < 3600 { saved = old }
+        else {
+            do {
+                let url = URL(string: "https://tiles.dontgetflocked.com/cameras-\(tile.country)-hourly/\(tile.z)/\(tile.x)/\(tile.y).mvt")!
+                var request = URLRequest(url: url); request.timeoutInterval = 8
+                let (data, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard [200, 204, 404].contains(status), data.count <= 6_000_000 else { throw RoutingFailure("Camera direction details are temporarily unavailable.") }
+                saved = SavedTile(savedAt: Date(), data: status == 200 ? data : Data())
+                _ = try decode(saved.data, tile: tile)
+                try JSONEncoder().encode(saved).write(to: disk, options: .atomic)
+            } catch {
+                try Task.checkCancellation()
+                guard let old else { throw error }
+                saved = old
+            }
+        }
+        let aims = try decode(saved.data, tile: tile)
+        if memory.count >= 64, let key = memory.keys.first { memory.removeValue(forKey: key) }
+        memory[tile.key] = MemoryTile(checkedAt: Date(), aims: aims)
+        return aims
+    }
+
+    private func decode(_ data: Data, tile: Tile) throws -> [CameraAim] {
+        try decodeTile(data, z: tile.z, x: tile.x, y: tile.y, country: tile.country)
+    }
+
+    func decodeTile(_ data: Data, z: Int, x: Int, y: Int, country: String) throws -> [CameraAim] {
+        try JSONDecoder().decode([CameraAim].self, from: call("parseTileJSON", arguments: [[UInt8](data), z, x, y, country]))
+    }
+}

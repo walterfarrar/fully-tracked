@@ -5,11 +5,46 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
   const R = window.PrivacyRouting;
   const byId = id => document.getElementById(id);
   const cameraLayer = L.layerGroup().addTo(map), routeLayer = L.layerGroup().addTo(map);
+  const aimLayer = L.layerGroup().addTo(map), aimTiles = new Map();
+  let aimRequest;
   let nearbyRequest, routeRequest, nearbyKey = '', nearbyAt = 0, cameraTimer, nearbyPending = false;
   let nearbyCenter, nearbyCameras = [], nearbyRadius;
   let points = [], trips = [], selected = 0, routeSource = '';
   const status = message => { byId('route-status').textContent = message; };
   const options = () => ({ avoidCameras: byId('avoid-cameras').checked, avoidTolls: byId('avoid-tolls').checked, avoidDirt: byId('avoid-dirt').checked });
+  async function drawCameraAim(force = false) {
+    if (!window.CameraDirections || !map.getBounds || !map.getZoom) return;
+    aimRequest?.abort(); const request = aimRequest = new AbortController();
+    if (!byId('show-cameras').checked || !byId('show-camera-aim').checked) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = ''; return; }
+    if (map.getZoom() < 12) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = 'Zoom in to see mapped camera aim.'; return; }
+    const bounds = map.getBounds(), D = window.CameraDirections;
+    const box = { south: bounds.getSouth(), west: bounds.getWest(), north: bounds.getNorth(), east: bounds.getEast() };
+    try {
+      const aims = new Map();
+      for (const tile of D.tiles(box)) {
+        let cached = aimTiles.get(tile.key);
+        if (force || !cached || Date.now() - cached.at >= 3600000) {
+          const response = await fetch(`https://tiles.dontgetflocked.com/cameras-${tile.country}-hourly/${tile.z}/${tile.x}/${tile.y}.mvt`,
+            { signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]) });
+          if (![200, 204, 404].includes(response.status)) throw new Error('Camera aim details unavailable.');
+          const bytes = response.status === 200 ? await response.arrayBuffer() : new ArrayBuffer(0);
+          if (bytes.byteLength > 6000000) throw new Error('Camera direction tile is too large.');
+          cached = { at: Date.now(), aims: D.parseTile(bytes, tile.z, tile.x, tile.y, tile.country) };
+          if (aimTiles.size >= 64) aimTiles.delete(aimTiles.keys().next().value);
+          aimTiles.set(tile.key, cached);
+        }
+        for (const aim of cached.aims) if (R.contains(box, aim)) aims.set(aim.id, aim);
+      }
+      if (request.signal.aborted) return;
+      aimLayer.clearLayers();
+      for (const aim of aims.values()) for (const heading of aim.directions) {
+        L.polygon(D.cone(aim, heading), { color: '#c16c32', weight: 1, fillOpacity: 0.25, interactive: false }).addTo(aimLayer);
+      }
+      byId('camera-aim-status').textContent = 'Cones show approximate mapped aim (150 ft, 50°). Actual visibility varies.';
+    } catch {
+      if (!request.signal.aborted) { aimLayer.clearLayers(); byId('camera-aim-status').textContent = 'Camera aim details unavailable. Camera locations and routing still work.'; }
+    }
+  }
   function invalidate() {
     routeRequest?.abort(); routeLayer.clearLayers(); trips = []; byId('route-options').replaceChildren();
     byId('route-directions').replaceChildren(); status('Route changed. Choose Find route to calculate.');
@@ -138,9 +173,11 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
   };
   byId('route-clear').onclick = () => { searchRequest?.abort(); points = []; invalidate(); status('Route cleared.'); };
   byId('route-here').onclick = () => { byId('route-from').value = 'Current location'; points = []; searchRequest?.abort(); invalidate(); };
-  byId('show-cameras').onchange = () => void nearby(true);
+  byId('show-cameras').onchange = () => { void nearby(true); void drawCameraAim(); };
+  byId('show-camera-aim').onchange = () => void drawCameraAim();
   byId('camera-radius').onchange = () => void nearby(true);
-  byId('camera-refresh').onclick = () => void nearby(true);
+  byId('camera-refresh').onclick = () => { void nearby(true); void drawCameraAim(true); };
+  if (typeof map.on === 'function') map.on('moveend', () => void drawCameraAim());
   return { locationChanged() {
     if (cameraTimer) return;
     cameraTimer = setTimeout(() => { cameraTimer = null; void nearby(); }, 1200);
