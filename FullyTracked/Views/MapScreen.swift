@@ -53,212 +53,177 @@ private struct LiveCheckInMap: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .lastTextBaseline) {
-                Text("Map")
-                    .font(Theme.font(28, weight: .medium))
-                    .foregroundStyle(Theme.ink)
-                Spacer()
-                Text(countLabel)
-                    .font(Theme.font(12))
-                    .tracking(1)
-                    .textCase(.uppercase)
-                    .foregroundStyle(Theme.muted)
+        mapLayout
+            .confirmationDialog(
+                clearTitle,
+                isPresented: Binding(
+                    get: { cellToClear != nil },
+                    set: { if !$0 { cellToClear = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let cell = cellToClear {
+                    Button("Clear this cell", role: .destructive) { clear(cell) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("These check-ins are removed from the journal.")
             }
+            .sheet(isPresented: $showRoutes) {
+                PrivacyRoutePanel(model: privacy, current: currentDrivePoint)
+            }
+            .onChange(of: privacy.activeRoute?.id) { _, _ in fitActiveRoute() }
+            .onAppear(perform: appeared)
+            .onDisappear { tracker.setMapVisible(false) }
+            .onChange(of: scenePhase) { _, phase in
+                tracker.setMapVisible(phase == .active && navigation.screen == .map)
+                if phase == .active, navigation.screen == .map, follow {
+                    followLatestLocation()
+                    tracker.refreshMapLocation()
+                }
+            }
+            .onChange(of: liveLocation.fix?.timestamp) { _, _ in
+                if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
+                if follow, navigation.screen == .map { followLatestLocation() }
+            }
+            .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
+    }
+
+    private var mapLayout: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
             if checkInCount == 0 {
                 Text("Allow location to center this map. Visited cells darken with each check-in.")
                     .font(Theme.font(15))
                     .foregroundStyle(Theme.muted)
             }
-            HStack(spacing: 8) {
-                CapsuleButton(title: "Follow me", filled: follow) {
-                    if follow {
-                        follow = false
-                        if let latestRegion {
-                            camera = .region(latestRegion)
-                        }
-                    } else {
-                        follow = true
-                        followLatestLocation()
-                        tracker.refreshMapLocation()
-                    }
-                }
-                CapsuleButton(title: tracker.checkingIn ? "Checking in" : "Check in now", filled: false) {
-                    tracker.checkInNow()
-                }
-                .disabled(tracker.checkingIn)
-                .opacity(tracker.checkingIn ? 0.45 : 1)
-                CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
-            }
+            controls
             Text(privacy.busy ? privacy.routeStatus : privacy.cameraStatus)
                 .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
-            MapReader { proxy in
-              Map(position: $camera) {
-                UserAnnotation()
-                ForEach(cells) { cell in
-                    MapPolygon(coordinates: cell.coordinates)
-                        .foregroundStyle(cell.color.opacity(cell.opacity))
-                        .onTapGesture {
-                            clearError = ""
-                            cellToClear = cell
-                        }
-                }
-                if privacy.showCameras {
-                    ForEach(privacy.cameras) { item in
-                        Annotation(item.brand, coordinate: item.point.coordinate) {
-                            Image(systemName: "camera.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white)
-                                .padding(6)
-                                .background(.orange, in: Circle())
-                                .accessibilityLabel("\(item.brand) camera. \(item.operatorName)")
-                        }
-                    }
-                }
-                if let route = privacy.activeRoute {
-                    MapPolyline(coordinates: route.shape.map(\.coordinate))
-                        .stroke(.blue, lineWidth: 5)
-                    ForEach(Array(route.legs.enumerated()), id: \.offset) { index, leg in
-                        if let midpoint = leg.dropFirst(leg.count / 2).first {
-                            Annotation("Change route", coordinate: midpoint.coordinate) {
-                                RouteDragHandle(label: "+") { position in
-                                    if let coordinate = proxy.convert(position, from: .named("privacyRouteMap")) {
-                                        follow = false
-                                        privacy.moveHandle(leg: index, pointIndex: nil, to: coordinate)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ForEach(Array(privacy.points.enumerated()), id: \.offset) { index, point in
-                        Annotation("Route point", coordinate: point.coordinate) {
-                            RouteDragHandle(label: index == 0 ? "A" : index == privacy.points.count - 1 ? "B" : "\(index)") { position in
-                                if let coordinate = proxy.convert(position, from: .named("privacyRouteMap")) {
-                                    follow = false
-                                    privacy.moveHandle(leg: nil, pointIndex: index, to: coordinate)
-                                }
-                            }
-                        }
-                    }
-                }
+            CheckInMapCanvas(
+                camera: $camera,
+                latestRegion: $latestRegion,
+                follow: $follow,
+                cells: cells,
+                privacy: privacy,
+                accessibilityLabel: mapAccessLabel
+            ) { cell in
+                clearError = ""
+                cellToClear = cell
             }
-            .coordinateSpace(name: "privacyRouteMap")
-            .mapStyle(.standard)
-            .onMapCameraChange(frequency: .continuous) { context in
-                latestRegion = context.region
-            }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12).onChanged { _ in
-                    guard follow, let latestRegion else { return }
-                    follow = false
-                    camera = .region(latestRegion)
-                }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .background(Theme.surface)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .frame(minHeight: 280)
-            .accessibilityLabel(mapAccessLabel)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .frame(minHeight: 280)
-            if let route = privacy.activeRoute {
-                Button("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min · Directions & alternatives") { showRoutes = true }
-                    .font(Theme.font(14))
-                Text("Drag + handles to change route. Camera coverage may be incomplete.")
-                    .font(Theme.font(12)).foregroundStyle(Theme.muted)
-            } else if !privacy.routeStatus.isEmpty && !privacy.busy {
-                Text(privacy.routeStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
-            }
-            if checkInCount > 0 {
-                Text("Tap a cell to clear its check-ins.")
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.muted)
-            }
-            if !clearError.isEmpty {
-                Text(clearError)
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.danger)
-            }
-            if follow, let fix = liveLocation.fix {
-                (Text("Latest location: ") + Text(fix.timestamp, style: .relative) + Text(" ago"))
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.muted)
-            }
-            if let lastCheckInAt {
-                (Text("Last saved check-in: ") + Text(lastCheckInAt, style: .relative) + Text(" ago"))
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.muted)
-            } else {
-                Text("No saved check-ins yet.")
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.muted)
-            }
-            if !tracker.lastEvent.isEmpty {
-                Text(tracker.lastEvent)
-                    .font(Theme.font(14))
-                    .foregroundStyle(Theme.muted)
-            }
+            routeSummary
+            checkInStatus
             WeatherAttributionView()
-        }
-        .confirmationDialog(
-            clearTitle,
-            isPresented: Binding(
-                get: { cellToClear != nil },
-                set: { if !$0 { cellToClear = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let cell = cellToClear {
-                Button("Clear this cell", role: .destructive) {
-                    clear(cell)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("These check-ins are removed from the journal.")
         }
         .padding(.horizontal, 18)
         .padding(.top, 18)
         .padding(.bottom, 8)
         .background(Theme.background)
-        .sheet(isPresented: $showRoutes) { PrivacyRoutePanel(model: privacy, current: currentDrivePoint) }
-        .onChange(of: privacy.activeRoute?.id) { _, _ in
-            guard let route = privacy.activeRoute else { return }
+    }
+
+    private var header: some View {
+        HStack(alignment: .lastTextBaseline) {
+            Text("Map")
+                .font(Theme.font(28, weight: .medium))
+                .foregroundStyle(Theme.ink)
+            Spacer()
+            Text(countLabel)
+                .font(Theme.font(12))
+                .tracking(1)
+                .textCase(.uppercase)
+                .foregroundStyle(Theme.muted)
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 8) {
+            CapsuleButton(title: "Follow me", filled: follow, action: toggleFollow)
+            CapsuleButton(title: tracker.checkingIn ? "Checking in" : "Check in now", filled: false) {
+                tracker.checkInNow()
+            }
+            .disabled(tracker.checkingIn)
+            .opacity(tracker.checkingIn ? 0.45 : 1)
+            CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
+        }
+    }
+
+    @ViewBuilder
+    private var routeSummary: some View {
+        if let route = privacy.activeRoute {
+            Button("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min · Directions & alternatives") {
+                showRoutes = true
+            }
+            .font(Theme.font(14))
+            Text("Drag + handles to change route. Camera coverage may be incomplete.")
+                .font(Theme.font(12)).foregroundStyle(Theme.muted)
+        } else if !privacy.routeStatus.isEmpty && !privacy.busy {
+            Text(privacy.routeStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
+        }
+    }
+
+    @ViewBuilder
+    private var checkInStatus: some View {
+        if checkInCount > 0 {
+            Text("Tap a cell to clear its check-ins.")
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.muted)
+        }
+        if !clearError.isEmpty {
+            Text(clearError)
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.danger)
+        }
+        if follow, let fix = liveLocation.fix {
+            (Text("Latest location: ") + Text(fix.timestamp, style: .relative) + Text(" ago"))
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.muted)
+        }
+        if let lastCheckInAt {
+            (Text("Last saved check-in: ") + Text(lastCheckInAt, style: .relative) + Text(" ago"))
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.muted)
+        } else {
+            Text("No saved check-ins yet.")
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.muted)
+        }
+        if !tracker.lastEvent.isEmpty {
+            Text(tracker.lastEvent)
+                .font(Theme.font(14))
+                .foregroundStyle(Theme.muted)
+        }
+    }
+
+    private func toggleFollow() {
+        if follow {
             follow = false
-            let rect = route.shape.reduce(MKMapRect.null) { rect, point in
-                let projected = MKMapPoint(point.coordinate)
-                return rect.union(MKMapRect(x: projected.x, y: projected.y, width: 1, height: 1))
-            }
-            camera = .rect(rect.insetBy(dx: -rect.width * 0.15, dy: -rect.height * 0.15))
+            if let latestRegion { camera = .region(latestRegion) }
+        } else {
+            follow = true
+            followLatestLocation()
+            tracker.refreshMapLocation()
         }
-        .onAppear {
-            privacy.nearby(currentDrivePoint)
-            tracker.setMapVisible(true)
-            applyFocusIfNeeded()
-            if follow {
-                followLatestLocation()
-                tracker.refreshMapLocation()
-            }
+    }
+
+    private func appeared() {
+        privacy.nearby(currentDrivePoint)
+        tracker.setMapVisible(true)
+        applyFocusIfNeeded()
+        if follow {
+            followLatestLocation()
+            tracker.refreshMapLocation()
         }
-        .onDisappear { tracker.setMapVisible(false) }
-        .onChange(of: scenePhase) { _, phase in
-            tracker.setMapVisible(phase == .active && navigation.screen == .map)
-            if phase == .active, navigation.screen == .map, follow {
-                followLatestLocation()
-                tracker.refreshMapLocation()
-            }
+    }
+
+    private func fitActiveRoute() {
+        guard let route = privacy.activeRoute else { return }
+        follow = false
+        let rect = route.shape.reduce(MKMapRect.null) { rect, point in
+            let projected = MKMapPoint(point.coordinate)
+            return rect.union(MKMapRect(x: projected.x, y: projected.y, width: 1, height: 1))
         }
-        .onChange(of: liveLocation.fix?.timestamp) { _, _ in
-            if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
-            if follow, navigation.screen == .map {
-                followLatestLocation()
-            }
-        }
-        .onChange(of: navigation.mapFocus?.token) { _, _ in
-            applyFocusIfNeeded()
-        }
+        camera = .rect(rect.insetBy(dx: -rect.width * 0.15, dy: -rect.height * 0.15))
     }
 
     private var mapAccessLabel: String {
