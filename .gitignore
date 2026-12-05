@@ -58,3 +58,5 @@ data/
 xcuserdata/
 DerivedData/
 .build/
+__pycache__/
+*.pyc

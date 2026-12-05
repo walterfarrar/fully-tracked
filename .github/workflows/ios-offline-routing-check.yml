@@ -1,0 +1,51 @@
+name: Verify on-device iPhone routing
+on:
+  push:
+    branches: ['codex/iphone-road-app-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Xcode and offline test map
+        run: |
+          set -euo pipefail
+          bash ci/generate-xcodeproj.sh
+          mkdir -p FullyTrackedTests/Fixtures
+          curl -4 --fail --location --retry 3 \
+            https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/apple/Tests/ValhallaTests/TestData/valhalla_tiles.tar \
+            --output FullyTrackedTests/Fixtures/valhalla_tiles.tar
+          # Include the downloaded fixture in the generated test bundle.
+          xcodegen generate
+      - name: Select available iPhone simulator
+        id: simulator
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          devices = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))['devices']
+          iphones = [d for runtime, group in devices.items() if '.iOS-' in runtime for d in group if d['name'].startswith('iPhone')]
+          if not iphones:
+              raise RuntimeError('No available iOS simulator runtime')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('id=' + iphones[0]['udid'] + '\n')
+          PY
+      - name: Run native routing and regression tests
+        env:
+          SIMULATOR_ID: ${{ steps.simulator.outputs.id }}
+        run: |
+          set -euo pipefail
+          xcodebuild test -project FullyTracked.xcodeproj -scheme FullyTracked \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            -derivedDataPath build/OfflineRoutingCheck -resultBundlePath build/OfflineRoutingTests.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/offline-routing-tests.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-routing-test-results
+          path: |
+            build/offline-routing-tests.log
+            build/OfflineRoutingTests.xcresult

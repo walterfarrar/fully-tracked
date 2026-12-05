@@ -24,33 +24,56 @@ struct CameraLoad: Sendable {
 
 private actor CameraSnapshots {
     static let shared = CameraSnapshots()
-    private var cache: [String: (Date, [MappedCamera])] = [:]
+    private struct CachedIndex { var checkedAt: Date; var savedAt: Date; var points: [MappedCamera] }
+    private var cache: [String: CachedIndex] = [:]
     private struct Metadata: Decodable { var version: Int; var count: Int; var build: String; var brands: [String] }
+    private struct SavedIndex: Codable { var savedAt: Date; var metadata: Data; var index: Data }
 
     func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
         var points: [MappedCamera] = []
+        var oldest = Date()
         for country in ["us", "ca"] {
             let all: [MappedCamera]
-            if let (at, cached) = cache[country], Date().timeIntervalSince(at) < 3600 { all = cached }
+            if let cached = cache[country], Date().timeIntervalSince(cached.checkedAt) < 3600 {
+                all = cached.points; oldest = min(oldest, cached.savedAt)
+            }
             else {
                 let base = "https://tiles.dontgetflocked.com/cameras-\(country)-hourly-index"
                 var request = URLRequest(url: URL(string: "\(base).json")!)
-                request.timeoutInterval = 35
-                let (metadataData, metadataResponse) = try await URLSession.shared.data(for: request)
-                guard (metadataResponse as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable. Please retry.") }
-                let metadata = try JSONDecoder().decode(Metadata.self, from: metadataData)
-                guard metadata.version == 1, metadata.count > 0 else { throw RoutingFailure("Camera index incomplete. Please retry.") }
-                var components = URLComponents(string: "\(base).bin")!
-                components.queryItems = [URLQueryItem(name: "build", value: metadata.build)]
-                request.url = components.url!
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable. Please retry.") }
-                all = try PrivacyRouting.decodeCameraIndex(data, count: metadata.count, brands: metadata.brands, country: country)
-                cache[country] = (Date(), all)
+                request.timeoutInterval = 8
+                let folder = try OfflineRoadFiles.directory().appendingPathComponent("Cameras", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let disk = folder.appendingPathComponent("\(country).json")
+                let saved: SavedIndex
+                do {
+                    let (metadataData, metadataResponse) = try await URLSession.shared.data(for: request)
+                    guard (metadataResponse as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable.") }
+                    let metadata = try JSONDecoder().decode(Metadata.self, from: metadataData)
+                    guard metadata.version == 1, metadata.count > 0 else { throw RoutingFailure("Camera index incomplete.") }
+                    var components = URLComponents(string: "\(base).bin")!
+                    components.queryItems = [URLQueryItem(name: "build", value: metadata.build)]
+                    request.url = components.url!
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable.") }
+                    _ = try PrivacyRouting.decodeCameraIndex(data, count: metadata.count, brands: metadata.brands, country: country)
+                    saved = SavedIndex(savedAt: Date(), metadata: metadataData, index: data)
+                    try JSONEncoder().encode(saved).write(to: disk, options: .atomic)
+                } catch {
+                    try Task.checkCancellation()
+                    guard let previous = try? JSONDecoder().decode(SavedIndex.self, from: Data(contentsOf: disk)) else {
+                        throw RoutingFailure("Connect to the internet once to download camera data before using camera avoidance offline.")
+                    }
+                    saved = previous
+                }
+                let metadata = try JSONDecoder().decode(Metadata.self, from: saved.metadata)
+                guard metadata.version == 1 else { throw RoutingFailure("Saved camera data is incompatible. Connect to refresh it.") }
+                all = try PrivacyRouting.decodeCameraIndex(saved.index, count: metadata.count, brands: metadata.brands, country: country)
+                cache[country] = CachedIndex(checkedAt: Date(), savedAt: saved.savedAt, points: all)
+                oldest = min(oldest, saved.savedAt)
             }
             points += all.filter { bounds.contains($0.point) }
         }
-        return CameraLoad(points: points, source: "US/Canada hourly index via FlockHopper")
+        return CameraLoad(points: points, source: "Saved US/Canada cameras via FlockHopper · \(oldest.formatted(date: .abbreviated, time: .omitted))")
     }
 }
 
@@ -76,7 +99,7 @@ struct CameraBounds: Equatable {
     var north: Double
     var east: Double
 
-    init(points: [DrivePoint], padding: Double) throws {
+    init(points: [DrivePoint], padding: Double, limitQuerySize: Bool = true) throws {
         guard let first = points.first, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose valid route points.") }
         let latPadding = padding / 111_320
         let lonPadding = latPadding / max(0.05, cos(first.lat * .pi / 180))
@@ -84,7 +107,7 @@ struct CameraBounds: Equatable {
         north = min(90, points.map(\.lat).max()! + latPadding)
         west = max(-180, points.map(\.lon).min()! - lonPadding)
         east = min(180, points.map(\.lon).max()! + lonPadding)
-        guard north - south <= 1.5, east - west <= 3 else {
+        guard !limitQuerySize || (north - south <= 1.5 && east - west <= 3) else {
             throw RoutingFailure("Plan a shorter trip. Camera-aware routing supports local trips (about 100 miles).")
         }
     }
@@ -155,6 +178,9 @@ enum PrivacyRouting {
     }
 
     static func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
+        if bounds.west >= -180, bounds.east <= -50, bounds.south >= 15, bounds.north <= 84 {
+            return try await CameraSnapshots.shared.cameras(in: bounds)
+        }
         var request = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
@@ -186,9 +212,12 @@ enum PrivacyRouting {
         return CameraLoad(points: points)
     }
 
+    static func prepareOfflineCameras() async throws {
+        _ = try await CameraSnapshots.shared.cameras(in: CameraBounds(points: [DrivePoint(lat: 40, lon: -90)], padding: 0))
+    }
+
     static func payload(points: [DrivePoint], options: DriveOptions, cameras: [MappedCamera]) throws -> [String: Any] {
         guard points.count >= 2, points.count <= 12, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose 2–12 route points.") }
-        guard !options.avoidCameras || cameras.count <= 14 else { throw RoutingFailure("This trip exceeds the free service’s camera-avoidance limit. Plan a shorter trip.") }
         let rings: [[[Double]]]
         if options.avoidCameras { rings = try cameras.map { try CameraBounds(points: [$0.point], padding: cameraBuffer).ring } }
         else { rings = [] }
@@ -202,55 +231,40 @@ enum PrivacyRouting {
     }
 
     static func plan(points: [DrivePoint], options: DriveOptions) async throws -> (routes: [DriveRoute], cameras: [MappedCamera], source: String) {
-        var box = try CameraBounds(points: points, padding: metersPerMile)
+        // Validate a downloaded region before performing any data download.
+        let (region, _) = try OfflineRoadFiles.active()
+        guard points.allSatisfy(region.contains) else { throw RoutingFailure("Select a downloaded road region covering all route points.") }
+        var box = try CameraBounds(points: points, padding: metersPerMile, limitQuerySize: false)
         var loadedBox: CameraBounds?
         var load = CameraLoad(points: [])
         var blocked: [MappedCamera] = []
-        var lastRequestAt = Date.distantPast
-        for _ in 0..<8 {
+        var index = try RouteCameraIndex(cameras: [])
+        while true {
             try Task.checkCancellation()
-            if options.avoidCameras, loadedBox != box { load = try await cameras(in: box); loadedBox = box }
-            let known = load.points
-            let wait = max(0, 1.1 - Date().timeIntervalSince(lastRequestAt))
-            if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
-            lastRequestAt = Date()
-            var request = URLRequest(url: URL(string: "https://valhalla1.openstreetmap.de/route")!)
-            request.httpMethod = "POST"; request.timeoutInterval = 40
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("com.fullyversed.fullytracked", forHTTPHeaderField: "X-Client-Id")
-            request.httpBody = try JSONSerialization.data(withJSONObject: payload(points: points, options: options, cameras: blocked))
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-                throw RoutingFailure("No route found, or the routing service is unavailable. Try moving an endpoint or changing avoidance settings.")
+            if options.avoidCameras, loadedBox != box {
+                load = try await cameras(in: box); loadedBox = box
+                index = try RouteCameraIndex(cameras: load.points)
             }
+            let known = load.points
+            let body = try payload(points: points, options: options, cameras: blocked)
+            let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
             let result = try JSONDecoder().decode(RouteResponse.self, from: data)
             let routes = try ([result.trip] + (result.alternates ?? []).map(\.trip)).map { try $0.route(options: options) }
             if options.avoidCameras, routes.contains(where: { $0.shape.contains(where: { !box.contains($0) }) }) {
-                box = try CameraBounds(points: points + routes.flatMap(\.shape), padding: metersPerMile)
+                box = try CameraBounds(points: points + routes.flatMap(\.shape), padding: metersPerMile, limitQuerySize: false)
                 continue
             }
-            let buffers = try known.map { try CameraBounds(points: [$0.point], padding: cameraBuffer) }
-            let accepted = routes.filter { route in
-                !options.avoidCameras || !buffers.contains { buffer in
-                    zip(route.shape, route.shape.dropFirst()).contains { buffer.intersects($0.0, $0.1) }
-                }
-            }
+            let encounters = routes.map { index.encounters($0.shape) }
+            let accepted = routes.enumerated().filter { !options.avoidCameras || encounters[$0.offset].isEmpty }.map(\.element)
             if accepted.isEmpty {
-                let encounters = try routes.map { route in
-                    try known.filter { camera in
-                        let buffer = try CameraBounds(points: [camera.point], padding: cameraBuffer)
-                        return zip(route.shape, route.shape.dropFirst()).contains { buffer.intersects($0.0, $0.1) }
-                    }
-                }.min { $0.count < $1.count } ?? []
-                let added = encounters.filter { camera in !blocked.contains { $0.id == camera.id } }
+                let nearest = encounters.min { $0.count < $1.count } ?? []
+                let added = nearest.filter { camera in !blocked.contains { $0.id == camera.id } }
                 guard !added.isEmpty else { throw RoutingFailure("No route avoids the known camera buffers. Move an endpoint or turn off camera avoidance.") }
                 blocked += added
-                guard blocked.count <= 14 else { throw RoutingFailure("This trip exceeds the free service’s camera-avoidance limit. Plan a shorter trip.") }
                 continue
             }
             return (accepted, known, load.source)
         }
-        throw RoutingFailure("No camera-avoiding route found within the free service limits. Try a shorter trip.")
     }
 
     static func decodePolyline(_ encoded: String) throws -> [DrivePoint] {
