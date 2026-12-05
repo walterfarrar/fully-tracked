@@ -43,8 +43,12 @@ let dataToken = 0;
 let map = null;
 let markerLayer = null;
 let hereMarker = null;
+let privacyMap = null;
 let hereWatchId = null;
 let hereFixPending = false;
+let liveLatitude = NaN;
+let liveLongitude = NaN;
+let scheduledFor = 0;
 let followMe = true;
 let mapNote = 'Allow location to center this map. Visited cells darken with each check-in.';
 let mapFocusToken = 0;
@@ -207,6 +211,8 @@ let pickedUrineAmount = '';
 let pickedSubstanceId = '';
 let newSubstanceUnit = 'mg';
 let pickedEvent = '';
+let editingLifeEventId = '';
+let editingEventName = false;
 let pickedEmotions = new Set();
 let mealNutrition = null;
 
@@ -234,7 +240,7 @@ function rememberCatalogItem(key, starter, name) {
 }
 
 function fillChoices(container, items, pressed, onPick) {
-  if (!container) return;
+  if (!container || typeof container.replaceChildren !== 'function') return;
   container.replaceChildren();
   items.forEach((item) => {
     const button = document.createElement('button');
@@ -675,16 +681,105 @@ function closeSettings() {
   if (layer) layer.hidden = true;
 }
 
+function eventTypeNames() {
+  const items = readCatalog(EVENTS_KEY, STARTER_EVENTS).slice();
+  if (pickedEvent && !items.some((name) => name.toLowerCase() === pickedEvent.toLowerCase())) {
+    items.unshift(pickedEvent);
+  }
+  return items;
+}
+
 function renderEvents() {
   fillChoices(
     document.getElementById('event-types'),
-    readCatalog(EVENTS_KEY, STARTER_EVENTS),
-    (name) => name === pickedEvent,
+    eventTypeNames(),
+    (name) => pickedEvent && name.toLowerCase() === pickedEvent.toLowerCase(),
     (name) => {
       pickedEvent = name;
+      editingEventName = false;
       renderEvents();
     }
   );
+  const canEdit = Boolean(pickedEvent);
+  const toggle = document.getElementById('event-edit-toggle');
+  const row = document.getElementById('event-edit-row');
+  const note = document.getElementById('event-edit-note');
+  if (toggle) toggle.hidden = !canEdit || editingEventName;
+  if (row) row.hidden = !canEdit || !editingEventName;
+  if (note) note.hidden = !canEdit || !editingEventName;
+}
+
+function collapsedName(value) {
+  return String(value || '').trim().replace(/\s+/g, ' ');
+}
+
+function lifeFormError() {
+  const form = document.getElementById('life-form');
+  if (!form || typeof form.querySelector !== 'function') return null;
+  return form.querySelector('.form-error');
+}
+
+function beginEventRename() {
+  if (!pickedEvent) return;
+  editingEventName = true;
+  const input = document.getElementById('event-edit');
+  if (input) input.value = pickedEvent;
+  const error = lifeFormError();
+  if (error) error.textContent = '';
+  renderEvents();
+  if (input && typeof input.focus === 'function') input.focus();
+}
+
+async function renameEventType(from, to) {
+  const previous = collapsedName(from);
+  const next = collapsedName(to).slice(0, 80);
+  const error = lifeFormError();
+  if (error) error.textContent = '';
+  if (!previous) {
+    if (error) error.textContent = 'Choose a type.';
+    return '';
+  }
+  if (!next) {
+    if (error) error.textContent = 'Enter a type.';
+    return '';
+  }
+  const items = readCatalog(EVENTS_KEY, STARTER_EVENTS);
+  const conflict = items.find((name) => name.toLowerCase() === next.toLowerCase() && name.toLowerCase() !== previous.toLowerCase());
+  if (conflict) {
+    if (error) error.textContent = 'That type already exists.';
+    return '';
+  }
+  const index = items.findIndex((name) => name.toLowerCase() === previous.toLowerCase());
+  const priorItems = items.slice();
+  if (index >= 0) items[index] = next;
+  else items.push(next);
+  localStorage.setItem(EVENTS_KEY, JSON.stringify(items));
+  const priorPicked = pickedEvent;
+  pickedEvent = next;
+  editingEventName = false;
+  try {
+    await getJson('/api/event-types/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: previous, to: next }),
+    });
+    try {
+      await refreshAll();
+    } catch {
+      // The renamed type is already stored. A later refresh shows it.
+    }
+  } catch (err) {
+    localStorage.setItem(EVENTS_KEY, JSON.stringify(priorItems));
+    pickedEvent = priorPicked;
+    editingEventName = true;
+    if (error) error.textContent = err.message || 'The type could not be saved.';
+    renderEvents();
+    return '';
+  }
+  const input = document.getElementById('event-edit');
+  if (input) input.value = '';
+  renderEvents();
+  return next;
 }
 
 function renderBathChoices() {
@@ -803,6 +898,8 @@ function resetCheckInState() {
   pickedUrineColor = '';
   pickedUrineAmount = '';
   pickedEvent = '';
+  editingLifeEventId = '';
+  editingEventName = false;
   pickedEmotions = new Set();
   mealNutrition = null;
   const amount = document.getElementById('meal-amount');
@@ -813,6 +910,12 @@ function resetCheckInState() {
   if (drinkNew) drinkNew.value = '';
   const eventNew = document.getElementById('event-new');
   if (eventNew) eventNew.value = '';
+  const eventEdit = document.getElementById('event-edit');
+  if (eventEdit) eventEdit.value = '';
+  const lifeSubmit = document.getElementById('life-submit');
+  if (lifeSubmit) lifeSubmit.textContent = 'Save life event';
+  const lifeTitle = document.getElementById('life-form-title');
+  if (lifeTitle) lifeTitle.textContent = 'Life event';
   const lifeDesc = document.getElementById('life-description');
   if (lifeDesc) lifeDesc.value = '';
   const bathNote = document.getElementById('bath-note');
@@ -1122,9 +1225,90 @@ function emptyTrends(days) {
   };
 }
 
+function updatePreviewLifeEvent(id, body) {
+  if (!body || body.type !== 'life_event') {
+    const error = new Error('Only a life event can be edited here.');
+    error.status = 400;
+    throw error;
+  }
+  const title = collapsedName(body.title).slice(0, 200);
+  if (!title) {
+    const error = new Error('Choose a type.');
+    error.status = 400;
+    throw error;
+  }
+  const description = collapsedName(body.description || '').slice(0, 4000);
+  const entries = readPreviewEntries();
+  const index = entries.findIndex((entry) => entry.id === id && entry.type === 'life_event');
+  if (index < 0) {
+    const error = new Error('That life event was not found.');
+    error.status = 404;
+    throw error;
+  }
+  const updated = {
+    ...entries[index],
+    occurredAt: body.occurredAt,
+    title,
+    savedAt: new Date().toISOString(),
+  };
+  if (description) updated.description = description;
+  else delete updated.description;
+  entries[index] = updated;
+  writePreviewEntries(entries);
+  return { entry: updated };
+}
+
+function renamePreviewEventType(body) {
+  const from = collapsedName(body && body.from).slice(0, 80);
+  const to = collapsedName(body && body.to).slice(0, 80);
+  if (!from || !to) {
+    const error = new Error('Enter a type.');
+    error.status = 400;
+    throw error;
+  }
+  const source = from.toLowerCase();
+  const entries = readPreviewEntries();
+  let updated = 0;
+  for (const entry of entries) {
+    if (entry.type !== 'life_event') continue;
+    if (collapsedName(entry.title).toLowerCase() !== source) continue;
+    entry.title = to;
+    updated += 1;
+  }
+  writePreviewEntries(entries);
+  return { name: to, updated };
+}
+
+function clearPreviewEntries(body) {
+  const ids = new Set(Array.isArray(body && body.ids) ? body.ids.filter((id) => typeof id === 'string' && id) : []);
+  if (ids.size > 5000) {
+    const error = new Error('Too many check-ins to clear at once.');
+    error.status = 400;
+    throw error;
+  }
+  const entries = readPreviewEntries();
+  const kept = entries.filter((entry) => !(
+    ids.has(entry.id) && entry.type === 'location' && entry.source !== 'trip'
+  ));
+  writePreviewEntries(kept);
+  return { removed: entries.length - kept.length };
+}
+
 function localApi(url, options) {
   const path = url.split('?')[0];
   const method = ((options && options.method) || 'GET').toUpperCase();
+  if (path === '/api/entries/clear' && method === 'POST') {
+    return clearPreviewEntries(JSON.parse(options.body));
+  }
+  const entryMatch = path.match(/^\/api\/entries\/([^/]+)$/);
+  if (entryMatch && method === 'PATCH') {
+    let id = entryMatch[1];
+    try { id = decodeURIComponent(id); } catch { /* Keep the raw segment. */ }
+    return updatePreviewLifeEvent(id, JSON.parse(options.body));
+  }
+  if (path === '/api/event-types/rename' && method === 'POST') {
+    return renamePreviewEventType(JSON.parse(options.body));
+  }
   if (path === '/api/entries' && method === 'GET') return previewEntriesResponse(url);
   if (path === '/api/entries' && method === 'POST') return savePreviewEntry(JSON.parse(options.body));
   if (path === '/api/trends' && method === 'GET') {
@@ -1270,6 +1454,14 @@ function renderList(entries, query) {
     saved.className = 'saved';
     saved.textContent = `Saved ${formatWhen(entry.savedAt)}`;
     article.append(saved);
+    if (entry.type === 'life_event') {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'settings-link entry-edit';
+      edit.textContent = 'Edit';
+      edit.addEventListener('click', () => openLifeEventEditor(entry));
+      article.append(edit);
+    }
     if (entry.type === 'location' && Number.isFinite(entry.latitude) && Number.isFinite(entry.longitude)) {
       article.tabIndex = 0;
       article.setAttribute('role', 'button');
@@ -1412,6 +1604,9 @@ function ensureMap() {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(map);
     markerLayer = L.layerGroup().addTo(map);
+    if (window.attachPrivacyMap) privacyMap = window.attachPrivacyMap(map,
+      () => Number.isFinite(liveLatitude) && Number.isFinite(liveLongitude) ? { lat: liveLatitude, lon: liveLongitude } : null,
+      () => { followMe = false; syncFollowToggle(); });
   }
   return map;
 }
@@ -1429,6 +1624,7 @@ function placeHereMarker(latitude, longitude) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
   if (!ensureMap()) return;
   const latlng = [latitude, longitude];
+  if (privacyMap) privacyMap.locationChanged();
   if (!hereMarker) {
     hereMarker = L.marker(latlng, {
       icon: hereIcon(),
@@ -1453,6 +1649,24 @@ function stopHereWatch() {
   hereWatchId = null;
 }
 
+function leftSavedCell(latitude, longitude) {
+  const previous = latestLocationCheckIn();
+  if (!previous || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return false;
+  const current = LocationCheckIns.gridCell(latitude, longitude);
+  const saved = LocationCheckIns.gridCell(previous.latitude, previous.longitude);
+  return current.south !== saved.south || current.west !== saved.west;
+}
+
+function noteLiveCell(latitude, longitude) {
+  liveLatitude = latitude;
+  liveLongitude = longitude;
+  if (!tracking || recording) return;
+  if (typeof window === 'undefined' || typeof window.setTimeout !== 'function') return;
+  const wait = msUntilDue();
+  const remaining = scheduledFor > 0 ? scheduledFor - Date.now() : Infinity;
+  if (wait + 1000 < remaining) scheduleIn(wait);
+}
+
 function readAltitude(coords) {
   const altitude = coords && coords.altitude;
   return Number.isFinite(altitude) ? altitude : null;
@@ -1474,32 +1688,35 @@ function locationBody(position, manual) {
 }
 
 function startHereWatch() {
-  if (!tracking || !mapTabOpen()) {
+  if (!tracking) {
     stopHereWatch();
-    if (!tracking) clearHereMarker();
+    clearHereMarker();
     return;
   }
   if (hereWatchId != null) return;
   const geo = navigator.geolocation;
-    if (!geo || typeof geo.watchPosition !== 'function') {
+  if (!geo || typeof geo.watchPosition !== 'function') {
     if (!geo || hereFixPending || typeof geo.getCurrentPosition !== 'function') return;
     hereFixPending = true;
     readPosition().then((position) => {
-      if (!tracking || !mapTabOpen()) return;
-      placeHereMarker(position.coords.latitude, position.coords.longitude);
+      if (!tracking) return;
+      const { latitude, longitude } = position.coords;
+      if (mapTabOpen()) placeHereMarker(latitude, longitude);
+      noteLiveCell(latitude, longitude);
     }).catch(() => {}).finally(() => {
       hereFixPending = false;
     });
     return;
   }
   hereWatchId = geo.watchPosition((position) => {
-    if (!tracking || !mapTabOpen()) {
+    if (!tracking) {
       stopHereWatch();
-      if (!tracking) clearHereMarker();
+      clearHereMarker();
       return;
     }
     const { latitude, longitude } = position.coords;
-    placeHereMarker(latitude, longitude);
+    if (mapTabOpen()) placeHereMarker(latitude, longitude);
+    noteLiveCell(latitude, longitude);
   }, () => {}, {
     enableHighAccuracy: true,
     maximumAge: 1000,
@@ -1541,7 +1758,7 @@ function heatCellsFor(points) {
   const cells = new Map();
   for (const point of points) {
     const { south, west, north, east, key } = mapCell(point.latitude, point.longitude);
-    const cell = cells.get(key) || { south, west, north, east, count: 0 };
+    const cell = cells.get(key) || { key, south, west, north, east, count: 0 };
     cell.count += 1;
     cells.set(key, cell);
   }
@@ -1619,6 +1836,8 @@ function renderMap(entries) {
   const points = locationPoints(entries);
   const count = document.getElementById('map-count');
   if (!ensureMap()) return;
+  const hint = document.getElementById('map-clear-hint');
+  if (hint) hint.hidden = points.length === 0;
   if (!points.length) {
     count.textContent = '';
     markerLayer.clearLayers();
@@ -1632,16 +1851,49 @@ function renderMap(entries) {
   const drawn = heatCellsFor(points);
   const shapes = drawn.map((cell) => {
     const fill = heatFill(cell.count);
-    const label = cell.count === 1 ? '1 check-in in this cell' : `${cell.count} check-ins in this cell`;
-    return L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
+    const shape = L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
       stroke: false,
       weight: 0,
       fillColor: fill,
       fillOpacity: 0.82,
-    }).bindPopup(label);
+    });
+    shape.bindPopup(cellPopup(cell));
+    return shape;
   });
   shapes.forEach((shape) => shape.addTo(markerLayer));
   window.setTimeout(() => map.invalidateSize(), 0);
+}
+
+function cellPopup(cell) {
+  const points = locationPoints(allEntries).filter((point) => mapCell(point.latitude, point.longitude).key === cell.key);
+  const wrap = document.createElement('div');
+  const text = document.createElement('p');
+  text.textContent = points.length === 1 ? '1 check-in in this cell' : `${points.length} check-ins in this cell`;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'clear-cell';
+  button.textContent = 'Clear this cell';
+  button.addEventListener('click', () => { void clearMapCell(cell); });
+  wrap.append(text, button);
+  return wrap;
+}
+
+async function clearMapCell(cell) {
+  const points = locationPoints(allEntries).filter((point) => mapCell(point.latitude, point.longitude).key === cell.key);
+  if (!points.length) return;
+  const noun = points.length === 1 ? '1 check-in' : `${points.length} check-ins`;
+  if (!window.confirm(`Clear ${noun} in this cell? They are removed from the journal.`)) return;
+  try {
+    await getJson('/api/entries/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: points.map((point) => point.id) }),
+    });
+    if (map) map.closePopup();
+    await refreshAll();
+  } catch (error) {
+    setMapNote(error.message || 'The cell could not be cleared.');
+  }
 }
 
 function entrySearchText(entry) {
@@ -1704,6 +1956,7 @@ function clearTimer() {
     window.clearTimeout(timer);
     timer = null;
   }
+  scheduledFor = 0;
 }
 
 function intervalMinutes() {
@@ -1730,7 +1983,8 @@ function msUntilDue() {
   const previous = latestLocationCheckIn();
   return LocationCheckIns.checkDelay(
     Date.now(), intervalMs(), checked == null ? NaN : Number(checked),
-    previous ? new Date(previous.savedAt).getTime() : NaN
+    previous ? new Date(previous.savedAt).getTime() : NaN,
+    leftSavedCell(liveLatitude, liveLongitude)
   );
 }
 
@@ -1750,14 +2004,17 @@ function scheduleIn(ms) {
   if (!Number.isFinite(delay) || delay < 0) delay = intervalMs();
   const max = 2147483647;
   if (delay > max) {
+    scheduledFor = Date.now() + delay;
     timer = window.setTimeout(() => {
       timer = null;
       scheduleIn(delay - max);
     }, max);
     return;
   }
+  scheduledFor = Date.now() + delay;
   timer = window.setTimeout(() => {
     timer = null;
+    scheduledFor = 0;
     void tick();
   }, delay);
 }
@@ -1849,9 +2106,12 @@ async function recordPosition() {
     return 'skip';
   }
   const checkedAt = Date.now();
+  liveLatitude = latitude;
+  liveLongitude = longitude;
   localStorage.setItem(LAST_CHECK_KEY, String(checkedAt));
   if (!LocationCheckIns.shouldSaveAutomatic({ latitude, longitude }, latestLocationCheckIn(), checkedAt)) {
-    setStatus(`Location checked. Still in the same grid cell, so no extra check-in was saved. ${nextCheckInSentence(intervalMs())}`);
+    const wait = msUntilDue();
+    setStatus(`Location checked. Still in the same grid cell, so no extra check-in was saved. ${nextCheckInSentence(wait > 0 ? wait : intervalMs())}`);
     return 'skip';
   }
   try {
@@ -1899,7 +2159,8 @@ async function tick() {
     recording = false;
   }
   if (!tracking || outcome === 'stopped') return;
-  scheduleIn(intervalMs());
+  const wait = msUntilDue();
+  scheduleIn(wait > 0 ? wait : intervalMs());
 }
 
 async function keepScreenAwake() {
@@ -1978,7 +2239,7 @@ function syncBristol() {
   renderBathChoices();
 }
 
-function bindForm(id, build) {
+function bindForm(id, build, endpoint) {
   const form = document.getElementById(id);
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1988,8 +2249,11 @@ function bindForm(id, build) {
     button.disabled = true;
     try {
       const payload = build(new FormData(form));
-      await getJson('/api/entries', {
-        method: 'POST',
+      const target = typeof endpoint === 'function'
+        ? endpoint(payload)
+        : { url: '/api/entries', method: 'POST' };
+      await getJson(target.url, {
+        method: target.method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -2076,7 +2340,11 @@ function bindForms() {
       title,
       description,
     };
-  });
+  }, () => (
+    editingLifeEventId
+      ? { url: `/api/entries/${encodeURIComponent(editingLifeEventId)}`, method: 'PATCH' }
+      : { url: '/api/entries', method: 'POST' }
+  ));
   bindForm('mood-form', (data) => {
     const moodScore = Number(data.get('moodScore'));
     if (!Number.isInteger(moodScore) || moodScore < 1 || moodScore > 10) throw new Error('Choose a score from 1 to 10.');
@@ -2124,6 +2392,15 @@ function bindForms() {
     if (event.key !== 'Enter') return;
     event.preventDefault();
     addTypedEvent();
+  });
+  document.getElementById('event-edit-toggle').addEventListener('click', beginEventRename);
+  document.getElementById('event-rename').addEventListener('click', () => {
+    void renameEventType(pickedEvent, document.getElementById('event-edit').value);
+  });
+  document.getElementById('event-edit').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    void renameEventType(pickedEvent, event.target.value);
   });
   document.getElementById('mood-score').addEventListener('input', syncMoodFace);
   document.getElementById('mood-emotion-add').addEventListener('click', addTypedEmotion);
@@ -2295,6 +2572,8 @@ async function readStepReading() {
 function openCheckIn(kind) {
   const layer = document.getElementById('checkin');
   if (!layer) return;
+  editingLifeEventId = '';
+  editingEventName = false;
   document.querySelectorAll('.log-panel').forEach((el) => {
     el.hidden = el.dataset.panel !== kind;
   });
@@ -2302,10 +2581,41 @@ function openCheckIn(kind) {
   const source = document.querySelector(`.actions button[data-open="${kind}"]`);
   const label = source && source.querySelector('span');
   if (heading && label) heading.textContent = label.textContent;
+  const lifeTitle = document.getElementById('life-form-title');
+  if (lifeTitle) lifeTitle.textContent = 'Life event';
+  const lifeSubmit = document.getElementById('life-submit');
+  if (lifeSubmit) lifeSubmit.textContent = 'Save life event';
   layer.hidden = false;
   stampCheckInTimes();
+  if (kind === 'life') {
+    pickedEvent = '';
+    const description = document.getElementById('life-description');
+    if (description) description.value = '';
+    renderEvents();
+  }
   if (kind === 'bathroom') syncBristol();
   if (kind === 'dose') renderDoseForm();
+}
+
+function openLifeEventEditor(entry) {
+  openCheckIn('life');
+  editingLifeEventId = entry.id;
+  const heading = document.getElementById('checkin-heading');
+  if (heading) heading.textContent = 'Edit life event';
+  const lifeTitle = document.getElementById('life-form-title');
+  if (lifeTitle) lifeTitle.textContent = 'Edit life event';
+  const lifeSubmit = document.getElementById('life-submit');
+  if (lifeSubmit) lifeSubmit.textContent = 'Save changes';
+  const when = document.getElementById('life-when');
+  if (when) {
+    when.value = toDatetimeLocal(new Date(entry.occurredAt));
+    syncWhenDisplay(when);
+  }
+  const description = document.getElementById('life-description');
+  if (description) description.value = entry.description || '';
+  pickedEvent = entry.title || '';
+  editingEventName = false;
+  renderEvents();
 }
 
 function closeCheckIn() {

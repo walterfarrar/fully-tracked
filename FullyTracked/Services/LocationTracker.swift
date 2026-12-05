@@ -64,6 +64,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     private var configured = false
     private var floorConfigured = false
     private var lastAcceptedAt: Date?
+    private var lastSavedLatitude: Double?
+    private var lastSavedLongitude: Double?
     private var lastAutomaticCheckAt: Date?
     private var manualCheckIn = false
     /// Retain our explicit authorization requirement for background check-ins.
@@ -102,7 +104,9 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         }
         PlaceNamer.attach(container)
         MotionActivityMonitor.shared.attach(container)
-        lastAcceptedAt = (try? JournalQueries.latestCheckIn(in: container.mainContext))?.savedAt
+        if let latest = try? JournalQueries.latestCheckIn(in: container.mainContext) {
+            rememberSavedCheckIn(latest)
+        }
         if let latest = try? JournalQueries.latestCheckIn(in: container.mainContext, byOccurrence: true) {
             if let latitude = latest.latitude, let longitude = latest.longitude {
                 latestFix = LocationFix(
@@ -344,7 +348,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
             statusLine = "Location check-ins are off. A one-time check-in still saves when you ask."
             return
         }
-        statusLine = "Location is checked about every \(intervalMinutes) minutes, including while the phone is locked. The same grid cell is saved at most once an hour. Timing depends on location updates from iOS."
+        statusLine = "In the same grid cell, check-ins are about once an hour. Leaving that cell returns to every \(intervalMinutes) minutes. Timing depends on location updates from iOS."
     }
 
     private func finishManual(message: String) {
@@ -354,7 +358,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         lastEvent = message
     }
 
-    /// Evaluate once per interval, saving a new cell or an hourly same-cell check-in.
+    /// Same-cell readings save about once an hour. A reading outside that cell
+    /// drops the hourly hold and saves once the chosen interval has elapsed.
     /// A manual check-in bypasses both limits. All automatic readings use this path.
     private func consume(_ fixes: [LocationFix], manual: Bool) {
         guard manual || trackingEnabled else { return }
@@ -394,6 +399,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         }
 
         let previous = lastAcceptedAt
+        let previousLatitude = lastSavedLatitude
+        let previousLongitude = lastSavedLongitude
         lastAcceptedAt = Date()
         let entry = JournalEntry(type: .location, occurredAt: fix.timestamp)
         entry.latitude = fix.latitude
@@ -405,8 +412,12 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         context.insert(entry)
         do {
             try context.save()
+            lastSavedLatitude = fix.latitude
+            lastSavedLongitude = fix.longitude
         } catch {
             lastAcceptedAt = previous
+            lastSavedLatitude = previousLatitude
+            lastSavedLongitude = previousLongitude
             context.delete(entry)
             if manual || announce {
                 lastEvent = "The check-in could not be saved. No substitute reading was stored."
@@ -432,10 +443,44 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         return true
     }
 
+    /// The saved-cell memory follows the journal after a check-in is removed.
+    func reloadSavedCheckIn() {
+        guard let context = container?.mainContext else { return }
+        do {
+            if let latest = try JournalQueries.latestCheckIn(in: context) {
+                rememberSavedCheckIn(latest)
+            } else {
+                lastAcceptedAt = nil
+                lastSavedLatitude = nil
+                lastSavedLongitude = nil
+            }
+        } catch {
+            return
+        }
+    }
+
+    private func rememberSavedCheckIn(_ entry: JournalEntry) {
+        lastAcceptedAt = entry.savedAt
+        lastSavedLatitude = entry.latitude
+        lastSavedLongitude = entry.longitude
+    }
+
+    /// True when this reading is outside the grid cell of the last saved check-in.
+    /// Continuous location updates use this to leave same-cell mode immediately.
+    private func hasLeftSavedCell(_ fix: LocationFix) -> Bool {
+        guard let latitude = lastSavedLatitude, let longitude = lastSavedLongitude,
+              latitude.isFinite, longitude.isFinite else { return false }
+        let current = LocationGridCell(latitude: fix.latitude, longitude: fix.longitude)
+        let saved = LocationGridCell(latitude: latitude, longitude: longitude)
+        return current != saved
+    }
+
     private func shouldSaveAutomatic(_ fix: LocationFix, at now: Date) -> Bool {
+        let leftCell = hasLeftSavedCell(fix)
         guard LocationCheckInPolicy.isCheckDue(
             now: now, intervalMinutes: intervalMinutes,
-            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: lastAcceptedAt
+            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: lastAcceptedAt,
+            leftPreviousCell: leftCell
         ) else { return false }
 
         // Read the latest saved check-in, including imports, manual saves, and
@@ -448,26 +493,31 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
             lastEvent = "The last check-in could not be read. This check will retry when location updates arrive."
             return false
         }
-        guard LocationCheckInPolicy.isCheckDue(
-            now: now, intervalMinutes: intervalMinutes,
-            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: previous?.savedAt
-        ) else { return false }
-
-        // Persist even a skipped check so reopening the app does not check early.
-        lastAutomaticCheckAt = now
-        UserDefaults.standard.set(now, forKey: Self.lastCheckKey)
+        if let previous {
+            rememberSavedCheckIn(previous)
+        }
         let previousCell: LocationGridCell?
         if let latitude = previous?.latitude, let longitude = previous?.longitude {
             previousCell = LocationGridCell(latitude: latitude, longitude: longitude)
         } else {
             previousCell = nil
         }
+        let currentCell = LocationGridCell(latitude: fix.latitude, longitude: fix.longitude)
+        let confirmedLeft = previousCell != nil && currentCell != previousCell
+        guard LocationCheckInPolicy.isCheckDue(
+            now: now, intervalMinutes: intervalMinutes,
+            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: previous?.savedAt,
+            leftPreviousCell: confirmedLeft
+        ) else { return false }
+
+        lastAutomaticCheckAt = now
+        UserDefaults.standard.set(now, forKey: Self.lastCheckKey)
         let shouldSave = LocationCheckInPolicy.shouldSave(
-            cell: LocationGridCell(latitude: fix.latitude, longitude: fix.longitude),
+            cell: currentCell,
             previousCell: previousCell, lastSavedAt: previous?.savedAt, now: now
         )
         if !shouldSave {
-            lastEvent = "Location checked. Still in the same grid cell; the next saved check-in waits until an hour has passed or the cell changes."
+            lastEvent = "Location checked. Still in the same grid cell, so the next check-in waits an hour. Leaving the cell returns to the \(intervalMinutes)-minute interval."
         }
         return shouldSave
     }

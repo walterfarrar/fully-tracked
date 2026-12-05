@@ -1,0 +1,106 @@
+import CoreLocation
+import MapKit
+import SwiftUI
+
+struct PrivacyRoutePanel: View {
+    @ObservedObject var model: PrivacyMapModel
+    var current: DrivePoint?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Nearby cameras") {
+                    Toggle("Show mapped ALPR cameras", isOn: $model.showCameras)
+                        .onChange(of: model.showCameras) { _, _ in model.nearby(current, force: true) }
+                    Picker("Radius", selection: $model.radiusMiles) {
+                        Text("2 miles").tag(2)
+                        Text("5 miles").tag(5)
+                        Text("10 miles").tag(10)
+                    }
+                    .onChange(of: model.radiusMiles) { _, _ in model.nearby(current, force: true) }
+                    Text(model.cameraStatus).font(.footnote)
+                    Button("Refresh cameras") { model.nearby(current, force: true) }
+                }
+                Section("Plan a drive") {
+                    TextField("From", text: Binding(get: { model.from }, set: { model.from = $0; model.invalidate(clearPoints: true) }))
+                        .textInputAutocapitalization(.words)
+                    Button("Use my location") { model.from = "Current location"; model.invalidate(clearPoints: true) }
+                    TextField("Destination address", text: Binding(get: { model.to }, set: { model.to = $0; model.invalidate(clearPoints: true) }))
+                        .textInputAutocapitalization(.words)
+                    Toggle("Avoid known cameras", isOn: $model.options.avoidCameras)
+                        .onChange(of: model.options.avoidCameras) { _, _ in model.invalidate() }
+                    Toggle("Avoid toll roads", isOn: $model.options.avoidTolls)
+                        .onChange(of: model.options.avoidTolls) { _, _ in model.invalidate() }
+                    Toggle("Avoid dirt roads", isOn: $model.options.avoidDirt)
+                        .onChange(of: model.options.avoidDirt) { _, _ in model.invalidate() }
+                    Button(model.busy ? "Finding route…" : "Find route") { model.find(current: current) }
+                        .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Reverse / return route") { model.reverse(current: current) }
+                        .disabled(model.busy || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Clear route") { model.invalidate(clearPoints: true); model.routeStatus = "Route cleared." }
+                    if !model.routeStatus.isEmpty { Text(model.routeStatus).font(.footnote) }
+                }
+                if !model.routes.isEmpty {
+                    Section("Routes") {
+                        ForEach(Array(model.routes.enumerated()), id: \.element.id) { index, route in
+                            Button {
+                                model.selected = index
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min")
+                                    Spacer()
+                                    if index == model.selected { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                        Text("Choose a route to see it on the map. Drag a + handle to add a via point; drag A, B, or a numbered point to move it.").font(.footnote)
+                    }
+                }
+                if let route = model.activeRoute {
+                    Section("Directions") {
+                        if route.roadWarning {
+                            Text("The provider reports a toll or unpaved road on this route; review directions.").foregroundStyle(Theme.danger)
+                        }
+                        ForEach(Array(route.instructions.enumerated()), id: \.offset) { index, instruction in
+                            Text("\(index + 1). \(instruction)")
+                        }
+                    }
+                }
+                Section {
+                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
+                    Text("Camera lookups share your area with Overpass. If unavailable, a US/Canada snapshot is downloaded from FlockHopper. Address searches go to Apple; route points go to Valhalla. Planned routes are not saved in your journal.")
+                    Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                    Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)
+                    Link("Routing: Valhalla / FOSSGIS", destination: URL(string: "https://valhalla.openstreetmap.de")!)
+                }
+                .font(.footnote)
+            }
+            .navigationTitle("Cameras & routes")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Map") { dismiss() } } }
+        }
+    }
+}
+
+struct RouteDragHandle: View {
+    var label: String
+    var move: (CGPoint) -> Void
+    @State private var offset = CGSize.zero
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 32, height: 32)
+            .background(.blue, in: Circle())
+            .overlay(Circle().stroke(.white, lineWidth: 2))
+            .shadow(radius: 2)
+            .contentShape(Circle())
+            .offset(offset)
+            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("privacyRouteMap"))
+                .onChanged { offset = $0.translation }
+                .onEnded { value in offset = .zero; move(value.location) })
+            .accessibilityLabel(label == "+" ? "Drag to add route via point" : "Drag route point \(label)")
+    }
+}

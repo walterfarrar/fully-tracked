@@ -31,6 +31,30 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(eitherSideOfZero.west, 0)
     }
 
+    func testLeavingTheCellDropsTheHourlyHold() {
+        let skippedAt = start.addingTimeInterval(1800)
+        XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
+            now: skippedAt.addingTimeInterval(60), intervalMinutes: 30,
+            lastCheckedAt: skippedAt, lastSavedAt: start
+        ))
+        XCTAssertTrue(LocationCheckInPolicy.isCheckDue(
+            now: skippedAt.addingTimeInterval(60), intervalMinutes: 30,
+            lastCheckedAt: skippedAt, lastSavedAt: start, leftPreviousCell: true
+        ))
+        XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
+            now: start.addingTimeInterval(600), intervalMinutes: 30,
+            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+        ))
+        XCTAssertTrue(LocationCheckInPolicy.isCheckDue(
+            now: start.addingTimeInterval(1800), intervalMinutes: 30,
+            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+        ))
+        XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
+            now: start.addingTimeInterval(3600), intervalMinutes: 90,
+            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+        ))
+    }
+
     func testSkippedCheckAdvancesCadenceWithoutPostponingHourlySave() {
         let skippedAt = start.addingTimeInterval(1800)
         XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
@@ -84,5 +108,12 @@ final class LocationCheckInPolicyTests: XCTestCase {
             XCTAssertEqual(cell.east - cell.west, HeatCell.degrees, accuracy: 1e-9)
         }
         XCTAssertNotEqual(cells[0].id, cells[1].id)
+        let northwestCell = cells.first { $0.contains(latitude: northwest.latitude!, longitude: northwest.longitude!) }
+        let southeastCell = cells.first { $0.contains(latitude: southeast.latitude!, longitude: southeast.longitude!) }
+        XCTAssertNotNil(northwestCell)
+        XCTAssertNotNil(southeastCell)
+        XCTAssertNotEqual(northwestCell?.id, southeastCell?.id)
+        XCTAssertTrue(northwestCell?.contains(latitude: sameQuarter.latitude!, longitude: sameQuarter.longitude!) == true)
+        XCTAssertFalse(northwestCell?.contains(latitude: southeast.latitude!, longitude: southeast.longitude!) == true)
     }
 }

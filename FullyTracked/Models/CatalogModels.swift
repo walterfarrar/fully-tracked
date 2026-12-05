@@ -137,6 +137,10 @@ final class Substance {
     }
 }
 
+struct CatalogEditError: Error {
+    var message: String
+}
+
 @MainActor
 enum CatalogStore {
     static func addDrink(named raw: String, existing: [Drink], context: ModelContext) -> Drink? {
@@ -179,6 +183,64 @@ enum CatalogStore {
         }
         let event = EventType(name: name, sortIndex: nextIndex(existing.map(\.sortIndex)))
         return insert(event, context: context)
+    }
+
+    /// Renames a life-event type and every life event tagged with the old name.
+    /// A meal or other entry that happens to use the same words is left alone.
+    static func renameEventTag(from oldRaw: String, to raw: String, existing: [EventType], context: ModelContext) throws -> String {
+        let old = FormValues.clean(oldRaw, limit: 80)
+        let name = FormValues.clean(raw, limit: 80)
+        guard !old.isEmpty else { throw CatalogEditError(message: "Choose a type.") }
+        guard !name.isEmpty else { throw CatalogEditError(message: "Enter a type.") }
+        if existing.contains(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+                && $0.name.caseInsensitiveCompare(old) != .orderedSame
+        }) {
+            throw CatalogEditError(message: "That type already exists.")
+        }
+        if name == old {
+            return existing.first { $0.name.caseInsensitiveCompare(old) == .orderedSame }?.name ?? name
+        }
+
+        let event = existing.first { $0.name.caseInsensitiveCompare(old) == .orderedSame }
+        let previousName = event?.name
+        var inserted: EventType?
+        if let event {
+            event.name = name
+        } else {
+            let created = EventType(name: name, sortIndex: nextIndex(existing.map(\.sortIndex)))
+            context.insert(created)
+            inserted = created
+        }
+
+        let entries: [JournalEntry]
+        do {
+            entries = try context.fetch(FetchDescriptor<JournalEntry>(
+                predicate: #Predicate { $0.typeRaw == "life_event" }
+            ))
+        } catch {
+            if let event, let previousName { event.name = previousName }
+            if let inserted { context.delete(inserted) }
+            throw CatalogEditError(message: "The type could not be saved.")
+        }
+
+        var previousTitles: [(JournalEntry, String?)] = []
+        for entry in entries {
+            let title = FormValues.clean(entry.title ?? "", limit: 200)
+            guard title.caseInsensitiveCompare(old) == .orderedSame else { continue }
+            previousTitles.append((entry, entry.title))
+            entry.title = name
+        }
+
+        do {
+            try context.save()
+        } catch {
+            if let event, let previousName { event.name = previousName }
+            if let inserted { context.delete(inserted) }
+            for (entry, title) in previousTitles { entry.title = title }
+            throw CatalogEditError(message: "The type could not be saved.")
+        }
+        return name
     }
 
     static func addEmotion(named raw: String, existing: [Emotion], context: ModelContext) -> Emotion? {

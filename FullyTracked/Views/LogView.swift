@@ -7,6 +7,7 @@ struct LogView: View {
     @Query private var entries: [JournalEntry]
     @State private var filter: EntryType?
     @State private var query = ""
+    @State private var lifeEventEdit: EditableLifeEvent?
 
     private var filtered: [JournalEntry] {
         let typed: [JournalEntry]
@@ -97,6 +98,14 @@ struct LogView: View {
         .padding(.top, 18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.background)
+        .sheet(item: $lifeEventEdit) { edit in
+            LifeEventForm(
+                entryID: edit.id,
+                occurredAt: edit.occurredAt,
+                title: edit.title,
+                details: edit.details
+            )
+        }
     }
 
     private var logTypes: [EntryType] {
@@ -131,7 +140,20 @@ struct LogView: View {
 
     @ViewBuilder
     private func row(_ entry: JournalEntry) -> some View {
-        if showsOnMap(entry), let latitude = entry.latitude, let longitude = entry.longitude {
+        if entry.entryType == .lifeEvent {
+            Button {
+                lifeEventEdit = EditableLifeEvent(
+                    id: entry.id,
+                    occurredAt: entry.occurredAt,
+                    title: entry.title,
+                    details: entry.descriptionText ?? ""
+                )
+            } label: {
+                rowLabel(entry)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Edits this life event")
+        } else if showsOnMap(entry), let latitude = entry.latitude, let longitude = entry.longitude {
             Button {
                 navigation.showOnMap(latitude: latitude, longitude: longitude)
             } label: {
@@ -178,6 +200,13 @@ struct LogView: View {
         context.delete(entry)
         try? context.save()
     }
+}
+
+private struct EditableLifeEvent: Identifiable {
+    let id: UUID
+    let occurredAt: Date
+    let title: String?
+    let details: String
 }
 
 private struct DayGroup: Identifiable {

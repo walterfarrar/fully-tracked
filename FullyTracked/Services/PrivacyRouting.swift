@@ -1,0 +1,442 @@
+import CoreLocation
+import Combine
+import Foundation
+import MapKit
+
+struct DrivePoint: Equatable, Sendable {
+    var lat: Double
+    var lon: Double
+    var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
+    var valid: Bool { lat.isFinite && lon.isFinite && abs(lat) <= 90 && abs(lon) <= 180 }
+}
+
+struct MappedCamera: Identifiable, Sendable {
+    var id: String
+    var point: DrivePoint
+    var brand: String
+    var operatorName: String
+}
+
+struct CameraLoad: Sendable {
+    var points: [MappedCamera]
+    var source = "OpenStreetMap / Overpass"
+}
+
+private actor CameraSnapshots {
+    static let shared = CameraSnapshots()
+    private var cache: [String: (Date, [MappedCamera])] = [:]
+    private struct Metadata: Decodable { var version: Int; var count: Int; var build: String; var brands: [String] }
+
+    func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
+        var points: [MappedCamera] = []
+        for country in ["us", "ca"] {
+            let all: [MappedCamera]
+            if let (at, cached) = cache[country], Date().timeIntervalSince(at) < 3600 { all = cached }
+            else {
+                let base = "https://tiles.dontgetflocked.com/cameras-\(country)-hourly-index"
+                var request = URLRequest(url: URL(string: "\(base).json")!)
+                request.timeoutInterval = 35
+                let (metadataData, metadataResponse) = try await URLSession.shared.data(for: request)
+                guard (metadataResponse as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable. Please retry.") }
+                let metadata = try JSONDecoder().decode(Metadata.self, from: metadataData)
+                guard metadata.version == 1, metadata.count > 0 else { throw RoutingFailure("Camera index incomplete. Please retry.") }
+                var components = URLComponents(string: "\(base).bin")!
+                components.queryItems = [URLQueryItem(name: "build", value: metadata.build)]
+                request.url = components.url!
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable. Please retry.") }
+                all = try PrivacyRouting.decodeCameraIndex(data, count: metadata.count, brands: metadata.brands, country: country)
+                cache[country] = (Date(), all)
+            }
+            points += all.filter { bounds.contains($0.point) }
+        }
+        return CameraLoad(points: points, source: "US/Canada hourly index via FlockHopper")
+    }
+}
+
+struct DriveRoute: Identifiable {
+    let id = UUID()
+    var shape: [DrivePoint]
+    var legs: [[DrivePoint]]
+    var instructions: [String]
+    var miles: Double
+    var seconds: Double
+    var roadWarning: Bool
+}
+
+struct DriveOptions {
+    var avoidCameras = true
+    var avoidTolls = true
+    var avoidDirt = true
+}
+
+struct CameraBounds: Equatable {
+    var south: Double
+    var west: Double
+    var north: Double
+    var east: Double
+
+    init(points: [DrivePoint], padding: Double) throws {
+        guard let first = points.first, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose valid route points.") }
+        let latPadding = padding / 111_320
+        let lonPadding = latPadding / max(0.05, cos(first.lat * .pi / 180))
+        south = max(-90, points.map(\.lat).min()! - latPadding)
+        north = min(90, points.map(\.lat).max()! + latPadding)
+        west = max(-180, points.map(\.lon).min()! - lonPadding)
+        east = min(180, points.map(\.lon).max()! + lonPadding)
+        guard north - south <= 1.5, east - west <= 3 else {
+            throw RoutingFailure("Plan a shorter trip. Camera-aware routing supports local trips (about 100 miles).")
+        }
+    }
+
+    var query: String {
+        let area = "\(south),\(west),\(north),\(east)"
+        return "[out:json][timeout:25];(nwr[\"man_made\"=\"surveillance\"][\"surveillance:type\"~\"^(ALPR|ANPR)$\",i](\(area));nwr[\"man_made\"=\"surveillance\"][\"surveillance:brand\"~\"flock\",i](\(area));nwr[\"man_made\"=\"surveillance\"][\"brand\"~\"flock\",i](\(area)););out center tags;"
+    }
+
+    var ring: [[Double]] { [[west, south], [east, south], [east, north], [west, north], [west, south]] }
+    func contains(_ p: DrivePoint) -> Bool { p.lat >= south && p.lat <= north && p.lon >= west && p.lon <= east }
+
+    func intersects(_ a: DrivePoint, _ b: DrivePoint) -> Bool {
+        var low = 0.0, high = 1.0
+        for (origin, delta, lower, upper) in [(a.lon, b.lon - a.lon, west, east), (a.lat, b.lat - a.lat, south, north)] {
+            if delta == 0 {
+                if origin < lower || origin > upper { return false }
+            } else {
+                let x = (lower - origin) / delta, y = (upper - origin) / delta
+                low = max(low, min(x, y)); high = min(high, max(x, y))
+                if low > high { return false }
+            }
+        }
+        return true
+    }
+}
+
+struct RoutingFailure: LocalizedError {
+    var message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+enum PrivacyRouting {
+    static let metersPerMile = 1609.344
+    static let cameraBuffer = 80.0
+
+    static func decodeCameraIndex(_ data: Data, count: Int, brands: [String], country: String) throws -> [MappedCamera] {
+        let bytes = [UInt8](data)
+        func uint32(_ offset: Int) -> UInt32 {
+            UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8 | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
+        }
+        guard bytes.count >= 16, String(bytes: bytes.prefix(4), encoding: .ascii) == "FHIX",
+              uint32(4) == 1, count >= 0, count <= 1_000_000,
+              Int(uint32(8)) == count, bytes.count == 16 + count * 9 else { throw RoutingFailure("Camera index incomplete. Please retry.") }
+        return try (0..<count).map { index in
+            let lat = Double(Int32(bitPattern: uint32(16 + index * 4))) / 1e6
+            let lon = Double(Int32(bitPattern: uint32(16 + count * 4 + index * 4))) / 1e6
+            let brandID = Int(bytes[16 + count * 8 + index]), point = DrivePoint(lat: lat, lon: lon)
+            guard point.valid, brands.indices.contains(brandID) else { throw RoutingFailure("Invalid camera index. Please retry.") }
+            return MappedCamera(id: "index:\(country):\(index):\(lat):\(lon)", point: point,
+                brand: brandID == 0 ? "ALPR (brand unknown)" : brands[brandID], operatorName: "")
+        }
+    }
+
+    private struct Overpass: Decodable {
+        var remark: String?
+        var elements: [Element]
+        struct Element: Decodable {
+            var type: String
+            var id: Int64
+            var lat: Double?
+            var lon: Double?
+            var center: Center?
+            var tags: [String: String]?
+        }
+        struct Center: Decodable { var lat: Double; var lon: Double }
+    }
+
+    static func cameras(in bounds: CameraBounds) async throws -> CameraLoad {
+        var request = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "data", value: bounds.query)]
+        request.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        let data: Data
+        do {
+            let response = try await URLSession.shared.data(for: request)
+            guard (response.1 as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera service unavailable. Please retry.") }
+            data = response.0
+        } catch {
+            try Task.checkCancellation()
+            guard bounds.west >= -180, bounds.east <= -50, bounds.south >= 15, bounds.north <= 84 else { throw error }
+            return try await CameraSnapshots.shared.cameras(in: bounds)
+        }
+        let result = try JSONDecoder().decode(Overpass.self, from: data)
+        guard result.remark == nil else { throw RoutingFailure("Camera data was incomplete. Please retry.") }
+        var seen = Set<String>()
+        let points: [MappedCamera] = result.elements.compactMap { element in
+            guard let lat = element.lat ?? element.center?.lat, let lon = element.lon ?? element.center?.lon else { return nil }
+            let point = DrivePoint(lat: lat, lon: lon), id = "\(element.type)/\(element.id)"
+            guard point.valid, seen.insert(id).inserted else { return nil }
+            return MappedCamera(id: id, point: point,
+                brand: element.tags?["surveillance:brand"] ?? element.tags?["brand"] ?? "ALPR (brand unknown)",
+                operatorName: element.tags?["operator"] ?? "")
+        }
+        return CameraLoad(points: points)
+    }
+
+    static func payload(points: [DrivePoint], options: DriveOptions, cameras: [MappedCamera]) throws -> [String: Any] {
+        guard points.count >= 2, points.count <= 12, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose 2–12 route points.") }
+        guard !options.avoidCameras || cameras.count <= 14 else { throw RoutingFailure("This trip exceeds the free service’s camera-avoidance limit. Plan a shorter trip.") }
+        let rings: [[[Double]]]
+        if options.avoidCameras { rings = try cameras.map { try CameraBounds(points: [$0.point], padding: cameraBuffer).ring } }
+        else { rings = [] }
+        let locations: [[String: Any]] = points.enumerated().map { index, point in
+            ["lat": point.lat, "lon": point.lon, "type": index == 0 || index == points.count - 1 ? "break" : "break_through"]
+        }
+        return ["locations": locations,
+                "costing": "auto", "units": "miles", "language": "en-US", "alternates": points.count == 2 ? 2 : 0,
+                "costing_options": ["auto": ["exclude_tolls": options.avoidTolls, "exclude_unpaved": options.avoidDirt]],
+                "exclude_polygons": rings]
+    }
+
+    static func plan(points: [DrivePoint], options: DriveOptions) async throws -> (routes: [DriveRoute], cameras: [MappedCamera], source: String) {
+        var box = try CameraBounds(points: points, padding: metersPerMile)
+        var loadedBox: CameraBounds?
+        var load = CameraLoad(points: [])
+        var blocked: [MappedCamera] = []
+        var lastRequestAt = Date.distantPast
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            if options.avoidCameras, loadedBox != box { load = try await cameras(in: box); loadedBox = box }
+            let known = load.points
+            let wait = max(0, 1.1 - Date().timeIntervalSince(lastRequestAt))
+            if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            lastRequestAt = Date()
+            var request = URLRequest(url: URL(string: "https://valhalla1.openstreetmap.de/route")!)
+            request.httpMethod = "POST"; request.timeoutInterval = 40
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("com.fullyversed.fullytracked", forHTTPHeaderField: "X-Client-Id")
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload(points: points, options: options, cameras: blocked))
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw RoutingFailure("No route found, or the routing service is unavailable. Try moving an endpoint or changing avoidance settings.")
+            }
+            let result = try JSONDecoder().decode(RouteResponse.self, from: data)
+            let routes = try ([result.trip] + (result.alternates ?? []).map(\.trip)).map { try $0.route(options: options) }
+            if options.avoidCameras, routes.contains(where: { $0.shape.contains(where: { !box.contains($0) }) }) {
+                box = try CameraBounds(points: points + routes.flatMap(\.shape), padding: metersPerMile)
+                continue
+            }
+            let buffers = try known.map { try CameraBounds(points: [$0.point], padding: cameraBuffer) }
+            let accepted = routes.filter { route in
+                !options.avoidCameras || !buffers.contains { buffer in
+                    zip(route.shape, route.shape.dropFirst()).contains { buffer.intersects($0.0, $0.1) }
+                }
+            }
+            if accepted.isEmpty {
+                let encounters = try routes.map { route in
+                    try known.filter { camera in
+                        let buffer = try CameraBounds(points: [camera.point], padding: cameraBuffer)
+                        return zip(route.shape, route.shape.dropFirst()).contains { buffer.intersects($0.0, $0.1) }
+                    }
+                }.min { $0.count < $1.count } ?? []
+                let added = encounters.filter { camera in !blocked.contains { $0.id == camera.id } }
+                guard !added.isEmpty else { throw RoutingFailure("No route avoids the known camera buffers. Move an endpoint or turn off camera avoidance.") }
+                blocked += added
+                guard blocked.count <= 14 else { throw RoutingFailure("This trip exceeds the free service’s camera-avoidance limit. Plan a shorter trip.") }
+                continue
+            }
+            return (accepted, known, load.source)
+        }
+        throw RoutingFailure("No camera-avoiding route found within the free service limits. Try a shorter trip.")
+    }
+
+    static func decodePolyline(_ encoded: String) throws -> [DrivePoint] {
+        let bytes = Array(encoded.utf8)
+        var index = 0, lat = 0, lon = 0, points: [DrivePoint] = []
+        func component() throws -> Int {
+            var result = 0, shift = 0, byte = 0
+            repeat {
+                guard index < bytes.count, bytes[index] >= 63, bytes[index] <= 126, shift <= 30 else { throw RoutingFailure("Invalid route geometry.") }
+                byte = Int(bytes[index]) - 63; index += 1
+                result |= (byte & 31) << shift; shift += 5
+            } while byte >= 32
+            return result & 1 != 0 ? ~(result >> 1) : result >> 1
+        }
+        while index < bytes.count {
+            lat += try component(); lon += try component()
+            let point = DrivePoint(lat: Double(lat) / 1e6, lon: Double(lon) / 1e6)
+            guard point.valid else { throw RoutingFailure("Invalid route geometry.") }
+            points.append(point)
+        }
+        guard points.count >= 2 else { throw RoutingFailure("Invalid route geometry.") }
+        return points
+    }
+
+    private struct RouteResponse: Decodable {
+        var trip: Trip
+        var alternates: [Alternate]?
+        struct Alternate: Decodable { var trip: Trip }
+        struct Trip: Decodable {
+            var status: Int
+            var summary: Summary
+            var legs: [Leg]
+            struct Summary: Decodable { var length: Double; var time: Double }
+            struct Leg: Decodable {
+                var shape: String
+                var maneuvers: [Maneuver]
+            }
+            struct Maneuver: Decodable { var instruction: String; var toll: Bool?; var unpaved: Bool? }
+            func route(options: DriveOptions) throws -> DriveRoute {
+                guard status == 0, !legs.isEmpty else { throw RoutingFailure("No route found with these settings.") }
+                let shapes = try legs.map { try PrivacyRouting.decodePolyline($0.shape) }
+                return DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes,
+                    instructions: legs.flatMap { $0.maneuvers.map(\.instruction) }, miles: summary.length, seconds: summary.time,
+                    roadWarning: legs.contains { $0.maneuvers.contains { (options.avoidTolls && $0.toll == true) || (options.avoidDirt && $0.unpaved == true) } })
+            }
+        }
+    }
+}
+
+@MainActor
+final class PrivacyMapModel: ObservableObject {
+    @Published var cameras: [MappedCamera] = []
+    @Published var routes: [DriveRoute] = []
+    @Published var selected = 0
+    @Published var cameraStatus = "Allow location to find nearby cameras."
+    @Published var routeStatus = ""
+    @Published var busy = false
+    @Published var from = "Current location"
+    @Published var to = ""
+    @Published var options = DriveOptions()
+    @Published var showCameras = true
+    @Published var radiusMiles = 5
+    var points: [DrivePoint] = []
+    private var cameraTask: Task<Void, Never>?
+    private var cameraLoading = false
+    private var cameraToken = UUID()
+    private var routeTask: Task<Void, Never>?
+    private var nearbyKey = ""
+    private var nearbyAt = Date.distantPast
+    private var nearbyCenter: DrivePoint?
+    private var nearbyCameras: [MappedCamera] = []
+    private var nearbyRadius = 0
+    private var nearbySource = "OpenStreetMap / Overpass"
+    var activeRoute: DriveRoute? { routes.indices.contains(selected) ? routes[selected] : nil }
+
+    func nearby(_ point: DrivePoint?, force: Bool = false) {
+        guard showCameras else { cameraTask?.cancel(); cameras = []; cameraStatus = "Cameras hidden"; return }
+        guard let point else { cameraStatus = "Allow location to find nearby cameras."; return }
+        guard force || !cameraLoading else { return }
+        let key = "\((point.lat * 1000).rounded()),\((point.lon * 1000).rounded()),\(radiusMiles)"
+        let radius = Double(radiusMiles) * PrivacyRouting.metersPerMile
+        let origin = CLLocation(latitude: point.lat, longitude: point.lon)
+        if !force, let nearbyCenter, nearbyRadius == radiusMiles, Date().timeIntervalSince(nearbyAt) < 600,
+           origin.distance(from: CLLocation(latitude: nearbyCenter.lat, longitude: nearbyCenter.lon)) < radius * 0.2 {
+            cameras = nearbyCameras.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
+            cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(nearbySource)"
+            return
+        }
+        guard force || key != nearbyKey || Date().timeIntervalSince(nearbyAt) >= 600 else { return }
+        nearbyKey = key
+        cameraTask?.cancel()
+        cameraLoading = true
+        let token = UUID(); cameraToken = token
+        cameraTask = Task {
+            defer { if cameraToken == token { cameraLoading = false } }
+            cameraStatus = "Loading mapped cameras…"
+            do {
+                let result = try await PrivacyRouting.cameras(in: CameraBounds(points: [point], padding: radius * 1.25))
+                try Task.checkCancellation()
+                nearbyCameras = result.points; nearbyCenter = point; nearbyRadius = radiusMiles; nearbyAt = Date(); nearbySource = result.source
+                cameras = result.points.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
+                cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(result.source)"
+            } catch {
+                guard !Task.isCancelled else { return }
+                nearbyKey = ""; cameras = []; cameraStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func invalidate(clearPoints: Bool = false) {
+        routeTask?.cancel(); routes = []; busy = false
+        if clearPoints { points = [] }
+        routeStatus = "Route changed. Tap Find route to calculate."
+    }
+
+    func find(current: DrivePoint?) {
+        invalidate(clearPoints: true)
+        let startText = from, endText = to
+        routeTask = Task {
+            busy = true; routeStatus = "Looking up addresses…"
+            do {
+                let start = try await resolve(startText, current: current)
+                let end = try await resolve(endText, current: current)
+                try Task.checkCancellation()
+                points = [start, end]
+                try await calculate()
+            } catch { if !Task.isCancelled { routeStatus = error.localizedDescription; busy = false } }
+        }
+    }
+
+    func reverse(current: DrivePoint?) {
+        (from, to) = (to, from)
+        guard points.count >= 2 else { find(current: current); return }
+        points.reverse(); updatePointLabels(); recalculate()
+    }
+
+    func moveHandle(leg: Int?, pointIndex: Int?, to coordinate: CLLocationCoordinate2D) {
+        let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
+        if let leg { points.insert(point, at: min(leg + 1, points.count)) }
+        else if let pointIndex, points.indices.contains(pointIndex) { points[pointIndex] = point }
+        updatePointLabels(); recalculate()
+    }
+
+    private func updatePointLabels() {
+        guard let first = points.first, let last = points.last else { return }
+        from = "\(first.lat), \(first.lon)"; to = "\(last.lat), \(last.lon)"
+    }
+
+    private func recalculate() {
+        invalidate()
+        routeTask = Task {
+            busy = true
+            do { try await calculate() }
+            catch { if !Task.isCancelled { busy = false; routeStatus = error.localizedDescription } }
+        }
+    }
+
+    private func calculate() async throws {
+        routeStatus = "Finding routes with your avoidance settings…"
+        let result = try await PrivacyRouting.plan(points: points, options: options)
+        try Task.checkCancellation()
+        if showCameras && options.avoidCameras {
+            cameraTask?.cancel(); cameras = result.cameras
+            cameraStatus = "\(cameras.count) mapped cameras in the route search area · \(result.source)"
+        }
+        routes = result.routes; selected = 0; busy = false
+        routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route."
+    }
+
+    private func resolve(_ text: String, current: DrivePoint?) async throws -> DrivePoint {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.lowercased() == "current location" {
+            guard let current else { throw RoutingFailure("Allow location or enter a start address.") }
+            return current
+        }
+        guard !text.isEmpty else { throw RoutingFailure("Enter a destination address.") }
+        let pieces = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        if pieces.count == 2, let lat = Double(pieces[0]), let lon = Double(pieces[1]) {
+            let point = DrivePoint(lat: lat, lon: lon)
+            if point.valid { return point }
+        }
+        let request = MKLocalSearch.Request(); request.naturalLanguageQuery = text
+        if let current { request.region = MKCoordinateRegion(center: current.coordinate, latitudinalMeters: 80_000, longitudinalMeters: 80_000) }
+        let response = try await MKLocalSearch(request: request).start()
+        guard let item = response.mapItems.first else { throw RoutingFailure("Address not found. Try a fuller address or coordinates.") }
+        let coordinate = item.placemark.coordinate
+        return DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
+    }
+}

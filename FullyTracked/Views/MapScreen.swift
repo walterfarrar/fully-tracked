@@ -14,23 +14,35 @@ struct MapScreen: View {
                   let latitude = entry.latitude, let longitude = entry.longitude else { return false }
             return latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
         }
-        LiveCheckInMap(cells: HeatCell.make(from: points), checkInCount: points.count,
-                       lastCheckInAt: points.map(\.occurredAt).max())
+        LiveCheckInMap(entries: points)
     }
 }
 
 private struct LiveCheckInMap: View {
     @Environment(AppNavigation.self) private var navigation
+    @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var tracker: LocationTracker
     @ObservedObject private var liveLocation = LocationTracker.shared.liveMapLocation
-    let cells: [HeatCell]
-    let checkInCount: Int
-    let lastCheckInAt: Date?
+    let entries: [JournalEntry]
     @State private var follow = true
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var latestRegion: MKCoordinateRegion?
     @State private var appliedToken: UUID?
+    @State private var cellToClear: HeatCell?
+    @State private var clearError = ""
+    @StateObject private var privacy = PrivacyMapModel()
+    @State private var showRoutes = false
+
+    private var currentDrivePoint: DrivePoint? {
+        guard let fix = liveLocation.fix else { return nil }
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        return point.valid ? point : nil
+    }
+
+    private var cells: [HeatCell] { HeatCell.make(from: entries) }
+    private var checkInCount: Int { entries.count }
+    private var lastCheckInAt: Date? { entries.map(\.occurredAt).max() }
 
     private var countLabel: String {
         switch checkInCount {
@@ -76,14 +88,62 @@ private struct LiveCheckInMap: View {
                 }
                 .disabled(tracker.checkingIn)
                 .opacity(tracker.checkingIn ? 0.45 : 1)
+                CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
             }
-            Map(position: $camera) {
+            Text(privacy.busy ? privacy.routeStatus : privacy.cameraStatus)
+                .font(Theme.font(12))
+                .foregroundStyle(Theme.muted)
+            MapReader { proxy in
+              Map(position: $camera) {
                 UserAnnotation()
                 ForEach(cells) { cell in
                     MapPolygon(coordinates: cell.coordinates)
                         .foregroundStyle(cell.color.opacity(cell.opacity))
+                        .onTapGesture {
+                            clearError = ""
+                            cellToClear = cell
+                        }
+                }
+                if privacy.showCameras {
+                    ForEach(privacy.cameras) { item in
+                        Annotation(item.brand, coordinate: item.point.coordinate) {
+                            Image(systemName: "camera.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white)
+                                .padding(6)
+                                .background(.orange, in: Circle())
+                                .accessibilityLabel("\(item.brand) camera. \(item.operatorName)")
+                        }
+                    }
+                }
+                if let route = privacy.activeRoute {
+                    MapPolyline(coordinates: route.shape.map(\.coordinate))
+                        .stroke(.blue, lineWidth: 5)
+                    ForEach(Array(route.legs.enumerated()), id: \.offset) { index, leg in
+                        if let midpoint = leg.dropFirst(leg.count / 2).first {
+                            Annotation("Change route", coordinate: midpoint.coordinate) {
+                                RouteDragHandle(label: "+") { position in
+                                    if let coordinate = proxy.convert(position, from: .named("privacyRouteMap")) {
+                                        follow = false
+                                        privacy.moveHandle(leg: index, pointIndex: nil, to: coordinate)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ForEach(Array(privacy.points.enumerated()), id: \.offset) { index, point in
+                        Annotation("Route point", coordinate: point.coordinate) {
+                            RouteDragHandle(label: index == 0 ? "A" : index == privacy.points.count - 1 ? "B" : "\(index)") { position in
+                                if let coordinate = proxy.convert(position, from: .named("privacyRouteMap")) {
+                                    follow = false
+                                    privacy.moveHandle(leg: nil, pointIndex: index, to: coordinate)
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            .coordinateSpace(name: "privacyRouteMap")
             .mapStyle(.standard)
             .onMapCameraChange(frequency: .continuous) { context in
                 latestRegion = context.region
@@ -100,6 +160,27 @@ private struct LiveCheckInMap: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .frame(minHeight: 280)
             .accessibilityLabel(mapAccessLabel)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minHeight: 280)
+            if let route = privacy.activeRoute {
+                Button("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min · Directions & alternatives") { showRoutes = true }
+                    .font(Theme.font(14))
+                Text("Drag + handles to change route. Camera coverage may be incomplete.")
+                    .font(Theme.font(12)).foregroundStyle(Theme.muted)
+            } else if !privacy.routeStatus.isEmpty && !privacy.busy {
+                Text(privacy.routeStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
+            if checkInCount > 0 {
+                Text("Tap a cell to clear its check-ins.")
+                    .font(Theme.font(14))
+                    .foregroundStyle(Theme.muted)
+            }
+            if !clearError.isEmpty {
+                Text(clearError)
+                    .font(Theme.font(14))
+                    .foregroundStyle(Theme.danger)
+            }
             if follow, let fix = liveLocation.fix {
                 (Text("Latest location: ") + Text(fix.timestamp, style: .relative) + Text(" ago"))
                     .font(Theme.font(14))
@@ -121,11 +202,39 @@ private struct LiveCheckInMap: View {
             }
             WeatherAttributionView()
         }
+        .confirmationDialog(
+            clearTitle,
+            isPresented: Binding(
+                get: { cellToClear != nil },
+                set: { if !$0 { cellToClear = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let cell = cellToClear {
+                Button("Clear this cell", role: .destructive) {
+                    clear(cell)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("These check-ins are removed from the journal.")
+        }
         .padding(.horizontal, 18)
         .padding(.top, 18)
         .padding(.bottom, 8)
         .background(Theme.background)
+        .sheet(isPresented: $showRoutes) { PrivacyRoutePanel(model: privacy, current: currentDrivePoint) }
+        .onChange(of: privacy.activeRoute?.id) { _, _ in
+            guard let route = privacy.activeRoute else { return }
+            follow = false
+            let rect = route.shape.reduce(MKMapRect.null) { rect, point in
+                let projected = MKMapPoint(point.coordinate)
+                return rect.union(MKMapRect(x: projected.x, y: projected.y, width: 1, height: 1))
+            }
+            camera = .rect(rect.insetBy(dx: -rect.width * 0.15, dy: -rect.height * 0.15))
+        }
         .onAppear {
+            privacy.nearby(currentDrivePoint)
             tracker.setMapVisible(true)
             applyFocusIfNeeded()
             if follow {
@@ -142,6 +251,7 @@ private struct LiveCheckInMap: View {
             }
         }
         .onChange(of: liveLocation.fix?.timestamp) { _, _ in
+            if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
             if follow, navigation.screen == .map {
                 followLatestLocation()
             }
@@ -153,6 +263,34 @@ private struct LiveCheckInMap: View {
 
     private var mapAccessLabel: String {
         checkInCount == 1 ? "1 location check-in" : "\(checkInCount) location check-ins"
+    }
+
+    private var clearTitle: String {
+        guard let cell = cellToClear else { return "Clear this cell?" }
+        let count = entries.filter { belongs($0, to: cell) }.count
+        if count == 1 { return "Clear 1 check-in in this cell?" }
+        return "Clear \(count) check-ins in this cell?"
+    }
+
+    private func belongs(_ entry: JournalEntry, to cell: HeatCell) -> Bool {
+        guard entry.isLocationCheckIn,
+              let latitude = entry.latitude, let longitude = entry.longitude else { return false }
+        return cell.contains(latitude: latitude, longitude: longitude)
+    }
+
+    private func clear(_ cell: HeatCell) {
+        let matches = entries.filter { belongs($0, to: cell) }
+        guard !matches.isEmpty else { return }
+        for entry in matches {
+            context.delete(entry)
+        }
+        do {
+            try context.save()
+            tracker.reloadSavedCheckIn()
+            clearError = ""
+        } catch {
+            clearError = "The cell could not be cleared."
+        }
     }
 
     private func followLatestLocation() {
@@ -205,6 +343,14 @@ struct HeatCell: Identifiable {
 
     var color: Color { Self.color(count: count) }
     var opacity: Double { Self.opacity(count: count) }
+
+    func contains(latitude: Double, longitude: Double) -> Bool {
+        guard latitude >= -90, latitude <= 90, longitude >= -180, longitude <= 180 else { return false }
+        let size = Self.degrees
+        let row = Int((latitude / size).rounded(.down))
+        let column = Int((longitude / size).rounded(.down))
+        return id == "\(row),\(column)"
+    }
 
     static func make(from entries: [JournalEntry]) -> [HeatCell] {
         var buckets: [String: HeatCell] = [:]

@@ -300,7 +300,7 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             .tint(Theme.accent)
-            Text("Checks location at each interval. Saves when the grid cell changes or an hour has passed since the last saved check-in. Check in now always saves a usable reading.")
+            Text("In the same grid cell, a check-in is saved about once an hour. A location update outside that cell goes back to this interval. Check in now always saves a usable reading.")
                 .font(Theme.font(14))
                 .foregroundStyle(Theme.muted)
             Text(tracker.statusLine)

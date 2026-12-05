@@ -352,7 +352,7 @@ function validateEntry(body) {
     return {
       ...base,
       title: requiredString(body.title, 'title', 200),
-      description: requiredString(body.description, 'description', 4000),
+      description: optionalString(body.description, 'description', 4000),
     };
   }
 
@@ -653,6 +653,121 @@ function createApp(db) {
     return toApi(selectById.get(id));
   }
 
+  function collapsedName(value) {
+    return String(value || '').trim().replace(/\s+/g, ' ');
+  }
+
+  function cleanTypeName(value) {
+    const name = collapsedName(value);
+    if (!name) throw new HttpError(400, 'Enter a type.');
+    if (name.length > 80) throw new HttpError(400, 'Type name is too long.');
+    return name;
+  }
+
+  function updateLifeEvent(id, body) {
+    const value = validateEntry(body);
+    if (value.type !== 'life_event') {
+      throw new HttpError(400, 'Only a life event can be edited here.');
+    }
+    const existing = selectById.get(id);
+    if (!existing || existing.type !== 'life_event') {
+      throw new HttpError(404, 'That life event was not found.');
+    }
+    const savedAt = new Date().toISOString();
+    db.prepare(`
+      UPDATE entries
+      SET occurred_at = ?, saved_at = ?, title = ?, description = ?
+      WHERE id = ? AND type = 'life_event'
+    `).run(value.occurredAt, savedAt, value.title, value.description, id);
+    return toApi(selectById.get(id));
+  }
+
+  function clearLocationEntries(ids) {
+    if (!Array.isArray(ids)) throw new HttpError(400, 'ids must be a list.');
+    if (ids.length > 5000) throw new HttpError(400, 'Too many check-ins to clear at once.');
+    const unique = [];
+    const seen = new Set();
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id || id.length > 80 || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    const select = db.prepare('SELECT id, type, source FROM entries WHERE id = ?');
+    const remove = db.prepare('DELETE FROM entries WHERE id = ? AND type = ?');
+    let removed = 0;
+    db.exec('BEGIN');
+    try {
+      for (const id of unique) {
+        const row = select.get(id);
+        if (!row || row.type !== 'location' || row.source === 'trip') continue;
+        remove.run(id, 'location');
+        removed += 1;
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return { removed };
+  }
+
+  async function handleClearEntries(req, res) {
+    if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
+    const body = await readJsonBody(req);
+    const result = await withWriteLock(() => clearLocationEntries(body && body.ids));
+    sendJson(res, 200, result);
+  }
+
+  function renameLifeEventTitles(from, to) {
+    const source = cleanTypeName(from);
+    const target = cleanTypeName(to);
+    const sourceKey = source.toLowerCase();
+    const rows = db.prepare(`SELECT id, title FROM entries WHERE type = 'life_event'`).all();
+    const update = db.prepare(`UPDATE entries SET title = ? WHERE id = ?`);
+    let updated = 0;
+    db.exec('BEGIN');
+    try {
+      for (const row of rows) {
+        if (collapsedName(row.title).toLowerCase() !== sourceKey) continue;
+        update.run(target, row.id);
+        updated += 1;
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return { name: target, updated };
+  }
+
+  async function readJsonBody(req) {
+    const type = req.headers['content-type'] || '';
+    if (!type.includes('application/json')) {
+      throw new HttpError(415, 'Content-Type must be application/json.');
+    }
+    const raw = await readBody(req);
+    try {
+      return JSON.parse(raw || '');
+    } catch {
+      throw new HttpError(400, 'Request body must be JSON.');
+    }
+  }
+
+  async function handleEntryUpdate(req, res, id) {
+    if (req.method !== 'PATCH') throw new HttpError(405, 'Method not allowed.');
+    if (!id || id.length > 80) throw new HttpError(404, 'That life event was not found.');
+    const body = await readJsonBody(req);
+    const entry = await withWriteLock(() => updateLifeEvent(id, body));
+    sendJson(res, 200, { entry });
+  }
+
+  async function handleRenameEventType(req, res) {
+    if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
+    const body = await readJsonBody(req);
+    const result = await withWriteLock(() => renameLifeEventTitles(body && body.from, body && body.to));
+    sendJson(res, 200, result);
+  }
+
   async function handleEntries(req, res, url) {
     if (req.method === 'GET') {
       sendJson(res, 200, { entries: listEntries(url.searchParams.get('q')) });
@@ -863,6 +978,14 @@ function createApp(db) {
 
   function route(req, res) {
     const url = new URL(req.url, `http://${req.headers.host || `${HOST}:${PORT}`}`);
+    if (url.pathname === '/api/entries/clear') return handleClearEntries(req, res);
+    const entryMatch = url.pathname.match(/^\/api\/entries\/([^/]+)$/);
+    if (entryMatch) {
+      let id = entryMatch[1];
+      try { id = decodeURIComponent(id); } catch { /* Keep the raw segment. */ }
+      return handleEntryUpdate(req, res, id);
+    }
+    if (url.pathname === '/api/event-types/rename') return handleRenameEventType(req, res);
     if (url.pathname === '/api/entries') return handleEntries(req, res, url);
     if (url.pathname === '/api/trends') return handleTrends(req, res, url);
     if (url.pathname === '/api/steps/reading') return handleStepsReading(req, res);

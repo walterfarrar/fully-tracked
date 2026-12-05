@@ -174,7 +174,7 @@
           </form>
 
           <form id="life-form" class="entry-form log-panel" data-panel="life" hidden>
-            <h3>Life event</h3>
+            <h3 id="life-form-title">Life event</h3>
             <div class="field">
               <label>When</label>
               <div class="when-control">
@@ -185,6 +185,12 @@
             <div class="field">
               <label>Type</label>
               <div id="event-types" class="choice-list"></div>
+              <button type="button" id="event-edit-toggle" class="settings-link" hidden>Edit type</button>
+              <div class="add-row" id="event-edit-row" hidden>
+                <input id="event-edit" type="text" maxlength="80" placeholder="Type name" autocomplete="off" />
+                <button type="button" id="event-rename">Save type</button>
+              </div>
+              <p id="event-edit-note" class="hint" hidden>Saving a type renames it on every life event that uses it.</p>
               <div class="add-row">
                 <input id="event-new" type="text" maxlength="80" placeholder="Add a type" autocomplete="off" />
                 <button type="button" id="event-add">Add</button>
@@ -195,7 +201,7 @@
               <textarea id="life-description" name="description" maxlength="4000"></textarea>
             </div>
             <p class="form-error" role="alert"></p>
-            <button type="submit">Save life event</button>
+            <button id="life-submit" type="submit">Save life event</button>
           </form>
 
           <form id="mood-form" class="entry-form log-panel" data-panel="mood" hidden>
@@ -318,7 +324,7 @@
             <button type="button" id="substance-add">Add</button>
           </section>
           <section class="entry-form" role="tabpanel" data-settings-panel="location" hidden>
-            <p class="hint">Checks at each interval. Saves when the grid cell changes or an hour has passed since the last saved check-in. Check in now always saves a usable reading.</p>
+            <p class="hint">In the same grid cell, a check-in is saved about once an hour. A location update outside that cell goes back to this interval. Check in now always saves a usable reading.</p>
             <div class="field">
               <label for="interval">Check-in interval (minutes)</label>
               <input id="interval" type="number" min="1" max="10080" step="1" value="10" />
@@ -427,6 +433,34 @@
             <button type="button" id="track-location">Check in now</button>
           </div>
           <div id="map" class="map"></div>
+          <div class="privacy-map-controls">
+            <div class="map-controls">
+              <label><input id="show-cameras" type="checkbox" checked> Mapped ALPR cameras</label>
+              <label>Within <select id="camera-radius"><option value="2">2 miles</option><option value="5" selected>5 miles</option><option value="10">10 miles</option></select></label>
+              <button id="camera-refresh" type="button">Refresh cameras</button>
+            </div>
+            <p id="camera-status" class="hint" role="status"></p>
+            <details>
+              <summary>Plan a drive</summary>
+              <form id="route-form">
+                <label for="route-from">From</label><input id="route-from" value="Current location" autocomplete="off" maxlength="300">
+                <button id="route-here" type="button">Use my location</button>
+                <label for="route-to">To</label><input id="route-to" placeholder="Destination address or latitude, longitude" required autocomplete="off" maxlength="300">
+                <div class="map-controls route-preferences">
+                  <label><input id="avoid-cameras" type="checkbox" checked> Avoid known cameras</label>
+                  <label><input id="avoid-tolls" type="checkbox" checked> Avoid tolls</label>
+                  <label><input id="avoid-dirt" type="checkbox" checked> Avoid dirt roads</label>
+                </div>
+                <div class="map-controls"><button type="submit">Find route</button><button id="route-reverse" type="button">Reverse / return</button><button id="route-clear" type="button">Clear route</button></div>
+              </form>
+              <p id="route-status" class="hint" role="status"></p>
+              <div id="route-options" class="map-controls"></div>
+              <details><summary>Directions</summary><ol id="route-directions"></ol></details>
+            </details>
+            <p class="hint">Crowdsourced cameras include Flock and other ALPR brands; coverage may be missing or outdated. Routes avoid mapped 80 m camera buffers. Toll and dirt-road exclusions can allow access at route endpoints. Camera lookups share your area with Overpass; if unavailable, a US/Canada snapshot is downloaded from FlockHopper. Addresses go to Nominatim and route points to Valhalla. Routes stay out of your journal.</p>
+            <p class="hint">Camera data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors (ODbL)</a> · <a href="https://deflock.org">DeFlock</a> · Routing by <a href="https://valhalla.openstreetmap.de">Valhalla / FOSSGIS</a> · Search by <a href="https://nominatim.org">Nominatim</a></p>
+          </div>
+          <p id="map-clear-hint" class="hint" hidden>Tap a cell to clear its check-ins.</p>
         </section>
 
         <section id="view-correlations" class="view" hidden aria-labelledby="corr-heading">
@@ -481,6 +515,8 @@
     <script src="vendor/chart.umd.js"></script>
     <script src="vendor/leaflet/leaflet.js"></script>
     <script src="location-policy.js?v=1"></script>
+    <script src="privacy-routing.js?v=1"></script>
+    <script src="privacy-map.js?v=1"></script>
     <script src="app.js?v=app28"></script>
   </body>
 </html>

@@ -27,10 +27,18 @@
       || now - savedAt >= SAME_CELL_SAVE_MS;
   }
 
-  function checkDelay(now, interval, lastCheckedAt, lastSavedAt) {
-    const anchors = [lastCheckedAt, lastSavedAt].filter(Number.isFinite);
-    if (!anchors.length) return 0;
-    return Math.max(0, interval - (now - Math.max(...anchors)));
+  // Same-cell mode waits an hour, or the chosen interval when that is longer.
+  // Leaving the saved cell ends that hold. The interval is then measured from
+  // the last saved check-in, not from a same-cell skip.
+  function checkDelay(now, interval, lastCheckedAt, lastSavedAt, leftPreviousCell = false) {
+    if (leftPreviousCell) {
+      if (!Number.isFinite(lastSavedAt)) return 0;
+      return Math.max(0, interval - (now - lastSavedAt));
+    }
+    const gap = Math.max(interval, SAME_CELL_SAVE_MS);
+    if (Number.isFinite(lastSavedAt)) return Math.max(0, gap - (now - lastSavedAt));
+    if (!Number.isFinite(lastCheckedAt)) return 0;
+    return Math.max(0, interval - (now - lastCheckedAt));
   }
 
   const policy = { CELL_DEGREES, SAME_CELL_SAVE_MS, gridCell, shouldSaveAutomatic, checkDelay };

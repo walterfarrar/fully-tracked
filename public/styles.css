@@ -366,6 +366,21 @@ button:disabled { opacity: 0.45; cursor: wait; }
 
 .leaflet-container a { color: #d4b896; }
 
+.leaflet-popup-content p { margin: 0; }
+
+.leaflet-popup-content .clear-cell {
+  display: block;
+  margin: 0.7rem 0 0;
+  background: transparent;
+  color: #f4f0ea;
+  border: 0;
+  border-bottom: 1px solid #d4b896;
+  border-radius: 0;
+  padding: 0.15rem 0;
+  cursor: pointer;
+  font: inherit;
+}
+
 .interval-row { display: grid; gap: 0.35rem; max-width: 12rem; margin-top: 1rem; }
 
 .status { margin: 1rem 0 0; }
@@ -439,6 +454,8 @@ input[type="range"] {
 }
 
 .entry[data-type="location"] { cursor: pointer; }
+
+.entry-edit { margin-top: 0.45rem; }
 
 #open-settings,
 .settings-link {
@@ -553,3 +570,16 @@ input[type="range"] {
   .actions { grid-template-columns: 1fr; }
   .actions button { min-height: 4.8rem; }
 }
+.privacy-map-controls { margin-top: 1rem; }
+.privacy-map-controls summary { cursor: pointer; padding: .6rem 0; }
+.privacy-map-controls input:not([type="checkbox"]) { width: 100%; margin: .4rem 0 .6rem; }
+.privacy-map-controls #route-form > label { display: block; }
+.privacy-map-controls #route-here { display: block; margin: 0 0 .8rem; padding: .35rem .75rem; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; }
+.privacy-map-controls label { display: inline-block; }
+.privacy-map-controls input[type="checkbox"] { width: auto; accent-color: #345d79; }
+.privacy-map-controls .map-controls { flex-wrap: wrap; align-items: center; gap: .65rem; }
+.privacy-map-controls select { padding: .4rem; }
+.route-preferences { margin: .8rem 0; }
+.route-handle { border-radius: 50%; background: white; color: #23435a; border: 2px solid #345d79; text-align: center; line-height: 26px; font-weight: bold; box-shadow: 0 1px 5px #0004; }
+#route-directions { max-height: 18rem; overflow-y: auto; padding-left: 1.6rem; }
+#route-directions li { margin: .6rem 0; }
