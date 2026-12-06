@@ -8,6 +8,8 @@ struct PrivacyRoutePanel: View {
     var current: DrivePoint?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedAddress: RouteAddressField?
+    @State private var resolvingFrom = false
+    @State private var resolvingTo = false
 
     var body: some View {
         NavigationStack {
@@ -35,14 +37,14 @@ struct PrivacyRoutePanel: View {
                 Section("Plan a drive") {
                     RoutePlaceField(title: "From", text: Binding(get: { model.from }, set: model.editFrom),
                         field: .from, focus: $focusedAddress, near: current ?? model.toPlace?.point,
-                        place: model.fromPlace, selected: model.chooseFrom)
+                        place: model.fromPlace, selected: model.chooseFrom, resolving: $resolvingFrom)
                     Button("Use my location") {
                         focusedAddress = nil
                         model.editFrom("Current location")
                     }
                     RoutePlaceField(title: "To", text: Binding(get: { model.to }, set: model.editTo),
                         field: .to, focus: $focusedAddress, near: model.fromPlace?.point ?? current,
-                        place: model.toPlace, selected: model.chooseTo)
+                        place: model.toPlace, selected: model.chooseTo, resolving: $resolvingTo)
                     Toggle("Avoid known cameras", isOn: optionBinding(\.avoidCameras))
                     Toggle("Avoid toll roads", isOn: optionBinding(\.avoidTolls))
                     Toggle("Avoid dirt roads", isOn: optionBinding(\.avoidDirt))
@@ -50,12 +52,12 @@ struct PrivacyRoutePanel: View {
                         focusedAddress = nil
                         model.find(current: current)
                     }
-                        .disabled(model.busy || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(model.busy || resolvingFrom || resolvingTo || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Reverse / return route") {
                         focusedAddress = nil
                         model.reverse(current: current)
                     }
-                        .disabled(model.busy || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(model.busy || resolvingFrom || resolvingTo || roadMaps.activeName == nil || model.to.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Clear route") { model.invalidate(clearPoints: true); model.routeStatus = "Route cleared." }
                     if !model.routeStatus.isEmpty { Text(model.routeStatus).font(.footnote) }
                 }
