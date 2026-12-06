@@ -490,15 +490,19 @@ final class PrivacyMapModel: ObservableObject {
 
     func find(current: DrivePoint?) {
         preserveRouteViewport = false
+        let previousStart = points.first, previousEnd = points.last
+        let viaPoints = Array(points.dropFirst().dropLast())
         invalidate(clearPoints: true)
         let startText = from, endText = to
         busy = true; routeStatus = "Looking up addresses…"
         routeTask = Task {
             do {
-                let start = try await resolve(startText, current: current)
-                let end = try await resolve(endText, current: current)
+                var start = try await resolve(startText, current: current)
+                var end = try await resolve(endText, current: current)
+                if let previousStart, previousStart.lat == start.lat, previousStart.lon == start.lon { start.isDragged = previousStart.isDragged }
+                if let previousEnd, previousEnd.lat == end.lat, previousEnd.lon == end.lon { end.isDragged = previousEnd.isDragged }
                 try Task.checkCancellation()
-                points = [start, end]
+                points = [start] + viaPoints + [end]
                 try await calculate()
             } catch { if !Task.isCancelled { routeStatus = error.localizedDescription; busy = false } }
         }

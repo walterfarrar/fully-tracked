@@ -102,6 +102,22 @@ final class RouteAnchorTests: XCTestCase {
         observation.cancel()
     }
 
+    func testFindingAgainAfterChangingAvoidanceKeepsDraggedVia() async {
+        let ready = expectation(description: "Recalculated through retained via")
+        let model = PrivacyMapModel(planRoute: { points, _ in
+            XCTAssertEqual(points, [self.start, self.via, self.end])
+            return (routes: [self.route([[self.start, self.via], [self.via, self.end]])], cameras: [], source: "Test")
+        })
+        model.from = "41, -87"; model.to = "41.01, -87.01"
+        model.points = [start, via, end]
+        var options = model.options; options.avoidTolls.toggle(); model.editOptions(options)
+        let observation = model.$routes.filter { !$0.isEmpty }.sink { _ in ready.fulfill() }
+        model.find(current: nil)
+        await fulfillment(of: [ready], timeout: 5)
+        XCTAssertEqual(model.points.count, 3)
+        observation.cancel()
+    }
+
     func testPreviewCoalescesLatestPointWhileCalculationIsRunning() async {
         let first = expectation(description: "First preview starts")
         let second = expectation(description: "Latest preview starts next")

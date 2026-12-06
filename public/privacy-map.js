@@ -163,13 +163,16 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
     return { lat: Number(data[0].lat), lon: Number(data[0].lon) };
   }
   byId('route-form').addEventListener('submit', async e => {
+    const previous = points.slice();
     e.preventDefault(); invalidate(); searchRequest?.abort(); const request = searchRequest = new AbortController(); status('Looking up addresses…');
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20000)]);
       const from = await resolve(byId('route-from').value, 'Start', signal);
       const to = await resolve(byId('route-to').value, 'Destination', signal);
       if (request.signal.aborted) return;
-      points = [from, to]; await calculate();
+      if (previous[0]?.lat === from.lat && previous[0]?.lon === from.lon) from.isDragged = previous[0].isDragged;
+      if (previous.at(-1)?.lat === to.lat && previous.at(-1)?.lon === to.lon) to.isDragged = previous.at(-1).isDragged;
+      points = [from, ...previous.slice(1, -1), to]; await calculate();
     } catch (error) { if (!request.signal.aborted) status(error.message); }
   });
   for (const id of ['route-from', 'route-to', 'avoid-cameras', 'avoid-tolls', 'avoid-dirt']) byId(id).addEventListener('input', () => {
