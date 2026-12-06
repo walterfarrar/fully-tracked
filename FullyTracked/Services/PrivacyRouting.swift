@@ -384,12 +384,14 @@ final class PrivacyMapModel: ObservableObject {
     private var nearbyRadius = 0
     private var nearbySource = "OpenStreetMap / Overpass"
     private let planRoute: ([DrivePoint], DriveOptions) async throws -> RoutePlan
+    private let recentPlaces: RouteRecentPlaces
     var activeRoute: DriveRoute? { routes.indices.contains(selected) ? routes[selected] : nil }
 
-    init(planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
+    init(recentPlaces: RouteRecentPlaces? = nil, planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
         try await PrivacyRouting.plan(points: points, options: options)
     }) {
         self.planRoute = planRoute
+        self.recentPlaces = recentPlaces ?? .shared
     }
 
     // TextField can write its current value again when focus changes or a sheet
@@ -415,13 +417,17 @@ final class PrivacyMapModel: ObservableObject {
     }
 
     func chooseFrom(_ place: RoutePlace) {
-        guard place.point.valid, fromPlace != place else { return }
+        guard place.point.valid else { return }
+        recentPlaces.record(place)
+        guard fromPlace != place else { return }
         from = place.title; fromPlace = place
         invalidate(clearPoints: true)
     }
 
     func chooseTo(_ place: RoutePlace) {
-        guard place.point.valid, toPlace != place else { return }
+        guard place.point.valid else { return }
+        recentPlaces.record(place)
+        guard toPlace != place else { return }
         to = place.title; toPlace = place
         invalidate(clearPoints: true)
     }
@@ -651,14 +657,19 @@ final class PrivacyMapModel: ObservableObject {
         let pieces = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         if pieces.count == 2, let lat = Double(pieces[0]), let lon = Double(pieces[1]) {
             let point = DrivePoint(lat: lat, lon: lon)
-            if point.valid { return point }
+            if point.valid {
+                recentPlaces.record(RoutePlace(title: text, subtitle: "Coordinates", point: point))
+                return point
+            }
         }
         let request = MKLocalSearch.Request(); request.naturalLanguageQuery = text
         request.resultTypes = [.address, .pointOfInterest]
         if let current { request.region = MKCoordinateRegion(center: current.coordinate, latitudinalMeters: 80_000, longitudinalMeters: 80_000) }
         let response = try await MKLocalSearch(request: request).start()
         guard let item = response.mapItems.first else { throw RoutingFailure("Place not found. Try adding a city, a fuller address, or coordinates.") }
-        let coordinate = item.placemark.coordinate
-        return DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
+        let place = RoutePlace(item: item, fallbackTitle: text)
+        guard place.point.valid else { throw RoutingFailure("That place has no map location.") }
+        recentPlaces.record(place)
+        return place.point
     }
 }

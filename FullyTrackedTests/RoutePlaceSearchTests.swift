@@ -150,4 +150,55 @@ final class RoutePlaceSearchTests: XCTestCase {
         XCTAssertFalse(search.selecting)
         provider.resolveAction = nil
     }
+
+    func testFiveRecentsPersistDeduplicateAndCanBeCleared() throws {
+        let suite = "RoutePlaceRecentsTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recents = RouteRecentPlaces(defaults: defaults)
+        for index in 0..<7 {
+            recents.record(RoutePlace(title: "Coffee", subtitle: "Branch \(index)", point: DrivePoint(lat: 41 + Double(index) * 0.01, lon: -87)))
+        }
+        XCTAssertEqual(recents.places.count, 5)
+        XCTAssertEqual(recents.places.first?.subtitle, "Branch 6")
+        let revisited = RoutePlace(title: "COFFEE", subtitle: "Branch 4 updated", point: DrivePoint(lat: 41.04001, lon: -87))
+        recents.record(revisited)
+        XCTAssertEqual(recents.places.count, 5)
+        XCTAssertEqual(recents.places.first, revisited)
+        XCTAssertEqual(RouteRecentPlaces(defaults: defaults).places, recents.places, "Coordinates and labels must survive reopening")
+        recents.clear()
+        XCTAssertTrue(RouteRecentPlaces(defaults: defaults).places.isEmpty)
+    }
+
+    func testRecentsRejectInvalidLocations() throws {
+        let suite = "RoutePlaceInvalidTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recents = RouteRecentPlaces(defaults: defaults)
+        recents.record(RoutePlace(title: "", subtitle: "", point: DrivePoint(lat: 41, lon: -87)))
+        recents.record(RoutePlace(title: "Invalid", subtitle: "", point: DrivePoint(lat: 200, lon: -87)))
+        XCTAssertTrue(recents.places.isEmpty)
+    }
+
+    func testRecentDestinationRoutesOfflineWithoutSavingAutomaticCurrentLocation() async throws {
+        let suite = "RoutePlaceOfflineTests-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RouteRecentPlaces(defaults: defaults)
+        let destination = RoutePlace(title: "Coffee", subtitle: "Saved branch", point: DrivePoint(lat: 41.01, lon: -87.01))
+        store.record(destination)
+        let reopened = RouteRecentPlaces(defaults: defaults)
+        let ready = expectation(description: "Recent destination used without place lookup")
+        let here = DrivePoint(lat: 41, lon: -87)
+        let model = PrivacyMapModel(recentPlaces: reopened, planRoute: { points, _ in
+            XCTAssertEqual(points, [here, destination.point])
+            return (routes: [DriveRoute(shape: points, legs: [points], instructions: [], miles: 1, seconds: 60, roadWarning: false)], cameras: [], source: "Test")
+        })
+        model.chooseTo(try XCTUnwrap(reopened.places.first))
+        let observation = model.$routes.filter { !$0.isEmpty }.prefix(1).sink { _ in ready.fulfill() }
+        model.find(current: here)
+        await fulfillment(of: [ready], timeout: 3)
+        XCTAssertEqual(reopened.places, [destination], "Automatic GPS starts must not fill the recent-places list")
+        observation.cancel()
+    }
 }

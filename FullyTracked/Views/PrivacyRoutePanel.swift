@@ -10,6 +10,7 @@ struct PrivacyRoutePanel: View {
     @FocusState private var focusedAddress: RouteAddressField?
     @StateObject private var fromSearch = RoutePlaceSearchModel()
     @StateObject private var toSearch = RoutePlaceSearchModel()
+    @ObservedObject private var recentPlaces = RouteRecentPlaces.shared
 
     var body: some View {
         NavigationStack {
@@ -37,14 +38,14 @@ struct PrivacyRoutePanel: View {
                 Section("Plan a drive") {
                     RoutePlaceField(title: "From", text: Binding(get: { model.from }, set: model.editFrom),
                         field: .from, focus: $focusedAddress, near: current ?? model.toPlace?.point,
-                        place: model.fromPlace, selected: model.chooseFrom, search: fromSearch)
+                        place: model.fromPlace, selected: model.chooseFrom, search: fromSearch, recents: recentPlaces)
                     Button("Use my location") {
                         focusedAddress = nil
                         model.editFrom("Current location")
                     }
                     RoutePlaceField(title: "To", text: Binding(get: { model.to }, set: model.editTo),
                         field: .to, focus: $focusedAddress, near: model.fromPlace?.point ?? current,
-                        place: model.toPlace, selected: model.chooseTo, search: toSearch)
+                        place: model.toPlace, selected: model.chooseTo, search: toSearch, recents: recentPlaces)
                     Toggle("Avoid known cameras", isOn: optionBinding(\.avoidCameras))
                     Toggle("Avoid toll roads", isOn: optionBinding(\.avoidTolls))
                     Toggle("Avoid dirt roads", isOn: optionBinding(\.avoidDirt))
@@ -90,7 +91,7 @@ struct PrivacyRoutePanel: View {
                 }
                 Section {
                     Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
-                    Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
+                    Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. The last five places are saved on this phone for quick selection. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)
                     Link("On-device engine: Valhalla Mobile", destination: URL(string: "https://github.com/Rallista/valhalla-mobile")!)

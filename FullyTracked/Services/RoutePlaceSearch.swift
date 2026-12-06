@@ -1,11 +1,66 @@
 import Combine
+import CoreLocation
 import Foundation
 import MapKit
 
-struct RoutePlace: Equatable {
+struct RoutePlace: Equatable, Codable, Identifiable {
     var title: String
     var subtitle: String
-    var point: DrivePoint
+    private var lat: Double
+    private var lon: Double
+    var point: DrivePoint { DrivePoint(lat: lat, lon: lon) }
+    var id: String { "\(title.lowercased())|\(lat)|\(lon)" }
+
+    init(title: String, subtitle: String, point: DrivePoint) {
+        self.title = title; self.subtitle = subtitle
+        lat = point.lat; lon = point.lon
+    }
+
+    init(item: MKMapItem, fallbackTitle: String, subtitle: String? = nil) {
+        let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let address = item.placemark
+        let street = [address.subThoroughfare, address.thoroughfare].compactMap { $0 }.joined(separator: " ")
+        let details = [street, address.locality ?? "", address.administrativeArea ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
+        self.init(title: name.isEmpty ? fallbackTitle : name, subtitle: subtitle ?? details,
+            point: DrivePoint(lat: address.coordinate.latitude, lon: address.coordinate.longitude))
+    }
+}
+
+@MainActor
+final class RouteRecentPlaces: ObservableObject {
+    static let shared = RouteRecentPlaces()
+    @Published private(set) var places: [RoutePlace] = []
+    private let defaults: UserDefaults
+    private let key = "route.recentPlaces.v1"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: key), let saved = try? JSONDecoder().decode([RoutePlace].self, from: data) {
+            for place in saved where Self.valid(place) {
+                if !places.contains(where: { Self.samePlace($0, place) }) { places.append(place) }
+                if places.count == 5 { break }
+            }
+        }
+    }
+
+    func record(_ place: RoutePlace) {
+        guard Self.valid(place) else { return }
+        places.removeAll { Self.samePlace($0, place) }
+        places.insert(place, at: 0)
+        places = Array(places.prefix(5))
+        if let data = try? JSONEncoder().encode(places) { defaults.set(data, forKey: key) }
+    }
+
+    func clear() { places = []; defaults.removeObject(forKey: key) }
+
+    private static func valid(_ place: RoutePlace) -> Bool {
+        place.point.valid && !place.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func samePlace(_ a: RoutePlace, _ b: RoutePlace) -> Bool {
+        a.title.caseInsensitiveCompare(b.title) == .orderedSame &&
+        CLLocation(latitude: a.point.lat, longitude: a.point.lon).distance(from: CLLocation(latitude: b.point.lat, longitude: b.point.lon)) < 5
+    }
 }
 
 struct RoutePlaceSuggestion: Identifiable, Equatable {
@@ -151,11 +206,9 @@ final class AppleRoutePlaceProvider: NSObject, RoutePlaceProvider, MKLocalSearch
         let response = try await search.start()
         try Task.checkCancellation()
         guard let item = response.mapItems.first else { throw RoutingFailure("Place not found.") }
-        let coordinate = item.placemark.coordinate
-        let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
-        guard point.valid else { throw RoutingFailure("That place has no map location.") }
-        let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return RoutePlace(title: name.isEmpty ? suggestion.title : name, subtitle: suggestion.subtitle, point: point)
+        let place = RoutePlace(item: item, fallbackTitle: suggestion.title, subtitle: suggestion.subtitle)
+        guard place.point.valid else { throw RoutingFailure("That place has no map location.") }
+        return place
     }
 
     func cancel() {
