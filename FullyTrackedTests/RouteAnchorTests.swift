@@ -51,7 +51,7 @@ final class RouteAnchorTests: XCTestCase {
             return (routes: [wrong], cameras: [], source: "Test")
         })
         model.points = [start, end]; model.routes = [wrong]
-        let observation = model.$busy.dropFirst().filter { !$0 }.sink { _ in completed.fulfill() }
+        let observation = model.$routeStatus.filter { $0 == PrivacyRouting.anchorFailure }.prefix(1).sink { _ in completed.fulfill() }
         model.moveHandle(leg: 0, pointIndex: nil, to: via.coordinate)
         await fulfillment(of: [completed], timeout: 2)
         XCTAssertNil(model.activeRoute)
