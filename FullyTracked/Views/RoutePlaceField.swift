@@ -10,8 +10,7 @@ struct RoutePlaceField: View {
     var near: DrivePoint?
     var place: RoutePlace?
     var selected: (RoutePlace) -> Void
-    @Binding var resolving: Bool
-    @StateObject private var search = RoutePlaceSearchModel()
+    @ObservedObject var search: RoutePlaceSearchModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -21,11 +20,7 @@ struct RoutePlaceField: View {
                 .textInputAutocapitalization(.words)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
-                .onChange(of: text) { _, _ in update() }
-                .onChange(of: focus.wrappedValue) { _, _ in update() }
-                .onChange(of: search.selecting) { _, value in resolving = value }
                 .onSubmit { update() }
-                .onDisappear { search.cancel(); resolving = false }
         }
         if let place, text == place.title, !place.subtitle.isEmpty {
             Text(place.subtitle).font(.caption).foregroundStyle(.secondary)
