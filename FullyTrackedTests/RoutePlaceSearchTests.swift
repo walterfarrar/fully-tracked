@@ -123,4 +123,31 @@ final class RoutePlaceSearchTests: XCTestCase {
         model.editTo("A different place")
         XCTAssertNil(model.toPlace)
     }
+
+    func testSwitchingFieldsKeepsAnExplicitSelectionInProgress() async {
+        let provider = Provider(), ready = expectation(description: "Suggestions ready")
+        let search = RoutePlaceSearchModel(provider: provider)
+        provider.began = { ready.fulfill() }
+        search.update("coffee", active: true, near: nil)
+        await fulfillment(of: [ready], timeout: 3)
+        let suggestion = RoutePlaceSuggestion(id: UUID(), title: "Coffee", subtitle: "Main Street")
+        provider.queries[0].complete(.success([suggestion]))
+        let started = expectation(description: "Selection loading"), selected = expectation(description: "Selection survives focus change")
+        let gate = AsyncStream<Void>.makeStream()
+        provider.resolveAction = {
+            started.fulfill()
+            var iterator = gate.stream.makeAsyncIterator(); _ = await iterator.next()
+            return provider.resolvePlace
+        }
+        search.choose(suggestion) { place in
+            XCTAssertEqual(place, provider.resolvePlace); selected.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 3)
+        search.update("coffee", active: false, near: nil)
+        XCTAssertTrue(search.selecting)
+        gate.continuation.yield(()); gate.continuation.finish()
+        await fulfillment(of: [selected], timeout: 3)
+        XCTAssertFalse(search.selecting)
+        provider.resolveAction = nil
+    }
 }

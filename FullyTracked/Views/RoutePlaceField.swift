@@ -42,7 +42,7 @@ struct RoutePlaceField: View {
                 Button {
                     search.choose(suggestion) { place in
                         selected(place)
-                        focus.wrappedValue = nil
+                        if focus.wrappedValue == field { focus.wrappedValue = nil }
                     }
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
@@ -61,8 +61,8 @@ struct RoutePlaceField: View {
                 .disabled(search.selecting)
                 .accessibilityLabel([suggestion.title, suggestion.subtitle].filter { !$0.isEmpty }.joined(separator: ", "))
             }
-            if !search.message.isEmpty { Text(search.message).font(.footnote).foregroundStyle(.secondary) }
         }
+        if !search.message.isEmpty { Text(search.message).font(.footnote).foregroundStyle(.secondary) }
     }
 
     private func update() {

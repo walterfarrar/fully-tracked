@@ -32,6 +32,7 @@ final class RoutePlaceSearchModel: ObservableObject {
     private let provider: RoutePlaceProvider
     private var task: Task<Void, Never>?
     private var token = UUID()
+    private var queryText = ""
 
     init(provider: RoutePlaceProvider? = nil) { self.provider = provider ?? AppleRoutePlaceProvider() }
 
@@ -44,7 +45,11 @@ final class RoutePlaceSearchModel: ObservableObject {
     }
 
     func update(_ text: String, active: Bool, near: DrivePoint?) {
+        // A tap commits a selection even if the user moves to the other field
+        // while its coordinates load. An actual text edit still cancels it.
+        if selecting, text == queryText { return }
         cancel()
+        queryText = text
         guard active, Self.shouldSuggest(text) else { return }
         let request = token
         searching = true
@@ -90,6 +95,7 @@ final class RoutePlaceSearchModel: ObservableObject {
     func cancel() {
         token = UUID(); task?.cancel(); task = nil; provider.cancel()
         suggestions = []; searching = false; selecting = false; message = ""
+        queryText = ""
     }
 }
 
