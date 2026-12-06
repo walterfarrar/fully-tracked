@@ -12,6 +12,7 @@ struct CheckInMapCanvas: View {
     @ObservedObject var privacy: PrivacyMapModel
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
+    @State private var latestCamera: MapCamera?
 
     var body: some View {
         MapReader { proxy in
@@ -25,21 +26,27 @@ struct CheckInMapCanvas: View {
     }
 
     private func mapCanvas(proxy: MapProxy) -> some View {
-        Map(position: $camera) {
+        Map(position: $camera, interactionModes: privacy.isDraggingRoute ? [] : .all) {
             UserAnnotation()
             CheckInCellContent(cells: cells)
             if privacy.showCameras {
                 CameraAimContent(cones: privacy.cameraAimCones)
                 CameraMarkerContent(cameras: privacy.cameras)
             }
-            DriveRouteContent(route: privacy.activeRoute, points: privacy.points) { handle, position in
-                move(handle, to: position, proxy: proxy)
-            }
+            DriveRouteContent(route: privacy.activeRoute, preview: privacy.dragPreviewRoute, points: privacy.points,
+                begin: beginRouteDrag, end: privacy.endRouteDrag,
+                remove: privacy.removeViaPoint, previewMove: { handle, translation in
+                    guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
+                    privacy.previewHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
+                }) { handle, translation in
+                    move(handle, by: translation, proxy: proxy)
+                }
         }
         .coordinateSpace(name: "privacyRouteMap")
         .mapStyle(.standard)
         .onMapCameraChange(frequency: .continuous) {
             latestRegion = $0.region
+            latestCamera = $0.camera
             privacy.updateCameraAim(in: $0.region)
         }
         .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
@@ -60,21 +67,33 @@ struct CheckInMapCanvas: View {
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
-        guard let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
+        guard !privacy.isDraggingRoute,
+              let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
               let cell = cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
               }) else { return }
         selectCell(cell)
     }
 
-    private func move(_ handle: DriveRouteHandle, to position: CGPoint, proxy: MapProxy) {
-        guard let coordinate = proxy.convert(position, from: .named("privacyRouteMap")) else { return }
+    private func beginRouteDrag() {
+        follow = false
+        if let latestCamera { camera = .camera(latestCamera) }
+        privacy.beginRouteDrag()
+    }
+
+    private func coordinate(_ handle: DriveRouteHandle, by translation: CGPoint, proxy: MapProxy) -> CLLocationCoordinate2D? {
+        guard let origin = proxy.convert(handle.point.coordinate, to: .named("privacyRouteMap")) else { return nil }
+        return proxy.convert(CGPoint(x: origin.x + translation.x, y: origin.y + translation.y), from: .named("privacyRouteMap"))
+    }
+
+    private func move(_ handle: DriveRouteHandle, by translation: CGPoint, proxy: MapProxy) {
+        guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
         follow = false
         privacy.moveHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
     }
 
     private func stopFollowing() {
-        guard follow, let latestRegion else { return }
+        guard !privacy.isDraggingRoute, follow, let latestRegion else { return }
         follow = false
         camera = .region(latestRegion)
     }
@@ -130,27 +149,37 @@ private struct CameraMapSymbol: View {
 
 private struct DriveRouteContent: MapContent {
     var route: DriveRoute?
+    var preview: DriveRoute?
     var points: [DrivePoint]
+    var begin: () -> Void
+    var end: () -> Void
+    var remove: (Int) -> Void
+    var previewMove: (DriveRouteHandle, CGPoint) -> Void
     var move: (DriveRouteHandle, CGPoint) -> Void
 
     @MapContentBuilder
     var body: some MapContent {
-        if let route {
-            MapPolyline(coordinates: route.shape.map(\.coordinate))
+        if let displayed = preview ?? route {
+            MapPolyline(coordinates: displayed.shape.map(\.coordinate))
                 .stroke(.blue, lineWidth: 5)
-            DriveRouteHandleContent(handles: DriveRouteHandle.make(route: route, points: points), move: move)
         }
+        DriveRouteHandleContent(handles: DriveRouteHandle.make(route: route, points: points), begin: begin, end: end, remove: remove, previewMove: previewMove, move: move)
     }
 }
 
 private struct DriveRouteHandleContent: MapContent {
     var handles: [DriveRouteHandle]
+    var begin: () -> Void
+    var end: () -> Void
+    var remove: (Int) -> Void
+    var previewMove: (DriveRouteHandle, CGPoint) -> Void
     var move: (DriveRouteHandle, CGPoint) -> Void
 
     var body: some MapContent {
         ForEach(handles) { handle in
-            Annotation(handle.title, coordinate: handle.point.coordinate) {
-                RouteDragHandle(label: handle.label) { move(handle, $0) }
+            Annotation(handle.title, coordinate: handle.point.coordinate, anchor: .center) {
+                RouteDragHandle(label: handle.label, begin: begin, end: end, preview: { previewMove(handle, $0) },
+                    remove: handle.removableIndex.map { index in { remove(index) } }) { move(handle, $0) }
             }
         }
     }
@@ -162,11 +191,12 @@ private struct DriveRouteHandle: Identifiable {
     var label: String
     var leg: Int?
     var pointIndex: Int?
+    var removableIndex: Int?
     var title: String { leg == nil ? "Route point" : "Change route" }
 
-    static func make(route: DriveRoute, points: [DrivePoint]) -> [DriveRouteHandle] {
+    static func make(route: DriveRoute?, points: [DrivePoint]) -> [DriveRouteHandle] {
         var handles: [DriveRouteHandle] = []
-        for (index, leg) in route.legs.enumerated() where !leg.isEmpty {
+        for (index, leg) in (route?.legs ?? []).enumerated() where !leg.isEmpty && points.count < 12 {
             handles.append(DriveRouteHandle(
                 id: "leg-\(index)", point: leg[leg.count / 2], label: "+", leg: index
             ))
@@ -174,7 +204,8 @@ private struct DriveRouteHandle: Identifiable {
         for (index, point) in points.enumerated() {
             let label = index == 0 ? "A" : index == points.count - 1 ? "B" : "\(index)"
             handles.append(DriveRouteHandle(
-                id: "point-\(index)", point: point, label: label, pointIndex: index
+                id: "point-\(index)", point: point, label: label, pointIndex: index,
+                removableIndex: index > 0 && index < points.count - 1 ? index : nil
             ))
         }
         return handles

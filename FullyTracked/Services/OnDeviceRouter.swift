@@ -32,7 +32,10 @@ actor OnDeviceRouter {
         guard let request = String(data: input, encoding: .utf8), let engine else { throw RoutingFailure("The on-device router could not start.") }
         let response: String
         do { response = try engine.route(rawRequest: request) }
-        catch { throw RoutingFailure("No route found in the downloaded road map with these avoidance settings. Move a route point or select a larger region.") }
+        catch {
+            if points.count > 2 || points.contains(where: \.isDragged) { throw RoutingFailure(PrivacyRouting.anchorFailure) }
+            throw RoutingFailure("No route found in the downloaded road map with these avoidance settings. Move a route point or select a larger region.")
+        }
         try Task.checkCancellation()
         guard let data = response.data(using: .utf8) else { throw RoutingFailure("The on-device router returned an unreadable route.") }
         return data

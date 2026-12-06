@@ -29,6 +29,19 @@ final class OnDeviceRoutingTests: XCTestCase {
             let trip = try XCTUnwrap(object["trip"] as? [String: Any])
             XCTAssertEqual(trip["status"] as? Int, 0)
             XCTAssertFalse((trip["legs"] as? [[String: Any]])?.isEmpty ?? true)
+            let firstLeg = try XCTUnwrap((trip["legs"] as? [[String: Any]])?.first)
+            let shape = try PrivacyRouting.decodePolyline(XCTUnwrap(firstLeg["shape"] as? String))
+            var via = shape[shape.count / 2]; via.isDragged = true
+            let anchoredPoints = [points[0], via, points[1]]
+            let anchoredRequest = try PrivacyRouting.payload(points: anchoredPoints, options: DriveOptions(), cameras: [])
+            let anchoredData = try await OnDeviceRouter.shared.route(payload: anchoredRequest, points: anchoredPoints)
+            let anchoredObject = try XCTUnwrap(JSONSerialization.jsonObject(with: anchoredData) as? [String: Any])
+            let anchoredTrip = try XCTUnwrap(anchoredObject["trip"] as? [String: Any])
+            let legs = try XCTUnwrap(anchoredTrip["legs"] as? [[String: Any]])
+            let shapes = try legs.map { try PrivacyRouting.decodePolyline(XCTUnwrap($0["shape"] as? String)) }
+            let route = DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes, instructions: [], miles: 0, seconds: 0, roadWarning: false)
+            XCTAssertEqual(shapes.count, 2, "A dropped via must be a real leg boundary")
+            XCTAssertTrue(PrivacyRouting.reachesAnchors(route, points: anchoredPoints), "The downloaded graph must route through the actual drop")
         } catch {
             await cleanup(archive: archive, metadata: metadata, previous: previous)
             throw error

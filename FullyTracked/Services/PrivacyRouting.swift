@@ -6,6 +6,7 @@ import MapKit
 struct DrivePoint: Equatable, Sendable {
     var lat: Double
     var lon: Double
+    var isDragged = false
     var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
     var valid: Bool { lat.isFinite && lon.isFinite && abs(lat) <= 90 && abs(lon) <= 180 }
 }
@@ -144,6 +145,24 @@ struct RoutingFailure: LocalizedError {
 enum PrivacyRouting {
     static let metersPerMile = 1609.344
     static let cameraBuffer = 80.0
+    static let anchorSnapDistance = 30.0
+    static let anchorFailure = "No route reaches the dropped point within 30 m with these avoidance settings. Drop it on a nearby allowed road or change the settings."
+
+    static func reachesAnchors(_ route: DriveRoute, points: [DrivePoint]) -> Bool {
+        guard points.count >= 2 else { return false }
+        let anchors = points.indices.filter { points[$0].isDragged || ($0 > 0 && $0 < points.count - 1) }
+        guard !anchors.isEmpty else { return true }
+        guard route.legs.count == points.count - 1 else { return false }
+        for index in anchors {
+            let target = CLLocation(latitude: points[index].lat, longitude: points[index].lon)
+            let boundaries = (index > 0 ? [route.legs[index - 1].last] : []) + (index < points.count - 1 ? [route.legs[index].first] : [])
+            for boundary in boundaries {
+                guard let boundary, boundary.valid,
+                      target.distance(from: CLLocation(latitude: boundary.lat, longitude: boundary.lon)) <= anchorSnapDistance + 0.5 else { return false }
+            }
+        }
+        return true
+    }
 
     static func decodeCameraIndex(_ data: Data, count: Int, brands: [String], country: String) throws -> [MappedCamera] {
         let bytes = [UInt8](data)
@@ -222,7 +241,13 @@ enum PrivacyRouting {
         if options.avoidCameras { rings = try cameras.map { try CameraBounds(points: [$0.point], padding: cameraBuffer).ring } }
         else { rings = [] }
         let locations: [[String: Any]] = points.enumerated().map { index, point in
-            ["lat": point.lat, "lon": point.lon, "type": index == 0 || index == points.count - 1 ? "break" : "break_through"]
+            var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": "break"]
+            if point.isDragged || (index > 0 && index < points.count - 1) {
+                location["search_cutoff"] = anchorSnapDistance
+                location["radius"] = 0
+                location["node_snap_tolerance"] = 0
+            }
+            return location
         }
         return ["locations": locations,
                 "costing": "auto", "units": "miles", "language": "en-US", "alternates": points.count == 2 ? 2 : 0,
@@ -250,6 +275,8 @@ enum PrivacyRouting {
             let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
             let result = try JSONDecoder().decode(RouteResponse.self, from: data)
             let routes = try ([result.trip] + (result.alternates ?? []).map(\.trip)).map { try $0.route(options: options) }
+                .filter { reachesAnchors($0, points: points) }
+            guard !routes.isEmpty else { throw RoutingFailure(anchorFailure) }
             if options.avoidCameras, routes.contains(where: { $0.shape.contains(where: { !box.contains($0) }) }) {
                 box = try CameraBounds(points: points + routes.flatMap(\.shape), padding: metersPerMile, limitQuerySize: false)
                 continue
@@ -324,6 +351,9 @@ final class PrivacyMapModel: ObservableObject {
     @Published var cameraStatus = "Allow location to find nearby cameras."
     @Published var routeStatus = ""
     @Published var busy = false
+    @Published var isDraggingRoute = false
+    @Published private(set) var preserveRouteViewport = false
+    @Published private(set) var dragPreviewRoute: DriveRoute?
     @Published var from = "Current location"
     @Published var to = ""
     @Published var options = DriveOptions()
@@ -337,6 +367,10 @@ final class PrivacyMapModel: ObservableObject {
     private var cameraLoading = false
     private var cameraToken = UUID()
     private var routeTask: Task<Void, Never>?
+    private struct DragPreview { var points: [DrivePoint]; var options: DriveOptions }
+    private var pendingPreview: DragPreview?
+    private var previewTask: Task<Void, Never>?
+    private var previewToken = UUID()
     private var cameraAimTask: Task<Void, Never>?
     private var cameraAimKey = ""
     private var cameraAimAt = Date.distantPast
@@ -448,12 +482,14 @@ final class PrivacyMapModel: ObservableObject {
     }
 
     func invalidate(clearPoints: Bool = false) {
+        endRouteDrag()
         routeTask?.cancel(); routes = []; busy = false
         if clearPoints { points = [] }
         routeStatus = "Route changed. Tap Find route to calculate."
     }
 
     func find(current: DrivePoint?) {
+        preserveRouteViewport = false
         invalidate(clearPoints: true)
         let startText = from, endText = to
         busy = true; routeStatus = "Looking up addresses…"
@@ -469,16 +505,85 @@ final class PrivacyMapModel: ObservableObject {
     }
 
     func reverse(current: DrivePoint?) {
+        preserveRouteViewport = false
         (from, to) = (to, from)
         guard points.count >= 2 else { find(current: current); return }
         points.reverse(); updatePointLabels(); recalculate()
     }
 
     func moveHandle(leg: Int?, pointIndex: Int?, to coordinate: CLLocationCoordinate2D) {
-        let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
-        if let leg { points.insert(point, at: min(leg + 1, points.count)) }
-        else if let pointIndex, points.indices.contains(pointIndex) { points[pointIndex] = point }
+        let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude, isDragged: true)
+        guard let edited = editedPoints(leg: leg, pointIndex: pointIndex, point: point) else {
+            if leg != nil, points.count >= 12 { routeStatus = "At most 12 route points are supported. Remove a via point before adding another." }
+            return
+        }
+        endRouteDrag(); points = edited
+        preserveRouteViewport = true
         updatePointLabels(); recalculate()
+    }
+
+    private func editedPoints(leg: Int?, pointIndex: Int?, point: DrivePoint) -> [DrivePoint]? {
+        guard point.valid, points.count >= 2 else { return nil }
+        var edited = points
+        if let leg {
+            guard leg >= 0, leg < points.count - 1, points.count < 12 else { return nil }
+            edited.insert(point, at: leg + 1)
+        }
+        else if let pointIndex, points.indices.contains(pointIndex) { edited[pointIndex] = point }
+        else { return nil }
+        return edited
+    }
+
+    func beginRouteDrag() {
+        guard !isDraggingRoute else { return }
+        routeTask?.cancel(); busy = false
+        isDraggingRoute = true; preserveRouteViewport = true
+        routeStatus = "Drag to preview the route. Release to set the point."
+    }
+
+    func endRouteDrag() {
+        previewToken = UUID(); pendingPreview = nil
+        previewTask?.cancel(); previewTask = nil
+        dragPreviewRoute = nil; isDraggingRoute = false
+    }
+
+    func previewHandle(leg: Int?, pointIndex: Int?, to coordinate: CLLocationCoordinate2D) {
+        let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude, isDragged: true)
+        guard isDraggingRoute, let edited = editedPoints(leg: leg, pointIndex: pointIndex, point: point) else { return }
+        pendingPreview = DragPreview(points: edited, options: options)
+        guard previewTask == nil else { return }
+        let token = previewToken
+        previewTask = Task {
+            defer { if previewToken == token { previewTask = nil } }
+            while !Task.isCancelled, isDraggingRoute, pendingPreview != nil {
+                do {
+                    // Coalesce pointer changes without repeatedly canceling a
+                    // calculation that is already running on the local engine.
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    guard let request = pendingPreview else { return }
+                    pendingPreview = nil
+                    let result = try await planRoute(request.points, request.options)
+                    try Task.checkCancellation()
+                    guard isDraggingRoute, previewToken == token else { return }
+                    dragPreviewRoute = result.routes.first { PrivacyRouting.reachesAnchors($0, points: request.points) }
+                    routeStatus = dragPreviewRoute == nil ? PrivacyRouting.anchorFailure : "Route preview · Release to set the point."
+                } catch {
+                    guard !Task.isCancelled, previewToken == token else { return }
+                    dragPreviewRoute = nil; routeStatus = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func removeViaPoint(at index: Int) {
+        guard index > 0, index < points.count - 1 else { return }
+        points.remove(at: index); preserveRouteViewport = true
+        updatePointLabels(); recalculate()
+    }
+
+    func selectRoute(_ index: Int) {
+        guard routes.indices.contains(index) else { return }
+        preserveRouteViewport = false; selected = index
     }
 
     private func updatePointLabels() {
@@ -497,13 +602,16 @@ final class PrivacyMapModel: ObservableObject {
 
     private func calculate() async throws {
         routeStatus = "Finding routes with your avoidance settings…"
-        let result = try await planRoute(points, options)
+        let requestedPoints = points
+        let result = try await planRoute(requestedPoints, options)
         try Task.checkCancellation()
+        let matching = result.routes.filter { PrivacyRouting.reachesAnchors($0, points: requestedPoints) }
+        guard !matching.isEmpty else { throw RoutingFailure(PrivacyRouting.anchorFailure) }
         if showCameras && options.avoidCameras {
             cameraTask?.cancel(); cameras = result.cameras
             cameraStatus = "\(cameras.count) mapped cameras in the route search area · \(result.source)"
         }
-        routes = result.routes; selected = 0; busy = false
+        routes = matching; selected = 0; busy = false
         routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route."
     }
 

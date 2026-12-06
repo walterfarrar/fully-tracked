@@ -2,6 +2,8 @@
   'use strict';
   const METERS_PER_MILE = 1609.344;
   const CAMERA_BUFFER = 80;
+  const ANCHOR_SNAP_DISTANCE = 30;
+  const ANCHOR_FAILURE = 'No route reaches the dropped point within 30 m with these avoidance settings. Drop it on a nearby allowed road or change the settings.';
   const cache = new Map();
   const snapshots = new Map();
   function valid(p) {
@@ -93,7 +95,8 @@
   function routeRequest(points, options, cameraPoints) {
     if (points.length < 2 || points.length > 12 || !points.every(valid)) throw new Error('Choose 2–12 route points.');
     if (options.avoidCameras && cameraPoints.length > 14) throw new Error('This trip exceeds the free service’s camera-avoidance limit. Plan a shorter trip.');
-    return { locations: points.map((p, i) => ({ lat: p.lat, lon: p.lon, type: i === 0 || i === points.length - 1 ? 'break' : 'break_through' })), costing: 'auto',
+    return { locations: points.map((p, i) => ({ lat: p.lat, lon: p.lon, type: 'break',
+      ...((p.isDragged || (i > 0 && i < points.length - 1)) ? { search_cutoff: ANCHOR_SNAP_DISTANCE, radius: 0, node_snap_tolerance: 0 } : {}) })), costing: 'auto',
       units: 'miles', language: 'en-US', alternates: points.length === 2 ? 2 : 0,
       costing_options: { auto: { exclude_tolls: Boolean(options.avoidTolls), exclude_unpaved: Boolean(options.avoidDirt) } },
       exclude_polygons: options.avoidCameras ? cameraPoints.map(polygon) : [] };
@@ -134,6 +137,15 @@
     return { shape: legs.flatMap(l => l.shape), legs, miles: trip.summary.length, seconds: trip.summary.time,
       instructions: legs.flatMap(l => l.maneuvers.map(m => m.instruction)) };
   }
+  function reachesAnchors(trip, points) {
+    const anchors = points.map((p, i) => p.isDragged || (i > 0 && i < points.length - 1) ? i : -1).filter(i => i >= 0);
+    if (!anchors.length) return true;
+    if (trip.legs.length !== points.length - 1) return false;
+    return anchors.every(i => {
+      const boundaries = [...(i > 0 ? [trip.legs[i - 1].shape.at(-1)] : []), ...(i < points.length - 1 ? [trip.legs[i].shape[0]] : [])];
+      return boundaries.every(p => valid(p) && distance(points[i], p) <= ANCHOR_SNAP_DISTANCE + 0.5);
+    });
+  }
   async function plan(points, options, signal, fetcher = fetch) {
     let box = bounds(points, METERS_PER_MILE), loadedBox, known = [], blocked = [], lastRequestAt = 0;
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -146,7 +158,8 @@
         body: JSON.stringify(routeRequest(points, options, blocked)), signal });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ? `${body.error}. Try moving a route point or changing avoidance settings.` : 'No route found. Try moving an endpoint or changing avoidance settings.');
-      const trips = [body.trip, ...(body.alternates || []).map(a => a.trip)].map(parseTrip);
+      const trips = [body.trip, ...(body.alternates || []).map(a => a.trip)].map(parseTrip).filter(t => reachesAnchors(t, points));
+      if (!trips.length) throw new Error(ANCHOR_FAILURE);
       // Never describe a route as camera-avoiding outside the region actually queried.
       if (options.avoidCameras && trips.some(t => t.shape.some(p => !contains(box, p)))) {
         box = bounds([...points, ...trips.flatMap(t => t.shape)], METERS_PER_MILE); continue;
@@ -171,8 +184,8 @@
     const r = Math.PI / 180, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) * r / 2), y = (b.lat - a.lat) * r;
     return 6371000 * Math.hypot(x, y);
   }
-  const api = { METERS_PER_MILE, CAMERA_BUFFER, valid, bounds, contains, cameraQuery, parseCameras, parseIndex, cameras, polygon,
-    routeRequest, decodePolyline, crossesBox, touchesCamera, parseTrip, plan, distance };
+  const api = { METERS_PER_MILE, CAMERA_BUFFER, ANCHOR_SNAP_DISTANCE, valid, bounds, contains, cameraQuery, parseCameras, parseIndex, cameras, polygon,
+    routeRequest, decodePolyline, crossesBox, touchesCamera, parseTrip, reachesAnchors, plan, distance };
   if (typeof module !== 'undefined') module.exports = api;
   else root.PrivacyRouting = api;
 })(typeof window === 'undefined' ? globalThis : window);

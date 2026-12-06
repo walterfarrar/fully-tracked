@@ -45,7 +45,10 @@ test('avoidance payload has real toll/unpaved exclusions and closed longitude-fi
   assert.ok(ring[0][0] < -87 && ring[0][1] > 40);
   assert.equal(R.routeRequest(points, { ...options, avoidCameras: false }, []).exclude_polygons.length, 0);
   const viaRequest = R.routeRequest([points[0], { lat: 41.005, lon: -87.003 }, points[1]], options, []);
-  assert.deepEqual(viaRequest.locations.map(p => p.type), ['break', 'break_through', 'break']);
+  assert.deepEqual(viaRequest.locations.map(p => p.type), ['break', 'break', 'break']);
+  assert.equal(viaRequest.locations[1].search_cutoff, 30);
+  assert.equal(viaRequest.locations[1].radius, 0);
+  assert.equal(viaRequest.locations[0].search_cutoff, undefined);
   assert.throws(() => R.routeRequest(points, options, Array(15).fill(points[0])), /camera-avoidance limit/);
   assert.throws(() => R.bounds([{ lat: 41, lon: -87 }, { lat: 48, lon: -110 }], 8000), /shorter trip/);
 });
@@ -54,6 +57,30 @@ test('crossing check catches a camera buffer between distant route vertices', ()
   const camera = { lat: 41, lon: -87 };
   assert.equal(R.touchesCamera([{ lat: 41, lon: -87.01 }, { lat: 41, lon: -86.99 }], camera), true);
   assert.equal(R.touchesCamera([{ lat: 41.01, lon: -87.01 }, { lat: 41.01, lon: -86.99 }], camera), false);
+});
+
+test('a via must be reached by both adjacent legs, in order, within 30 metres', () => {
+  const a = { lat: 41, lon: -87 }, b = { lat: 41.01, lon: -87.01 }, v = { lat: 41.005, lon: -87.003, isDragged: true };
+  const route = shapes => ({ legs: shapes.map(shape => ({ shape })) });
+  assert.equal(R.reachesAnchors(route([[a, v], [v, b]]), [a, v, b]), true);
+  assert.equal(R.reachesAnchors(route([[a, b]]), [a, v, b]), false);
+  assert.equal(R.reachesAnchors(route([[a, v], [a, b]]), [a, v, b]), false);
+  assert.equal(R.reachesAnchors(route([[a, b], [b, v]]), [a, v, b]), false);
+  assert.equal(R.reachesAnchors(route([[a, b]]), [v, b]), false);
+  const near = { lat: v.lat + 0.0001, lon: v.lon }, far = { lat: v.lat + 0.001, lon: v.lon };
+  assert.equal(R.reachesAnchors(route([[a, near], [near, b]]), [a, v, b]), true);
+  assert.equal(R.reachesAnchors(route([[a, far], [far, b]]), [a, v, b]), false);
+  assert.equal(R.reachesAnchors(route([[], [v, b]]), [a, v, b]), false);
+  assert.equal(R.routeRequest([v, b], options, []).locations[0].search_cutoff, 30);
+});
+
+test('router results that miss the drop are rejected even when camera avoidance is disabled', async () => {
+  const a = { lat: 41, lon: -87 }, v = { lat: 41.005, lon: -87.003 }, b = { lat: 41.01, lon: -87.01 };
+  await assert.rejects(R.plan([a, v, b], { ...options, avoidCameras: false }, undefined, async () => ok({ trip: trip([a, b]) })), /dropped point within 30 m/);
+  const matching = { ...trip([a, v]), legs: [...trip([a, v]).legs, ...trip([v, b]).legs] };
+  const result = await R.plan([a, v, b], { ...options, avoidCameras: false }, undefined, async () => ok({ trip: trip([a, b]), alternates: [{ trip: matching }] }));
+  assert.equal(result.trips.length, 1);
+  assert.equal(result.trips[0].legs.length, 2);
 });
 
 test('routing never proceeds after an incomplete camera lookup', async () => {
