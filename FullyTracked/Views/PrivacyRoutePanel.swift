@@ -69,7 +69,7 @@ struct PrivacyRoutePanel: View {
                     Section("Routes") {
                         ForEach(Array(model.routes.enumerated()), id: \.element.id) { index, route in
                             Button {
-                                model.selected = index
+                                model.selectRoute(index)
                                 dismiss()
                             } label: {
                                 HStack {
@@ -126,8 +126,13 @@ struct PrivacyRoutePanel: View {
 
 struct RouteDragHandle: View {
     var label: String
+    var begin: () -> Void
+    var end: () -> Void
+    var preview: (CGPoint) -> Void
+    var remove: (() -> Void)?
     var move: (CGPoint) -> Void
     @State private var offset = CGSize.zero
+    @State private var dragging = false
 
     var body: some View {
         Text(label)
@@ -140,8 +145,19 @@ struct RouteDragHandle: View {
             .contentShape(Circle())
             .offset(offset)
             .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("privacyRouteMap"))
-                .onChanged { offset = $0.translation }
-                .onEnded { value in offset = .zero; move(value.location) })
+                .onChanged { value in
+                    if !dragging { dragging = true; begin() }
+                    offset = value.translation
+                    preview(CGPoint(x: value.translation.width, y: value.translation.height))
+                }
+                .onEnded { value in
+                    move(CGPoint(x: value.translation.width, y: value.translation.height))
+                    offset = .zero; dragging = false; end()
+                })
+            .onDisappear { if dragging { end() } }
+            .contextMenu {
+                if let remove { Button("Remove via point", role: .destructive, action: remove) }
+            }
             .accessibilityLabel(label == "+" ? "Drag to add route via point" : "Drag route point \(label)")
     }
 }

@@ -72,7 +72,9 @@ private struct LiveCheckInMap: View {
             .sheet(isPresented: $showRoutes, onDismiss: fitActiveRoute) {
                 PrivacyRoutePanel(model: privacy, current: currentDrivePoint)
             }
-            .onChange(of: privacy.activeRoute?.id) { _, _ in fitActiveRoute() }
+            .onChange(of: privacy.activeRoute?.id) { _, _ in
+                if !privacy.preserveRouteViewport { fitActiveRoute() }
+            }
             .onAppear(perform: appeared)
             .onDisappear { tracker.setMapVisible(false) }
             .onChange(of: scenePhase) { _, phase in
@@ -98,7 +100,7 @@ private struct LiveCheckInMap: View {
                     .foregroundStyle(Theme.muted)
             }
             controls
-            Text(privacy.busy ? privacy.routeStatus : privacy.cameraStatus)
+            Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
                 .font(Theme.font(12))
                 .foregroundStyle(Theme.muted)
             CheckInMapCanvas(

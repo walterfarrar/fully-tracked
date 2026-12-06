@@ -100,12 +100,12 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
       line.on('click', () => { selected = i; drawRoute(); });
       if (i !== selected) return;
       // A handle on each leg inserts a new via point at its correct route position.
-      t.legs.forEach((leg, legIndex) => {
+      if (points.length < 12) t.legs.forEach((leg, legIndex) => {
         const p = leg.shape[Math.floor(leg.shape.length / 2)];
         handle(p, '+', 'Drag to change route', coordinate => points.splice(legIndex + 1, 0, coordinate));
       });
     });
-    points.forEach((p, i) => handle(p, i === 0 ? 'A' : i === points.length - 1 ? 'B' : String(i), 'Drag route point', coordinate => { points[i] = coordinate; }));
+    drawPointHandles();
     byId('route-options').replaceChildren();
     trips.forEach((t, i) => {
       const button = document.createElement('button'); button.type = 'button'; button.setAttribute('aria-pressed', String(i === selected));
@@ -117,19 +117,23 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
     trip.instructions.forEach(text => { const li = document.createElement('li'); li.textContent = text; byId('route-directions').append(li); });
     status(`${options().avoidCameras ? `Avoids known camera buffers (80 m) using ${routeSource}.` : 'Camera avoidance is off.'} Drag + handles to change the route.${trip.roadWarning ? ' The provider reports a toll or unpaved road on this route; review directions.' : ''}`);
   }
+  function drawPointHandles() {
+    points.forEach((p, i) => handle(p, i === 0 ? 'A' : i === points.length - 1 ? 'B' : String(i), 'Drag route point', coordinate => { points[i] = coordinate; }));
+  }
   function handle(p, label, title, update) {
     const marker = L.marker([p.lat, p.lon], { draggable: true, title, icon: L.divIcon({ className: 'route-handle', html: label, iconSize: [30, 30], iconAnchor: [15, 15] }) }).addTo(routeLayer);
     marker.on('dragstart', () => { stopFollowing(); routeRequest?.abort(); });
     marker.on('dragend', () => {
-      const c = marker.getLatLng(); update({ lat: c.lat, lon: c.lng });
+      const c = marker.getLatLng(); update({ lat: c.lat, lon: c.lng, isDragged: true });
       byId('route-from').value = `${points[0].lat.toFixed(5)}, ${points[0].lon.toFixed(5)}`;
       const last = points.at(-1); byId('route-to').value = `${last.lat.toFixed(5)}, ${last.lon.toFixed(5)}`;
-      void calculate();
+      void calculate(false);
     });
   }
-  async function calculate() {
+  async function calculate(fit = true) {
     routeRequest?.abort(); const request = routeRequest = new AbortController();
     routeLayer.clearLayers(); trips = []; byId('route-options').replaceChildren(); byId('route-directions').replaceChildren();
+    drawPointHandles();
     status('Finding routes with your avoidance settings…');
     try {
       const result = await R.plan(points, options(), AbortSignal.any([request.signal, AbortSignal.timeout(90000)]));
@@ -139,7 +143,7 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
         nearbyRequest?.abort(); drawCameras(result.cameras);
         byId('camera-status').textContent = `${result.cameras.length} mapped cameras in the route search area · ${result.cameraSource}.`;
       }
-      map.fitBounds(L.latLngBounds(trips[selected].shape.map(p => [p.lat, p.lon])).pad(0.15));
+      if (fit) map.fitBounds(L.latLngBounds(trips[selected].shape.map(p => [p.lat, p.lon])).pad(0.15));
     } catch (e) { if (!request.signal.aborted) status(e.message || 'Route service unavailable. Retry.'); }
   }
   let searchRequest, lastSearchAt = 0;
@@ -159,13 +163,16 @@ window.attachPrivacyMap = function (map, currentLocation, stopFollowing) {
     return { lat: Number(data[0].lat), lon: Number(data[0].lon) };
   }
   byId('route-form').addEventListener('submit', async e => {
+    const previous = points.slice();
     e.preventDefault(); invalidate(); searchRequest?.abort(); const request = searchRequest = new AbortController(); status('Looking up addresses…');
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20000)]);
       const from = await resolve(byId('route-from').value, 'Start', signal);
       const to = await resolve(byId('route-to').value, 'Destination', signal);
       if (request.signal.aborted) return;
-      points = [from, to]; await calculate();
+      if (previous[0]?.lat === from.lat && previous[0]?.lon === from.lon) from.isDragged = previous[0].isDragged;
+      if (previous.at(-1)?.lat === to.lat && previous.at(-1)?.lon === to.lon) to.isDragged = previous.at(-1).isDragged;
+      points = [from, ...previous.slice(1, -1), to]; await calculate();
     } catch (error) { if (!request.signal.aborted) status(error.message); }
   });
   for (const id of ['route-from', 'route-to', 'avoid-cameras', 'avoid-tolls', 'avoid-dirt']) byId(id).addEventListener('input', () => {
