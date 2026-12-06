@@ -116,7 +116,8 @@ final class AppleRoutePlaceProvider: NSObject, RoutePlaceProvider, MKLocalSearch
         Task { @MainActor [weak self] in
             guard let self, self.completer === completer else { return }
             var seen = Set<String>(), items: [RoutePlaceSuggestion] = []
-            self.completions = [:]
+            // Retain this query's earlier rows until selection begins: another
+            // results callback may arrive between a tap and its async lookup.
             for result in completer.results where !result.title.isEmpty {
                 guard seen.insert(result.title + "\n" + result.subtitle).inserted else { continue }
                 let item = RoutePlaceSuggestion(id: UUID(), title: result.title, subtitle: result.subtitle)
