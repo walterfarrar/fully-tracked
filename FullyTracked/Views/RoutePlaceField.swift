@@ -13,15 +13,18 @@ struct RoutePlaceField: View {
     @StateObject private var search = RoutePlaceSearchModel()
 
     var body: some View {
-        TextField(title, text: $text, prompt: Text("Place name or address"))
-            .focused(focus, equals: field)
-            .textInputAutocapitalization(.words)
-            .autocorrectionDisabled()
-            .submitLabel(.search)
-            .onChange(of: text) { _, _ in update() }
-            .onChange(of: focus.wrappedValue) { _, _ in update() }
-            .onSubmit { update() }
-            .onDisappear { search.cancel() }
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            TextField(title, text: $text, prompt: Text("Place name or address"))
+                .focused(focus, equals: field)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onChange(of: text) { _, _ in update() }
+                .onChange(of: focus.wrappedValue) { _, _ in update() }
+                .onSubmit { update() }
+                .onDisappear { search.cancel() }
+        }
         if let place, text == place.title, !place.subtitle.isEmpty {
             Text(place.subtitle).font(.caption).foregroundStyle(.secondary)
         }
@@ -52,6 +55,7 @@ struct RoutePlaceField: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(search.selecting)
                 .accessibilityLabel([suggestion.title, suggestion.subtitle].filter { !$0.isEmpty }.joined(separator: ", "))
             }
