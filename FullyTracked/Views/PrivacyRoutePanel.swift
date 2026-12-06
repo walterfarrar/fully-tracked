@@ -7,11 +7,7 @@ struct PrivacyRoutePanel: View {
     @ObservedObject private var roadMaps = OfflineRoadMaps.shared
     var current: DrivePoint?
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var focusedAddress: AddressField?
-
-    private enum AddressField: Hashable {
-        case from, to
-    }
+    @FocusState private var focusedAddress: RouteAddressField?
 
     var body: some View {
         NavigationStack {
@@ -37,18 +33,16 @@ struct PrivacyRoutePanel: View {
                         .font(.footnote)
                 }
                 Section("Plan a drive") {
-                    TextField("From", text: Binding(get: { model.from }, set: model.editFrom))
-                        .focused($focusedAddress, equals: .from)
-                        .textInputAutocapitalization(.words)
-                        .autocorrectionDisabled()
+                    RoutePlaceField(title: "From", text: Binding(get: { model.from }, set: model.editFrom),
+                        field: .from, focus: $focusedAddress, near: current ?? model.toPlace?.point,
+                        place: model.fromPlace, selected: model.chooseFrom)
                     Button("Use my location") {
                         focusedAddress = nil
                         model.editFrom("Current location")
                     }
-                    TextField("Destination address", text: Binding(get: { model.to }, set: model.editTo))
-                        .focused($focusedAddress, equals: .to)
-                        .textInputAutocapitalization(.words)
-                        .autocorrectionDisabled()
+                    RoutePlaceField(title: "To", text: Binding(get: { model.to }, set: model.editTo),
+                        field: .to, focus: $focusedAddress, near: model.fromPlace?.point ?? current,
+                        place: model.toPlace, selected: model.chooseTo)
                     Toggle("Avoid known cameras", isOn: optionBinding(\.avoidCameras))
                     Toggle("Avoid toll roads", isOn: optionBinding(\.avoidTolls))
                     Toggle("Avoid dirt roads", isOn: optionBinding(\.avoidDirt))
@@ -94,7 +88,7 @@ struct PrivacyRoutePanel: View {
                 }
                 Section {
                     Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
-                    Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Address searches go to Apple. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
+                    Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)
                     Link("On-device engine: Valhalla Mobile", destination: URL(string: "https://github.com/Rallista/valhalla-mobile")!)

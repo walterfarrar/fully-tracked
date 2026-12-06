@@ -356,6 +356,8 @@ final class PrivacyMapModel: ObservableObject {
     @Published private(set) var dragPreviewRoute: DriveRoute?
     @Published var from = "Current location"
     @Published var to = ""
+    @Published private(set) var fromPlace: RoutePlace?
+    @Published private(set) var toPlace: RoutePlace?
     @Published var options = DriveOptions()
     @Published var showCameras = true
     @Published var showCameraAim = true
@@ -395,12 +397,14 @@ final class PrivacyMapModel: ObservableObject {
     func editFrom(_ value: String) {
         guard value != from else { return }
         from = value
+        fromPlace = nil
         invalidate(clearPoints: true)
     }
 
     func editTo(_ value: String) {
         guard value != to else { return }
         to = value
+        toPlace = nil
         invalidate(clearPoints: true)
     }
 
@@ -408,6 +412,18 @@ final class PrivacyMapModel: ObservableObject {
         guard value != options else { return }
         options = value
         invalidate()
+    }
+
+    func chooseFrom(_ place: RoutePlace) {
+        guard place.point.valid, fromPlace != place else { return }
+        from = place.title; fromPlace = place
+        invalidate(clearPoints: true)
+    }
+
+    func chooseTo(_ place: RoutePlace) {
+        guard place.point.valid, toPlace != place else { return }
+        to = place.title; toPlace = place
+        invalidate(clearPoints: true)
     }
 
     func updateCameraAim(in region: MKCoordinateRegion, refresh: Bool = false) {
@@ -494,11 +510,12 @@ final class PrivacyMapModel: ObservableObject {
         let viaPoints = Array(points.dropFirst().dropLast())
         invalidate(clearPoints: true)
         let startText = from, endText = to
-        busy = true; routeStatus = "Looking up addresses…"
+        let startPlace = fromPlace, endPlace = toPlace
+        busy = true; routeStatus = "Looking up places…"
         routeTask = Task {
             do {
-                var start = try await resolve(startText, current: current)
-                var end = try await resolve(endText, current: current)
+                var start = try await resolve(startText, current: current, place: startPlace)
+                var end = try await resolve(endText, current: current, place: endPlace)
                 if let previousStart, previousStart.lat == start.lat, previousStart.lon == start.lon { start.isDragged = previousStart.isDragged }
                 if let previousEnd, previousEnd.lat == end.lat, previousEnd.lon == end.lon { end.isDragged = previousEnd.isDragged }
                 try Task.checkCancellation()
@@ -511,6 +528,7 @@ final class PrivacyMapModel: ObservableObject {
     func reverse(current: DrivePoint?) {
         preserveRouteViewport = false
         (from, to) = (to, from)
+        (fromPlace, toPlace) = (toPlace, fromPlace)
         guard points.count >= 2 else { find(current: current); return }
         points.reverse(); updatePointLabels(); recalculate()
     }
@@ -592,7 +610,10 @@ final class PrivacyMapModel: ObservableObject {
 
     private func updatePointLabels() {
         guard let first = points.first, let last = points.last else { return }
-        from = "\(first.lat), \(first.lon)"; to = "\(last.lat), \(last.lon)"
+        if fromPlace?.point.lat != first.lat || fromPlace?.point.lon != first.lon { fromPlace = nil }
+        if toPlace?.point.lat != last.lat || toPlace?.point.lon != last.lon { toPlace = nil }
+        from = fromPlace?.title ?? "\(first.lat), \(first.lon)"
+        to = toPlace?.title ?? "\(last.lat), \(last.lon)"
     }
 
     private func recalculate() {
@@ -619,22 +640,24 @@ final class PrivacyMapModel: ObservableObject {
         routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route."
     }
 
-    private func resolve(_ text: String, current: DrivePoint?) async throws -> DrivePoint {
+    private func resolve(_ text: String, current: DrivePoint?, place: RoutePlace?) async throws -> DrivePoint {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let place, place.title == text, place.point.valid { return place.point }
         if text.lowercased() == "current location" {
             guard let current else { throw RoutingFailure("Allow location or enter a start address.") }
             return current
         }
-        guard !text.isEmpty else { throw RoutingFailure("Enter a destination address.") }
+        guard !text.isEmpty else { throw RoutingFailure("Enter a destination place or address.") }
         let pieces = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         if pieces.count == 2, let lat = Double(pieces[0]), let lon = Double(pieces[1]) {
             let point = DrivePoint(lat: lat, lon: lon)
             if point.valid { return point }
         }
         let request = MKLocalSearch.Request(); request.naturalLanguageQuery = text
+        request.resultTypes = [.address, .pointOfInterest]
         if let current { request.region = MKCoordinateRegion(center: current.coordinate, latitudinalMeters: 80_000, longitudinalMeters: 80_000) }
         let response = try await MKLocalSearch(request: request).start()
-        guard let item = response.mapItems.first else { throw RoutingFailure("Address not found. Try a fuller address or coordinates.") }
+        guard let item = response.mapItems.first else { throw RoutingFailure("Place not found. Try adding a city, a fuller address, or coordinates.") }
         let coordinate = item.placemark.coordinate
         return DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude)
     }
