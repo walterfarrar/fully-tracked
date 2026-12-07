@@ -160,7 +160,7 @@ private struct LiveCheckInMap: View {
                 showRoutes = true
             }
             .font(Theme.font(14))
-            Text(route.isFallback ? route.fallbackSummary : "Drag + handles to change route. Camera coverage may be incomplete.")
+            Text(route.usesReasonableAvoidance ? route.cameraTradeoffSummary + (route.isFallback ? " " + route.fallbackSummary : "") : route.isFallback ? route.fallbackSummary : "Drag + handles to change route. Camera coverage may be incomplete.")
                 .font(Theme.font(12)).foregroundStyle(Theme.muted)
         } else if !privacy.routeStatus.isEmpty && !privacy.busy {
             Text(privacy.routeStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)

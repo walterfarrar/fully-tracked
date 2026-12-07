@@ -91,15 +91,29 @@ struct DriveRoute: Identifiable {
     var usesUnpaved = false
     var cameraEncounters = 0
     var cameraCoverageUnknown = false
+    var usesReasonableAvoidance = false
+    var cameraPenaltySeconds = 0.0
     var fallbackWarnings: [String] = []
     var isFallback: Bool { !fallbackWarnings.isEmpty }
     var fallbackSummary: String { "Best available route: " + fallbackWarnings.joined(separator: "; ") + "." }
+    var cameraAdjustedSeconds: Double { seconds + Double(cameraEncounters) * cameraPenaltySeconds }
+    var cameraTradeoffSummary: String {
+        if cameraCoverageUnknown { return "Camera penalty cannot be verified: camera data unavailable." }
+        let penalty = Int((Double(cameraEncounters) * cameraPenaltySeconds / 60).rounded())
+        let drive = Int((seconds / 60).rounded())
+        let score = Int((cameraAdjustedSeconds / 60).rounded())
+        return "\(cameraEncounters) mapped camera\(cameraEncounters == 1 ? "" : "s") · \(score) min score (\(drive) min driving + \(penalty) min camera penalty)."
+    }
 }
 
 struct DriveOptions: Equatable {
     var avoidCameras = true
     var avoidTolls = true
     var avoidDirt = true
+    var reasonableCameraAvoidance = false
+    var cameraPenaltyMinutes = 5
+    var usesReasonableAvoidance: Bool { avoidCameras && reasonableCameraAvoidance }
+    var cameraPenaltySeconds: Double { Double(max(0, min(60, cameraPenaltyMinutes))) * 60 }
 }
 
 struct CameraBounds: Equatable {
@@ -402,13 +416,21 @@ final class PrivacyMapModel: ObservableObject {
     private var nearbySource = "OpenStreetMap / Overpass"
     private let planRoute: ([DrivePoint], DriveOptions) async throws -> RoutePlan
     private let recentPlaces: RouteRecentPlaces
+    private let preferences: UserDefaults
+    static let reasonableKey = "route.reasonableCameraAvoidance.v1"
+    static let penaltyKey = "route.cameraPenaltyMinutes.v1"
     var activeRoute: DriveRoute? { routes.indices.contains(selected) ? routes[selected] : nil }
 
-    init(recentPlaces: RouteRecentPlaces? = nil, planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
+    init(recentPlaces: RouteRecentPlaces? = nil, preferences: UserDefaults = .standard, planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
         try await PrivacyRouting.plan(points: points, options: options)
     }) {
         self.planRoute = planRoute
         self.recentPlaces = recentPlaces ?? .shared
+        self.preferences = preferences
+        options.reasonableCameraAvoidance = preferences.bool(forKey: Self.reasonableKey)
+        if preferences.object(forKey: Self.penaltyKey) != nil {
+            options.cameraPenaltyMinutes = max(0, min(60, preferences.integer(forKey: Self.penaltyKey)))
+        }
     }
 
     // TextField can write its current value again when focus changes or a sheet
@@ -428,8 +450,12 @@ final class PrivacyMapModel: ObservableObject {
     }
 
     func editOptions(_ value: DriveOptions) {
+        var value = value
+        value.cameraPenaltyMinutes = max(0, min(60, value.cameraPenaltyMinutes))
         guard value != options else { return }
         options = value
+        preferences.set(value.reasonableCameraAvoidance, forKey: Self.reasonableKey)
+        preferences.set(value.cameraPenaltyMinutes, forKey: Self.penaltyKey)
         invalidate()
     }
 
@@ -612,7 +638,8 @@ final class PrivacyMapModel: ObservableObject {
                     guard isDraggingRoute, previewToken == token else { return }
                     if let preview = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: request.points) }) {
                         dragPreviewRoute = preview
-                        routeStatus = preview.isFallback ? preview.fallbackSummary + " Release to set the point." : "Route preview · Release to set the point."
+                        let summary = preview.usesReasonableAvoidance ? preview.cameraTradeoffSummary : "Route preview."
+                        routeStatus = (preview.isFallback ? preview.fallbackSummary + " " : "") + summary + " Release to set the point."
                     } else { routeStatus = PrivacyRouting.anchorFailure }
                 } catch {
                     guard !Task.isCancelled, previewToken == token else { return }
@@ -634,8 +661,15 @@ final class PrivacyMapModel: ObservableObject {
         if let snapped = PrivacyRouting.snappedPoints(for: routes[index], requested: points), snapped != points {
             points = snapped; updatePointLabels()
         }
-        routeStatus = routes[index].isFallback ? routes[index].fallbackSummary :
-            (options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route.")
+        updateRouteStatus()
+    }
+
+    private func updateRouteStatus() {
+        guard let route = activeRoute else { return }
+        if route.usesReasonableAvoidance {
+            routeStatus = (route.isFallback ? route.fallbackSummary + " " : "") + "Be reasonable: " + route.cameraTradeoffSummary
+        } else if route.isFallback { routeStatus = route.fallbackSummary }
+        else { routeStatus = options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
     }
 
     private func updatePointLabels() {
@@ -670,8 +704,7 @@ final class PrivacyMapModel: ObservableObject {
         if let route = activeRoute, let snapped = PrivacyRouting.snappedPoints(for: route, requested: requestedPoints), snapped != points {
             points = snapped; updatePointLabels()
         }
-        if let route = activeRoute, route.isFallback { routeStatus = route.fallbackSummary }
-        else { routeStatus = options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
+        updateRouteStatus()
     }
 
     private func resolve(_ text: String, current: DrivePoint?, place: RoutePlace?) async throws -> DrivePoint {
