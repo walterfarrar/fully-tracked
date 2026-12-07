@@ -94,7 +94,7 @@ struct PrivacyRoutePanel: View {
                     }
                 }
                 Section {
-                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
+                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Routing avoids 80 m zones on the facing side of cameras with mapped directions, and full circular zones when direction is unknown. Cones illustrate approximate aim, not measured visibility. Toll and unpaved exclusions can allow access at route endpoints.")
                     Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. The last five places are saved on this phone for quick selection. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)

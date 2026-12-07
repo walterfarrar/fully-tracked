@@ -16,6 +16,7 @@ struct MappedCamera: Identifiable, Sendable {
     var point: DrivePoint
     var brand: String
     var operatorName: String
+    var directions: [Double] = []
 }
 
 struct CameraLoad: Sendable {
@@ -268,7 +269,7 @@ enum PrivacyRouting {
     static func payload(points: [DrivePoint], options: DriveOptions, cameras: [MappedCamera]) throws -> [String: Any] {
         guard points.count >= 2, points.count <= 12, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose 2–12 route points.") }
         let rings: [[[Double]]]
-        if options.avoidCameras { rings = try cameras.map { try CameraBounds(points: [$0.point], padding: cameraBuffer).ring } }
+        if options.avoidCameras { rings = cameras.flatMap { CameraAvoidanceZone(camera: $0).rings } }
         else { rings = [] }
         let locations: [[String: Any]] = points.enumerated().map { index, point in
             var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": "break"]
@@ -291,6 +292,8 @@ enum PrivacyRouting {
         guard points.allSatisfy(region.contains) else { throw RoutingFailure("Select a downloaded road region covering all route points.") }
         return try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { box in
             try await cameras(in: box)
+        }, loadDirections: { cameras in
+            try await CameraAimTiles.shared.enrich(cameras)
         }, requestRoutes: { points, applied, blocked in
             let body = try payload(points: points, options: applied, cameras: blocked)
             let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
@@ -629,7 +632,7 @@ final class PrivacyMapModel: ObservableObject {
             points = snapped; updatePointLabels()
         }
         routeStatus = routes[index].isFallback ? routes[index].fallbackSummary :
-            (options.avoidCameras ? "Avoids known camera buffers (80 m). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route.")
+            (options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route.")
     }
 
     private func updatePointLabels() {
@@ -665,7 +668,7 @@ final class PrivacyMapModel: ObservableObject {
             points = snapped; updatePointLabels()
         }
         if let route = activeRoute, route.isFallback { routeStatus = route.fallbackSummary }
-        else { routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
+        else { routeStatus = options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
     }
 
     private func resolve(_ text: String, current: DrivePoint?, place: RoutePlace?) async throws -> DrivePoint {

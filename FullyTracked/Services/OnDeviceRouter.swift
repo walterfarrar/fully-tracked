@@ -74,12 +74,14 @@ struct RouteCameraIndex {
     private struct Cell: Hashable { var row: Int; var column: Int }
     private let cameras: [MappedCamera]
     private var buffers: [CameraBounds] = []
+    private var zones: [CameraAvoidanceZone] = []
     private var buckets: [Cell: [Int]] = [:]
     private static let degrees = 0.01
 
     init(cameras: [MappedCamera]) throws {
         self.cameras = cameras
-        buffers = try cameras.map { try CameraBounds(points: [$0.point], padding: PrivacyRouting.cameraBuffer) }
+        buffers = try cameras.map { try CameraBounds(points: [$0.point], padding: PrivacyRouting.cameraBuffer + 1) }
+        zones = cameras.map(CameraAvoidanceZone.init)
         for (index, buffer) in buffers.enumerated() {
             for cell in Self.cells(south: buffer.south, west: buffer.west, north: buffer.north, east: buffer.east) {
                 buckets[cell, default: []].append(index)
@@ -92,7 +94,7 @@ struct RouteCameraIndex {
         for (a, b) in zip(shape, shape.dropFirst()) {
             for cell in Self.cells(south: min(a.lat, b.lat), west: min(a.lon, b.lon), north: max(a.lat, b.lat), east: max(a.lon, b.lon)) {
                 for index in buckets[cell] ?? [] where !matches.contains(index) {
-                    if buffers[index].intersects(a, b) { matches.insert(index) }
+                    if buffers[index].intersects(a, b), zones[index].intersects(a, b) { matches.insert(index) }
                 }
             }
         }

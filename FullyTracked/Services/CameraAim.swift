@@ -100,6 +100,43 @@ actor CameraAimTiles {
         return result.values.sorted { $0.id < $1.id }
     }
 
+    /// Fetch only tiles containing cameras encountered by candidate routes,
+    /// rather than direction tiles for the whole trip's bounding rectangle.
+    func enrich(_ cameras: [MappedCamera]) async throws -> [MappedCamera] {
+        var tiles: [String: Tile] = [:]
+        for camera in cameras where camera.directions.isEmpty {
+            let box = try CameraBounds(points: [camera.point], padding: 5)
+            let object = ["south": box.south, "west": box.west, "north": box.north, "east": box.east]
+            for tile in try JSONDecoder().decode([Tile].self, from: call("tilesJSON", arguments: [object])) {
+                tiles[tile.key] = tile
+            }
+        }
+        var aims: [CameraAim] = []
+        for tile in tiles.values.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            do { aims += try await load(tile, refresh: false) }
+            catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation() } // Unknown aim keeps a full circular buffer.
+        }
+        return Self.applying(aims: aims, to: cameras)
+    }
+
+    nonisolated static func applying(aims: [CameraAim], to cameras: [MappedCamera]) -> [MappedCamera] {
+        cameras.map { camera in
+            guard camera.directions.isEmpty else { return camera }
+            // The compact index and quantized vector tiles have different IDs.
+            // Within 5 m, retain every heading rather than choosing just one
+            // of two co-located cameras aimed in different directions.
+            let origin = CLLocation(latitude: camera.point.lat, longitude: camera.point.lon)
+            let directions = aims.filter {
+                origin.distance(from: CLLocation(latitude: $0.lat, longitude: $0.lon)) <= 5
+            }.flatMap(\.directions).filter { $0.isFinite && $0 >= 0 && $0 <= 360 }
+            var camera = camera
+            camera.directions = Array(Set(directions.map { $0 == 360 ? 0 : $0 })).sorted()
+            return camera
+        }
+    }
+
     private func load(_ tile: Tile, refresh: Bool) async throws -> [CameraAim] {
         if !refresh, let hit = memory[tile.key], Date().timeIntervalSince(hit.checkedAt) < 3600 { return hit.aims }
         let folder = try OfflineRoadFiles.directory().appendingPathComponent("Cameras/Aim", isDirectory: true)

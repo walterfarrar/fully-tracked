@@ -17,7 +17,7 @@ final class PrivacyRoutingTests: XCTestCase {
         XCTAssertEqual(costing["auto"]?["exclude_unpaved"], true)
         let polygons = try XCTUnwrap(body["exclude_polygons"] as? [[[Double]]])
         XCTAssertEqual(polygons[0].first, polygons[0].last)
-        XCTAssertLessThan(polygons[0][0][0], -87)
+        XCTAssertLessThan(try XCTUnwrap(polygons[0].map { $0[0] }.min()), -87)
     }
 
     func testOnDevicePayloadAcceptsMoreThanFourteenCameras() throws {
