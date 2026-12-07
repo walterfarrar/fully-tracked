@@ -23,7 +23,7 @@ final class OnDeviceRoutingTests: XCTestCase {
         UserDefaults.standard.set(id, forKey: OfflineRoadFiles.activeKey)
         do {
             let points = [DrivePoint(lat: 42.5063, lon: 1.5218), DrivePoint(lat: 42.5086, lon: 1.5394)]
-            let cameras = (0..<20).map { MappedCamera(id: "test-\($0)", point: DrivePoint(lat: 0, lon: Double($0) * 0.01), brand: "Test", operatorName: "") }
+            let cameras = (0..<20).map { MappedCamera(id: "test-\($0)", point: DrivePoint(lat: 0, lon: Double($0) * 0.01), brand: "Test", operatorName: "", directions: [Double($0 * 15)]) }
             let payload = try PrivacyRouting.payload(points: points, options: DriveOptions(), cameras: cameras)
             let response = try await OnDeviceRouter.shared.route(payload: payload, points: points)
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
@@ -38,7 +38,7 @@ final class OnDeviceRoutingTests: XCTestCase {
             let fallback = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
                 CameraLoad(points: [originCamera], source: "Test")
             }, requestRoutes: { received, applied, blocked in
-                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked)
+                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked.cameras, roadPoints: blocked.roads)
                 let data = try await OnDeviceRouter.shared.route(payload: body, points: received)
                 return try PrivacyRouting.decodeRoutes(data, options: DriveOptions())
             })

@@ -18,7 +18,7 @@ final class PrivacyMapModelTests: XCTestCase {
         XCTAssertEqual(model.routeStatus, fallback.fallbackSummary)
         model.selectRoute(0)
         XCTAssertFalse(model.routeStatus.contains("Best available"))
-        XCTAssertTrue(model.routeStatus.contains("Avoids known camera buffers"))
+        XCTAssertTrue(model.routeStatus.contains("Avoids mapped camera zones"))
     }
 
     func testUnchangedFieldWritesDoNotCancelRoutingOrRemoveCompletedRoute() async {

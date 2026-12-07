@@ -55,7 +55,7 @@ final class RouteFallbackTests: XCTestCase {
         XCTAssertTrue(exclusionsAttempted)
         XCTAssertEqual(result.routes.count, 1)
         XCTAssertEqual(result.routes[0].cameraEncounters, 1)
-        XCTAssertEqual(result.routes[0].fallbackWarnings, ["passes 1 mapped camera buffer"])
+        XCTAssertEqual(result.routes[0].fallbackWarnings, ["passes 1 mapped camera zone"])
     }
 
     func testZeroCameraRouteRanksBeforeFasterRouteWithCamera() throws {
@@ -66,6 +66,61 @@ final class RouteFallbackTests: XCTestCase {
         XCTAssertTrue(RouteFallbackPlanner.preferred(clean, over: exposed))
         XCTAssertEqual(clean.cameraEncounters, 0)
         XCTAssertEqual(clean.fallbackWarnings, ["uses toll roads", "uses dirt/unpaved roads"])
+    }
+
+    func testSteeringFindsZeroCameraDetourAfterHardExclusionsFail() async throws {
+        var steeringAttempted = false
+        let result = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
+            CameraLoad(points: [self.camera], source: "Test")
+        }, requestRoutes: { received, _, blocked in
+            XCTAssertEqual(received.first, self.points.first)
+            XCTAssertEqual(received.last, self.points.last)
+            if !blocked.isEmpty { throw RoutingFailure("Whole edge exclusion blocked routing") }
+            if received.count > 2 { steeringAttempted = true }
+            let legs = zip(received, received.dropFirst()).map { [$0.0, $0.1] }
+            return [DriveRoute(shape: legs.flatMap { $0 }, legs: legs, instructions: [], miles: 2, seconds: 180, roadWarning: false)]
+        })
+        let best = try XCTUnwrap(result.routes.first)
+        XCTAssertTrue(steeringAttempted)
+        XCTAssertEqual(best.cameraEncounters, 0)
+        XCTAssertFalse(best.isFallback)
+        XCTAssertEqual(best.legs.count, 1, "Internal steering must not become a visible user stop")
+        XCTAssertTrue(PrivacyRouting.reachesAnchors(best, points: points))
+    }
+
+    func testTargetedRoadExclusionsFindZeroBeforeAddingSteeringStops() async throws {
+        let detour = [points[0], DrivePoint(lat: 41.003, lon: -86.995), points[1]]
+        var targetedRoad = false
+        let result = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
+            CameraLoad(points: [self.camera], source: "Test")
+        }, requestRoutes: { received, _, exclusions in
+            XCTAssertEqual(received, self.points, "Targeted exclusions preserve exactly the user's stops")
+            if !exclusions.cameras.isEmpty { throw RoutingFailure("Area exclusion blocked nearby roads") }
+            if !exclusions.roads.isEmpty {
+                targetedRoad = true
+                XCTAssertEqual(exclusions.roads[0].lat, self.camera.point.lat, accuracy: 0.000001)
+                return [self.route(detour)]
+            }
+            return [self.route()]
+        })
+        XCTAssertTrue(targetedRoad)
+        XCTAssertEqual(result.routes.first?.cameraEncounters, 0)
+        XCTAssertEqual(result.routes.first?.isFallback, false)
+    }
+
+    func testCollapsingSteeringPreservesRequiredStopAndRejectsLostStop() throws {
+        let via = DrivePoint(lat: 41.01, lon: -86.995)
+        let steering = DrivePoint(lat: 41.002, lon: -86.997)
+        let required = [points[0], via, points[1]]
+        let legs = [[points[0], steering], [steering, via], [via, points[1]]]
+        let raw = DriveRoute(shape: legs.flatMap { $0 }, legs: legs, instructions: [], miles: 2, seconds: 120, roadWarning: false)
+        let result = try XCTUnwrap(RouteFallbackPlanner.collapsingSteering(raw, originalIndices: [0, 2, 3], requested: required))
+        XCTAssertEqual(result.legs.count, 2)
+        XCTAssertEqual(result.legs[0].last, via)
+        XCTAssertEqual(result.legs[1].first, via)
+        XCTAssertTrue(PrivacyRouting.reachesAnchors(result, points: required))
+        XCTAssertNil(RouteFallbackPlanner.collapsingSteering(raw, originalIndices: [0, 1, 3], requested: required))
+        XCTAssertNil(RouteFallbackPlanner.collapsingSteering(raw, originalIndices: [0, 3], requested: required))
     }
 
     func testUnavailableCameraDataReturnsExplicitlyUnverifiedRoute() async throws {

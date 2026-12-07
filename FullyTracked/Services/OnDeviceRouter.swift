@@ -61,6 +61,7 @@ actor OnDeviceRouter {
         var limits = config["service_limits"] as? [String: Any] ?? [:]
         limits["max_exclude_polygons_length"] = 1_000_000_000
         limits["max_exclude_polygons_vertices"] = 1_000_000
+        limits["max_exclude_locations"] = 10_000
         limits["allow_hard_exclusions"] = true
         config["service_limits"] = limits
         config["logging"] = ["type": "std_out", "color": false]
@@ -74,12 +75,14 @@ struct RouteCameraIndex {
     private struct Cell: Hashable { var row: Int; var column: Int }
     private let cameras: [MappedCamera]
     private var buffers: [CameraBounds] = []
+    private var zones: [CameraAvoidanceZone] = []
     private var buckets: [Cell: [Int]] = [:]
     private static let degrees = 0.01
 
     init(cameras: [MappedCamera]) throws {
         self.cameras = cameras
-        buffers = try cameras.map { try CameraBounds(points: [$0.point], padding: PrivacyRouting.cameraBuffer) }
+        buffers = try cameras.map { try CameraBounds(points: [$0.point], padding: PrivacyRouting.cameraBuffer + 1) }
+        zones = cameras.map(CameraAvoidanceZone.init)
         for (index, buffer) in buffers.enumerated() {
             for cell in Self.cells(south: buffer.south, west: buffer.west, north: buffer.north, east: buffer.east) {
                 buckets[cell, default: []].append(index)
@@ -92,11 +95,22 @@ struct RouteCameraIndex {
         for (a, b) in zip(shape, shape.dropFirst()) {
             for cell in Self.cells(south: min(a.lat, b.lat), west: min(a.lon, b.lon), north: max(a.lat, b.lat), east: max(a.lon, b.lon)) {
                 for index in buckets[cell] ?? [] where !matches.contains(index) {
-                    if buffers[index].intersects(a, b) { matches.insert(index) }
+                    if buffers[index].intersects(a, b), zones[index].intersects(a, b) { matches.insert(index) }
                 }
             }
         }
         return matches.sorted().map { cameras[$0] }
+    }
+
+    func exclusionPoints(_ shape: [DrivePoint]) -> [DrivePoint] {
+        let hits = Set(encounters(shape).map(\.id))
+        var result: [DrivePoint] = []
+        for (index, camera) in cameras.enumerated() where hits.contains(camera.id) {
+            for (a, b) in zip(shape, shape.dropFirst()) where buffers[index].intersects(a, b) {
+                if let point = zones[index].crossingPoint(a, b) { result.append(point); break }
+            }
+        }
+        return result
     }
 
     private static func cells(south: Double, west: Double, north: Double, east: Double) -> [Cell] {

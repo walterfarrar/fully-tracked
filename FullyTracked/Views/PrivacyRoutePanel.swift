@@ -32,7 +32,7 @@ struct PrivacyRoutePanel: View {
                     .onChange(of: model.radiusMiles) { _, _ in model.nearby(current, force: true) }
                     Text(model.cameraStatus).font(.footnote)
                     Button("Refresh cameras") { model.nearby(current, force: true) }
-                    Text("Cones illustrate mapped headings using an approximate 150 ft reach and 50° spread. Unknown headings keep a camera marker. Actual visibility varies. Direction details load for the viewed area and are saved on this phone.")
+                    Text("Cones show the same approximate 80 m reach and 70° spread used for routing. Unknown headings keep a camera marker and use a full circular avoidance zone. Actual visibility varies. Direction details load for the viewed area and are saved on this phone.")
                         .font(.footnote)
                 }
                 Section("Plan a drive") {
@@ -94,7 +94,7 @@ struct PrivacyRoutePanel: View {
                     }
                 }
                 Section {
-                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Avoidance excludes an 80 m buffer around mapped cameras. Toll and unpaved exclusions can allow access at route endpoints.")
+                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Routing avoids the displayed 80 m, 70° cones for mapped camera directions, and full circular zones when direction is unknown. Cones illustrate approximate aim, not measured visibility. Toll and unpaved exclusions can allow access at route endpoints.")
                     Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. The last five places are saved on this phone for quick selection. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)

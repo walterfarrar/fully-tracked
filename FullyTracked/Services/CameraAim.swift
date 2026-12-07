@@ -14,23 +14,16 @@ struct CameraAimCone: Identifiable {
     var id: String
     var coordinates: [CLLocationCoordinate2D]
 
-    static let radius = 45.72
-    static let spread = 50.0
+    static let radius = CameraAvoidanceZone.radius
+    static let spread = CameraAvoidanceZone.spread
 
     static func make(from aim: CameraAim) -> [CameraAimCone] {
-        aim.directions.map { heading in
-            let origin = CLLocationCoordinate2D(latitude: aim.lat, longitude: aim.lon)
-            let radians = Double.pi / 180
-            let latitude = aim.lat * radians, longitude = aim.lon * radians
-            let distance = radius / 6_371_000
-            var coordinates = [origin]
-            for step in 0...8 {
-                let bearing = (heading - spread / 2 + spread * Double(step) / 8) * radians
-                let lat = asin(sin(latitude) * cos(distance) + cos(latitude) * sin(distance) * cos(bearing))
-                let lon = longitude + atan2(sin(bearing) * sin(distance) * cos(latitude), cos(distance) - sin(latitude) * sin(lat))
-                coordinates.append(CLLocationCoordinate2D(latitude: lat / radians, longitude: lon / radians))
+        aim.directions.filter { $0.isFinite && $0 >= 0 && $0 <= 360 }.map { heading in
+            let camera = MappedCamera(id: aim.id, point: DrivePoint(lat: aim.lat, lon: aim.lon),
+                                      brand: "", operatorName: "", directions: [heading])
+            let coordinates = CameraAvoidanceZone(camera: camera).rings[0].map {
+                CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
             }
-            coordinates.append(origin)
             return CameraAimCone(id: "\(aim.id):\(heading)", coordinates: coordinates)
         }
     }
@@ -98,6 +91,43 @@ actor CameraAimTiles {
             for aim in aims { result[aim.id] = aim }
         }
         return result.values.sorted { $0.id < $1.id }
+    }
+
+    /// Fetch only tiles containing cameras encountered by candidate routes,
+    /// rather than direction tiles for the whole trip's bounding rectangle.
+    func enrich(_ cameras: [MappedCamera]) async throws -> [MappedCamera] {
+        var tiles: [String: Tile] = [:]
+        for camera in cameras where camera.directions.isEmpty {
+            let box = try CameraBounds(points: [camera.point], padding: 5)
+            let object = ["south": box.south, "west": box.west, "north": box.north, "east": box.east]
+            for tile in try JSONDecoder().decode([Tile].self, from: call("tilesJSON", arguments: [object])) {
+                tiles[tile.key] = tile
+            }
+        }
+        var aims: [CameraAim] = []
+        for tile in tiles.values.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            do { aims += try await load(tile, refresh: false) }
+            catch is CancellationError { throw CancellationError() }
+            catch { try Task.checkCancellation() } // Unknown aim keeps a full circular buffer.
+        }
+        return Self.applying(aims: aims, to: cameras)
+    }
+
+    nonisolated static func applying(aims: [CameraAim], to cameras: [MappedCamera]) -> [MappedCamera] {
+        cameras.map { camera in
+            guard camera.directions.isEmpty else { return camera }
+            // The compact index and quantized vector tiles have different IDs.
+            // Within 5 m, retain every heading rather than choosing just one
+            // of two co-located cameras aimed in different directions.
+            let origin = CLLocation(latitude: camera.point.lat, longitude: camera.point.lon)
+            let directions = aims.filter {
+                origin.distance(from: CLLocation(latitude: $0.lat, longitude: $0.lon)) <= 5
+            }.flatMap(\.directions).filter { $0.isFinite && $0 >= 0 && $0 <= 360 }
+            var camera = camera
+            camera.directions = Array(Set(directions.map { $0 == 360 ? 0 : $0 })).sorted()
+            return camera
+        }
     }
 
     private func load(_ tile: Tile, refresh: Bool) async throws -> [CameraAim] {
