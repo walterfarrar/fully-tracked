@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 import XCTest
 @testable import FullyTracked
 
@@ -57,6 +58,29 @@ final class OnDeviceRoutingTests: XCTestCase {
             let route = DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes, instructions: [], miles: 0, seconds: 0, roadWarning: false)
             XCTAssertEqual(shapes.count, 2, "A dropped via must be a real leg boundary")
             XCTAssertTrue(PrivacyRouting.reachesAnchors(route, points: anchoredPoints), "The downloaded graph must route through the actual drop")
+            // A finger can be held in open ground rather than exactly on the
+            // road. Find an off-road sample using only this public test map.
+            var checkedOffRoadSample = false
+            let noAvoidance = DriveOptions(avoidCameras: false, avoidTolls: false, avoidDirt: false)
+            for latitudeOffset in [0.003, -0.003, 0.006] {
+                let finger = DrivePoint(lat: via.lat + latitudeOffset, lon: via.lon, isDragged: true)
+                let requested = [points[0], finger, points[1]]
+                let body = try PrivacyRouting.payload(points: requested, options: noAvoidance, cameras: [])
+                let data = try await OnDeviceRouter.shared.route(payload: body, points: requested)
+                let result = try XCTUnwrap(PrivacyRouting.decodeRoutes(data, options: noAvoidance).first)
+                let snapped = try XCTUnwrap(PrivacyRouting.snappedPoints(for: result, requested: requested))
+                let separation = CLLocation(latitude: finger.lat, longitude: finger.lon).distance(from:
+                    CLLocation(latitude: snapped[1].lat, longitude: snapped[1].lon))
+                if separation > 30.5 {
+                    XCTAssertEqual(result.legs.count, 2)
+                    XCTAssertLessThan(separation, PrivacyRouting.draggedRoadSearchDistance)
+                    XCTAssertEqual(snapped[1].lat, result.legs[0].last?.lat)
+                    XCTAssertEqual(snapped[1].lon, result.legs[1].first?.lon)
+                    checkedOffRoadSample = true
+                    break
+                }
+            }
+            XCTAssertTrue(checkedOffRoadSample, "Verify a real graph snap beyond the old 30 m limit")
         } catch {
             await cleanup(archive: archive, metadata: metadata, previous: previous)
             throw error

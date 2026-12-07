@@ -153,7 +153,11 @@ enum PrivacyRouting {
     static let metersPerMile = 1609.344
     static let cameraBuffer = 80.0
     static let anchorSnapDistance = 30.0
-    static let anchorFailure = "No route reaches the dropped point within 30 m with these avoidance settings. Drop it on a nearby allowed road or change the settings."
+    // radius=0 keeps the closest road candidate; increasing the search cutoff
+    // permits off-road finger positions without admitting every road nearby.
+    // Match the local engine's normal location-search limit.
+    static let draggedRoadSearchDistance = 35_000.0
+    static let anchorFailure = "No drivable road route reaches this stop in the downloaded map. Move the point or select a larger road region."
 
     static func reachesAnchors(_ route: DriveRoute, points: [DrivePoint]) -> Bool {
         guard points.count >= 2 else { return false }
@@ -163,12 +167,31 @@ enum PrivacyRouting {
         for index in anchors {
             let target = CLLocation(latitude: points[index].lat, longitude: points[index].lon)
             let boundaries = (index > 0 ? [route.legs[index - 1].last] : []) + (index < points.count - 1 ? [route.legs[index].first] : [])
+            let tolerance = points[index].isDragged ? draggedRoadSearchDistance : anchorSnapDistance
             for boundary in boundaries {
                 guard let boundary, boundary.valid,
-                      target.distance(from: CLLocation(latitude: boundary.lat, longitude: boundary.lon)) <= anchorSnapDistance + 0.5 else { return false }
+                      target.distance(from: CLLocation(latitude: boundary.lat, longitude: boundary.lon)) <= tolerance + 0.5 else { return false }
+            }
+            // Both adjoining legs must meet at the same snapped stop, even
+            // when the finger was well away from its nearest drivable road.
+            if boundaries.count == 2, let incoming = boundaries[0], let outgoing = boundaries[1] {
+                guard CLLocation(latitude: incoming.lat, longitude: incoming.lon).distance(from:
+                    CLLocation(latitude: outgoing.lat, longitude: outgoing.lon)) <= 5 else { return false }
             }
         }
         return true
+    }
+
+    static func snappedPoints(for route: DriveRoute, requested: [DrivePoint]) -> [DrivePoint]? {
+        guard reachesAnchors(route, points: requested) else { return nil }
+        var points = requested
+        for index in points.indices where points[index].isDragged {
+            let boundary = index == 0 ? route.legs.first?.first : route.legs[index - 1].last
+            guard var boundary else { return nil }
+            boundary.isDragged = true
+            points[index] = boundary
+        }
+        return points
     }
 
     static func decodeCameraIndex(_ data: Data, count: Int, brands: [String], country: String) throws -> [MappedCamera] {
@@ -250,7 +273,7 @@ enum PrivacyRouting {
         let locations: [[String: Any]] = points.enumerated().map { index, point in
             var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": "break"]
             if point.isDragged || (index > 0 && index < points.count - 1) {
-                location["search_cutoff"] = anchorSnapDistance
+                location["search_cutoff"] = point.isDragged ? draggedRoadSearchDistance : anchorSnapDistance
                 location["radius"] = 0
                 location["node_snap_tolerance"] = 0
             }
@@ -581,13 +604,13 @@ final class PrivacyMapModel: ObservableObject {
                     let result = try await planRoute(request.points, request.options)
                     try Task.checkCancellation()
                     guard isDraggingRoute, previewToken == token else { return }
-                    dragPreviewRoute = result.routes.first { PrivacyRouting.reachesAnchors($0, points: request.points) }
-                    if let preview = dragPreviewRoute {
+                    if let preview = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: request.points) }) {
+                        dragPreviewRoute = preview
                         routeStatus = preview.isFallback ? preview.fallbackSummary + " Release to set the point." : "Route preview · Release to set the point."
                     } else { routeStatus = PrivacyRouting.anchorFailure }
                 } catch {
                     guard !Task.isCancelled, previewToken == token else { return }
-                    dragPreviewRoute = nil; routeStatus = error.localizedDescription
+                    routeStatus = error.localizedDescription
                 }
             }
         }
@@ -602,6 +625,9 @@ final class PrivacyMapModel: ObservableObject {
     func selectRoute(_ index: Int) {
         guard routes.indices.contains(index) else { return }
         preserveRouteViewport = false; selected = index
+        if let snapped = PrivacyRouting.snappedPoints(for: routes[index], requested: points), snapped != points {
+            points = snapped; updatePointLabels()
+        }
         routeStatus = routes[index].isFallback ? routes[index].fallbackSummary :
             (options.avoidCameras ? "Avoids known camera buffers (80 m). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route.")
     }
@@ -635,6 +661,9 @@ final class PrivacyMapModel: ObservableObject {
             cameraStatus = "\(cameras.count) mapped cameras in the route search area · \(result.source)"
         }
         routes = matching; selected = 0; busy = false
+        if let route = activeRoute, let snapped = PrivacyRouting.snappedPoints(for: route, requested: requestedPoints), snapped != points {
+            points = snapped; updatePointLabels()
+        }
         if let route = activeRoute, route.isFallback { routeStatus = route.fallbackSummary }
         else { routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
     }
