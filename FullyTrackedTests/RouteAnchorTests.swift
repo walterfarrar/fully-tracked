@@ -13,33 +13,63 @@ final class RouteAnchorTests: XCTestCase {
         DriveRoute(shape: legs.flatMap { $0 }, legs: legs, instructions: [], miles: 1, seconds: 120, roadWarning: false)
     }
 
-    func testDraggedPointsHaveBoundedNearestRoadSearchAndAllowUTurns() throws {
+    func testDraggedPointsSearchForNearestRoadAndAllowUTurns() throws {
         let request = try PrivacyRouting.payload(points: [start, via, end], options: DriveOptions(), cameras: [])
         let locations = try XCTUnwrap(request["locations"] as? [[String: Any]])
         XCTAssertEqual(locations.compactMap { $0["type"] as? String }, ["break", "break", "break"])
-        XCTAssertEqual(locations[1]["search_cutoff"] as? Double, 30)
+        XCTAssertEqual(locations[1]["search_cutoff"] as? Double, 35_000)
         XCTAssertEqual(locations[1]["radius"] as? Int, 0)
         XCTAssertEqual(locations[1]["node_snap_tolerance"] as? Int, 0)
         XCTAssertNil(locations[0]["search_cutoff"], "Address searches keep their normal road correlation")
         let movedEndpoint = try PrivacyRouting.payload(points: [via, end], options: DriveOptions(), cameras: [])
-        XCTAssertEqual((movedEndpoint["locations"] as? [[String: Any]])?[0]["search_cutoff"] as? Double, 30)
+        XCTAssertEqual((movedEndpoint["locations"] as? [[String: Any]])?[0]["search_cutoff"] as? Double, 35_000)
+        var explicitStop = via; explicitStop.isDragged = false
+        let explicitRequest = try PrivacyRouting.payload(points: [start, explicitStop, end], options: DriveOptions(), cameras: [])
+        XCTAssertEqual((explicitRequest["locations"] as? [[String: Any]])?[1]["search_cutoff"] as? Double, 30)
     }
 
     func testRouteMustReachBothSidesOfEachViaInTheRequestedOrder() {
         XCTAssertTrue(PrivacyRouting.reachesAnchors(route([[start, via], [via, end]]), points: [start, via, end]))
         XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, end]]), points: [start, via, end]))
         XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, via], [start, end]]), points: [start, via, end]))
-        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, end], [end, via]]), points: [start, via, end]))
+        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[via, end], [start, via]]), points: [start, via, end]))
         XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[], [via, end]]), points: [start, via, end]))
         let nearby = DrivePoint(lat: via.lat + 0.0001, lon: via.lon)
         XCTAssertTrue(PrivacyRouting.reachesAnchors(route([[start, nearby], [nearby, end]]), points: [start, via, end]))
         let far = DrivePoint(lat: via.lat + 0.001, lon: via.lon)
-        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, far], [far, end]]), points: [start, via, end]))
+        XCTAssertTrue(PrivacyRouting.reachesAnchors(route([[start, far], [far, end]]), points: [start, via, end]))
+        var explicitStop = via; explicitStop.isDragged = false
+        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, far], [far, end]]), points: [start, explicitStop, end]))
+        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, via], [nearby, end]]), points: [start, via, end]), "Legs must meet at the same snapped point")
+        let outsideSearch = DrivePoint(lat: via.lat + 0.5, lon: via.lon)
+        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, outsideSearch], [outsideSearch, end]]), points: [start, via, end]))
     }
 
-    func testMovedEndpointCannotBeSilentlySnappedAway() {
-        XCTAssertFalse(PrivacyRouting.reachesAnchors(route([[start, end]]), points: [via, end]))
-        XCTAssertTrue(PrivacyRouting.reachesAnchors(route([[via, end]]), points: [via, end]))
+    func testDraggedEndpointMovesToItsRoutedRoadPosition() throws {
+        let snapped = try XCTUnwrap(PrivacyRouting.snappedPoints(for: route([[start, end]]), requested: [via, end]))
+        XCTAssertEqual(snapped[0].lat, start.lat)
+        XCTAssertEqual(snapped[0].lon, start.lon)
+        XCTAssertTrue(snapped[0].isDragged)
+        XCTAssertEqual(snapped[1], end)
+    }
+
+    func testReleaseCommitsSnappedViaInsteadOfOffRoadFingerPosition() async {
+        let snapped = DrivePoint(lat: via.lat + 0.001, lon: via.lon)
+        let ready = expectation(description: "Snapped route committed")
+        let model = PrivacyMapModel(planRoute: { points, _ in
+            XCTAssertEqual(points[1], self.via)
+            return (routes: [self.route([[self.start, snapped], [snapped, self.end]])], cameras: [], source: "Test")
+        })
+        model.points = [start, end]
+        // The final status is emitted after the snapped point is committed.
+        let observation = model.$routeStatus.filter { $0.contains("Drag + handles") }.prefix(1).sink { _ in ready.fulfill() }
+        model.moveHandle(leg: 0, pointIndex: nil, to: via.coordinate)
+        await fulfillment(of: [ready], timeout: 2)
+        XCTAssertEqual(model.points[1].lat, snapped.lat)
+        XCTAssertEqual(model.points[1].lon, snapped.lon)
+        XCTAssertTrue(model.points[1].isDragged)
+        XCTAssertEqual(model.activeRoute?.legs[0].last, snapped)
+        observation.cancel()
     }
 
     func testMissedDropIsRejectedAndPointRemainsAvailableToMove() async {
@@ -100,6 +130,31 @@ final class RouteAnchorTests: XCTestCase {
         model.endRouteDrag()
         XCTAssertNil(model.dragPreviewRoute)
         observation.cancel()
+    }
+
+    func testTemporaryPreviewFailureKeepsLastUsableRouteWhileDragging() async {
+        let ready = expectation(description: "Off-road preview ready")
+        let failed = expectation(description: "Next pointer position unavailable")
+        let snapped = DrivePoint(lat: via.lat + 0.001, lon: via.lon)
+        var requests = 0
+        let model = PrivacyMapModel(planRoute: { _, _ in
+            requests += 1
+            if requests > 1 { throw RoutingFailure("No nearby road") }
+            return (routes: [self.route([[self.start, snapped], [snapped, self.end]])], cameras: [], source: "Test")
+        })
+        model.points = [start, end]
+        let preview = model.$dragPreviewRoute.compactMap { $0 }.prefix(1).sink { _ in ready.fulfill() }
+        let status = model.$routeStatus.filter { $0 == "No nearby road" }.prefix(1).sink { _ in failed.fulfill() }
+        model.beginRouteDrag()
+        model.previewHandle(leg: 0, pointIndex: nil, to: via.coordinate)
+        await fulfillment(of: [ready], timeout: 5)
+        let lastRoute = model.dragPreviewRoute?.id
+        model.previewHandle(leg: 0, pointIndex: nil, to: end.coordinate)
+        await fulfillment(of: [failed], timeout: 5)
+        XCTAssertEqual(model.dragPreviewRoute?.id, lastRoute)
+        XCTAssertEqual(model.points, [start, end], "Snapping previews must not commit pointer positions")
+        model.endRouteDrag()
+        preview.cancel(); status.cancel()
     }
 
     func testFindingAgainAfterChangingAvoidanceKeepsDraggedVia() async {

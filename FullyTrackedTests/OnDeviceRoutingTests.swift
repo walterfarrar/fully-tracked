@@ -1,4 +1,5 @@
 import Foundation
+import CoreLocation
 import XCTest
 @testable import FullyTracked
 
@@ -31,6 +32,21 @@ final class OnDeviceRoutingTests: XCTestCase {
             XCTAssertFalse((trip["legs"] as? [[String: Any]])?.isEmpty ?? true)
             let firstLeg = try XCTUnwrap((trip["legs"] as? [[String: Any]])?.first)
             let shape = try PrivacyRouting.decodePolyline(XCTUnwrap(firstLeg["shape"] as? String))
+            // Exercise the complete fallback planner against the bundled C++
+            // engine, including an exclusion around the origin's road.
+            let originCamera = MappedCamera(id: "origin", point: shape[0], brand: "Test", operatorName: "")
+            let fallback = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
+                CameraLoad(points: [originCamera], source: "Test")
+            }, requestRoutes: { received, applied, blocked in
+                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked)
+                let data = try await OnDeviceRouter.shared.route(payload: body, points: received)
+                return try PrivacyRouting.decodeRoutes(data, options: DriveOptions())
+            })
+            let best = try XCTUnwrap(fallback.routes.first)
+            XCTAssertTrue(PrivacyRouting.reachesAnchors(best, points: points))
+            let encounters = try RouteCameraIndex(cameras: [originCamera]).encounters(best.shape).count
+            XCTAssertEqual(best.cameraEncounters, encounters)
+            XCTAssertEqual(best.isFallback, encounters > 0 || best.usesTolls || best.usesUnpaved)
             var via = shape[shape.count / 2]; via.isDragged = true
             let anchoredPoints = [points[0], via, points[1]]
             let anchoredRequest = try PrivacyRouting.payload(points: anchoredPoints, options: DriveOptions(), cameras: [])
@@ -42,6 +58,29 @@ final class OnDeviceRoutingTests: XCTestCase {
             let route = DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes, instructions: [], miles: 0, seconds: 0, roadWarning: false)
             XCTAssertEqual(shapes.count, 2, "A dropped via must be a real leg boundary")
             XCTAssertTrue(PrivacyRouting.reachesAnchors(route, points: anchoredPoints), "The downloaded graph must route through the actual drop")
+            // A finger can be held in open ground rather than exactly on the
+            // road. Find an off-road sample using only this public test map.
+            var checkedOffRoadSample = false
+            let noAvoidance = DriveOptions(avoidCameras: false, avoidTolls: false, avoidDirt: false)
+            for latitudeOffset in [0.003, -0.003, 0.006] {
+                let finger = DrivePoint(lat: via.lat + latitudeOffset, lon: via.lon, isDragged: true)
+                let requested = [points[0], finger, points[1]]
+                let body = try PrivacyRouting.payload(points: requested, options: noAvoidance, cameras: [])
+                let data = try await OnDeviceRouter.shared.route(payload: body, points: requested)
+                let result = try XCTUnwrap(PrivacyRouting.decodeRoutes(data, options: noAvoidance).first)
+                let snapped = try XCTUnwrap(PrivacyRouting.snappedPoints(for: result, requested: requested))
+                let separation = CLLocation(latitude: finger.lat, longitude: finger.lon).distance(from:
+                    CLLocation(latitude: snapped[1].lat, longitude: snapped[1].lon))
+                if separation > 30.5 {
+                    XCTAssertEqual(result.legs.count, 2)
+                    XCTAssertLessThan(separation, PrivacyRouting.draggedRoadSearchDistance)
+                    XCTAssertEqual(snapped[1].lat, result.legs[0].last?.lat)
+                    XCTAssertEqual(snapped[1].lon, result.legs[1].first?.lon)
+                    checkedOffRoadSample = true
+                    break
+                }
+            }
+            XCTAssertTrue(checkedOffRoadSample, "Verify a real graph snap beyond the old 30 m limit")
         } catch {
             await cleanup(archive: archive, metadata: metadata, previous: previous)
             throw error
