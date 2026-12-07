@@ -118,6 +118,74 @@ final class ReasonableRoutingTests: XCTestCase {
         XCTAssertEqual(best.cameraAdjustedSeconds, 27 * 60)
     }
 
+    func testNearbyCameraPairGetsSharedBypassAtFiveAndTenMinutes() async throws {
+        let stops = [DrivePoint(lat: 41, lon: -87), DrivePoint(lat: 41, lon: -86.96)]
+        let mapped = [-86.995, -86.985, -86.975, -86.965].enumerated().map { i, lon in
+            MappedCamera(id: "corridor-\(i)", point: DrivePoint(lat: 41, lon: lon), brand: "Test", operatorName: "")
+        }
+        let bypass = [stops[0], DrivePoint(lat: 41, lon: -86.98), DrivePoint(lat: 41.003, lon: -86.98),
+                      DrivePoint(lat: 41.003, lon: -86.96), stops[1]]
+        let clear = [stops[0], DrivePoint(lat: 41.006, lon: -87), DrivePoint(lat: 41.006, lon: -86.96), stops[1]]
+        let index = try RouteCameraIndex(cameras: mapped)
+        let baseline = route(stops, minutes: 30)
+        XCTAssertEqual(index.encounters(baseline.shape).count, 4)
+        XCTAssertEqual(index.encounters(bypass).count, 2)
+        for price in [5, 10] {
+            let options = DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: price)
+            var sharedBypassRequested = false
+            let result = try await RouteFallbackPlanner.search(points: stops, requested: options, loadCameras: { _ in
+                CameraLoad(points: mapped, source: "Test")
+            }, requestRoutes: { received, _, exclusions in
+                XCTAssertEqual(received.first, stops.first)
+                XCTAssertEqual(received.last, stops.last)
+                if !exclusions.cameras.isEmpty { throw RoutingFailure("Area blocks unrelated roads") }
+                if exclusions.roads.count == 2, exclusions.roads.allSatisfy({ $0.lon > -86.98 }) {
+                    sharedBypassRequested = true
+                    return [self.route(bypass, minutes: 33)]
+                }
+                if !exclusions.roads.isEmpty { throw RoutingFailure("Only the shared bypass is available") }
+                return [baseline, self.route(clear, minutes: 60)]
+            })
+            let best = try XCTUnwrap(result.routes.first)
+            XCTAssertTrue(sharedBypassRequested, "Must try skipping the camera pair together, not only one at a time")
+            XCTAssertEqual(best.shape, bypass)
+            XCTAssertEqual(best.seconds, 33 * 60)
+            XCTAssertEqual(best.cameraEncounters, 2)
+            XCTAssertEqual(best.cameraAdjustedSeconds, Double(33 + 2 * price) * 60)
+        }
+    }
+
+    func testPositivePriceChangesRankingButNotRouterQueries() async throws {
+        let alternatives = [route(points, minutes: 30), route(partialShape, minutes: 38), route(clearShape, minutes: 55)]
+        func run(_ price: Int) async throws -> (Set<String>, DriveRoute) {
+            var queries = Set<String>()
+            let result = try await RouteFallbackPlanner.search(points: points,
+                requested: DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: price), loadCameras: { _ in
+                    CameraLoad(points: self.cameras, source: "Test")
+                }, requestRoutes: { received, applied, exclusions in
+                    let payload = try PrivacyRouting.payload(points: received, options: applied, cameras: exclusions.cameras, roadPoints: exclusions.roads)
+                    queries.insert(try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]).base64EncodedString())
+                    if !exclusions.isEmpty { throw RoutingFailure("No further detour") }
+                    return alternatives
+                })
+            return (queries, try XCTUnwrap(result.routes.first))
+        }
+        let five = try await run(5), ten = try await run(10)
+        XCTAssertEqual(five.0, ten.0, "Changing the positive camera price must rescore the same candidate search")
+        XCTAssertEqual(five.1.seconds, 30 * 60)
+        XCTAssertEqual(ten.1.seconds, 38 * 60)
+    }
+
+    func testOverlappingCameraZonesEachContributeTheirFullPenalty() throws {
+        var second = cameras[0]
+        second.id = "another-camera-on-same-road"
+        let index = try RouteCameraIndex(cameras: [cameras[0], second])
+        let assessed = RouteFallbackPlanner.assess(route(points, minutes: 20),
+            requested: DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: 5), index: index, cameraVerified: true)
+        XCTAssertEqual(assessed.cameraEncounters, 2)
+        XCTAssertEqual(assessed.cameraAdjustedSeconds, 30 * 60, "Two cameras must add ten minutes, even where their zones overlap")
+    }
+
     func testCameraPriceDoesNotSilentlyOverrideTollPreference() async throws {
         let best = try await search(options: DriveOptions(reasonableCameraAvoidance: true),
             routes: [route(clearShape, minutes: 5, toll: true), route(points, minutes: 20)])
