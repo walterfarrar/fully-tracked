@@ -5,7 +5,12 @@ import Foundation
 /// when its search allowed cameras, tolls, or unpaved roads.
 enum RouteFallbackPlanner {
     typealias CameraLookup = (CameraBounds) async throws -> CameraLoad
-    typealias RouteRequest = ([DrivePoint], DriveOptions, [MappedCamera]) async throws -> [DriveRoute]
+    struct Exclusions {
+        var cameras: [MappedCamera] = []
+        var roads: [DrivePoint] = []
+        var isEmpty: Bool { cameras.isEmpty && roads.isEmpty }
+    }
+    typealias RouteRequest = ([DrivePoint], DriveOptions, Exclusions) async throws -> [DriveRoute]
     typealias DirectionLookup = ([MappedCamera]) async throws -> [MappedCamera]
 
     static func variants(_ requested: DriveOptions) -> [DriveOptions] {
@@ -91,7 +96,7 @@ enum RouteFallbackPlanner {
             for _ in 0..<16 {
                 try Task.checkCancellation()
                 let routes: [DriveRoute]
-                do { routes = try await requestRoutes(points, applied, blocked).filter { PrivacyRouting.reachesAnchors($0, points: points) } }
+                do { routes = try await requestRoutes(points, applied, Exclusions(cameras: blocked)).filter { PrivacyRouting.reachesAnchors($0, points: points) } }
                 catch is CancellationError { throw CancellationError() }
                 catch { try Task.checkCancellation(); lastError = error; break }
                 guard !routes.isEmpty else { lastError = RoutingFailure(PrivacyRouting.anchorFailure); break }
@@ -103,6 +108,32 @@ enum RouteFallbackPlanner {
                 let added = crossings.filter { camera in !blocked.contains { $0.id == camera.id } }
                 guard !added.isEmpty else { break }
                 blocked += added
+            }
+        }
+        // An area may intersect several nearby roads, including roads behind
+        // the camera. Target the actual offending road edges independently.
+        if requested.avoidCameras, verified {
+            for applied in variants(requested) where applied.avoidCameras {
+                var cuts: [DrivePoint] = []
+                for _ in 0..<16 {
+                    try Task.checkCancellation()
+                    let routes: [DriveRoute]
+                    do { routes = try await requestRoutes(points, applied, Exclusions(roads: cuts)).filter { PrivacyRouting.reachesAnchors($0, points: points) } }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { try Task.checkCancellation(); break }
+                    guard !routes.isEmpty else { break }
+                    let assessed = try await record(routes)
+                    let matched = assessed.filter { !$0.isFallback }.sorted { preferred($0, over: $1) }
+                    if !matched.isEmpty { return (matched, load.points, load.source) }
+                    guard let best = assessed.min(by: { preferred($0, over: $1) }), verified else { break }
+                    let roadPoints = index.exclusionPoints(best.shape).filter { point in
+                        !cuts.contains { old in
+                            abs(old.lat - point.lat) < 0.00001 && abs(old.lon - point.lon) < 0.00001
+                        }
+                    }
+                    guard !roadPoints.isEmpty else { break }
+                    cuts += roadPoints
+                }
             }
         }
         // Hard exclusions remove complete graph edges. Probe nearby roads
@@ -135,7 +166,7 @@ enum RouteFallbackPlanner {
                                 avoidTolls: requested.avoidTolls && !seed.route.usesTolls,
                                 avoidDirt: requested.avoidDirt && !seed.route.usesUnpaved)
                             do {
-                                let raw = try await requestRoutes(stops, applied, [])
+                                let raw = try await requestRoutes(stops, applied, Exclusions())
                                 for route in raw where PrivacyRouting.reachesAnchors(route, points: stops) {
                                     guard let normalized = collapsingSteering(route, originalIndices: originalIndices, requested: points) else { continue }
                                     let assessed = try await record([normalized])

@@ -266,7 +266,7 @@ enum PrivacyRouting {
         _ = try await CameraSnapshots.shared.cameras(in: CameraBounds(points: [DrivePoint(lat: 40, lon: -90)], padding: 0))
     }
 
-    static func payload(points: [DrivePoint], options: DriveOptions, cameras: [MappedCamera]) throws -> [String: Any] {
+    static func payload(points: [DrivePoint], options: DriveOptions, cameras: [MappedCamera], roadPoints: [DrivePoint] = []) throws -> [String: Any] {
         guard points.count >= 2, points.count <= 12, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose 2–12 route points.") }
         let rings: [[[Double]]]
         if options.avoidCameras { rings = cameras.flatMap { CameraAvoidanceZone(camera: $0).rings } }
@@ -280,7 +280,10 @@ enum PrivacyRouting {
             }
             return location
         }
-        return ["locations": locations,
+        let excludedRoads: [[String: Any]] = options.avoidCameras ? roadPoints.map {
+            ["lat": $0.lat, "lon": $0.lon, "radius": 0, "search_cutoff": 10, "minimum_reachability": 0]
+        } : []
+        return ["locations": locations, "exclude_locations": excludedRoads,
                 "costing": "auto", "units": "miles", "language": "en-US", "alternates": points.count == 2 ? 2 : 0,
                 "costing_options": ["auto": ["exclude_tolls": options.avoidTolls, "exclude_unpaved": options.avoidDirt]],
                 "exclude_polygons": rings]
@@ -295,7 +298,7 @@ enum PrivacyRouting {
         }, loadDirections: { cameras in
             try await CameraAimTiles.shared.enrich(cameras)
         }, requestRoutes: { points, applied, blocked in
-            let body = try payload(points: points, options: applied, cameras: blocked)
+            let body = try payload(points: points, options: applied, cameras: blocked.cameras, roadPoints: blocked.roads)
             let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
             return try decodeRoutes(data, options: options)
         })

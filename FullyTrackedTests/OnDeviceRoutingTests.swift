@@ -38,7 +38,7 @@ final class OnDeviceRoutingTests: XCTestCase {
             let fallback = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
                 CameraLoad(points: [originCamera], source: "Test")
             }, requestRoutes: { received, applied, blocked in
-                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked)
+                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked.cameras, roadPoints: blocked.roads)
                 let data = try await OnDeviceRouter.shared.route(payload: body, points: received)
                 return try PrivacyRouting.decodeRoutes(data, options: DriveOptions())
             })

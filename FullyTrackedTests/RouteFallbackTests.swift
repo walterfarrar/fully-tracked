@@ -88,6 +88,26 @@ final class RouteFallbackTests: XCTestCase {
         XCTAssertTrue(PrivacyRouting.reachesAnchors(best, points: points))
     }
 
+    func testTargetedRoadExclusionsFindZeroBeforeAddingSteeringStops() async throws {
+        let detour = [points[0], DrivePoint(lat: 41.003, lon: -86.995), points[1]]
+        var targetedRoad = false
+        let result = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
+            CameraLoad(points: [self.camera], source: "Test")
+        }, requestRoutes: { received, _, exclusions in
+            XCTAssertEqual(received, self.points, "Targeted exclusions preserve exactly the user's stops")
+            if !exclusions.cameras.isEmpty { throw RoutingFailure("Area exclusion blocked nearby roads") }
+            if !exclusions.roads.isEmpty {
+                targetedRoad = true
+                XCTAssertEqual(exclusions.roads[0].lat, self.camera.point.lat, accuracy: 0.000001)
+                return [self.route(detour)]
+            }
+            return [self.route()]
+        })
+        XCTAssertTrue(targetedRoad)
+        XCTAssertEqual(result.routes.first?.cameraEncounters, 0)
+        XCTAssertEqual(result.routes.first?.isFallback, false)
+    }
+
     func testCollapsingSteeringPreservesRequiredStopAndRejectsLostStop() throws {
         let via = DrivePoint(lat: 41.01, lon: -86.995)
         let steering = DrivePoint(lat: 41.002, lon: -86.997)

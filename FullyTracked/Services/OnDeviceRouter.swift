@@ -61,6 +61,7 @@ actor OnDeviceRouter {
         var limits = config["service_limits"] as? [String: Any] ?? [:]
         limits["max_exclude_polygons_length"] = 1_000_000_000
         limits["max_exclude_polygons_vertices"] = 1_000_000
+        limits["max_exclude_locations"] = 10_000
         limits["allow_hard_exclusions"] = true
         config["service_limits"] = limits
         config["logging"] = ["type": "std_out", "color": false]
@@ -99,6 +100,17 @@ struct RouteCameraIndex {
             }
         }
         return matches.sorted().map { cameras[$0] }
+    }
+
+    func exclusionPoints(_ shape: [DrivePoint]) -> [DrivePoint] {
+        let hits = Set(encounters(shape).map(\.id))
+        var result: [DrivePoint] = []
+        for (index, camera) in cameras.enumerated() where hits.contains(camera.id) {
+            for (a, b) in zip(shape, shape.dropFirst()) where buffers[index].intersects(a, b) {
+                if let point = zones[index].crossingPoint(a, b) { result.append(point); break }
+            }
+        }
+        return result
     }
 
     private static func cells(south: Double, west: Double, north: Double, east: Double) -> [Cell] {

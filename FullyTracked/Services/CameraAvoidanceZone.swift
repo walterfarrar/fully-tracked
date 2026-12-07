@@ -38,30 +38,35 @@ struct CameraAvoidanceZone {
     }
 
     func intersects(_ a: DrivePoint, _ b: DrivePoint) -> Bool {
-        let a = XY(x: (a.lon - origin.lon) * longitudeScale, y: (a.lat - origin.lat) * 111_320)
-        let b = XY(x: (b.lon - origin.lon) * longitudeScale, y: (b.lat - origin.lat) * 111_320)
-        return polygons.contains { polygon in
-            if Self.contains(a, polygon) || Self.contains(b, polygon) { return true }
-            return zip(polygon, polygon.dropFirst()).contains { Self.crosses(a, b, $0.0, $0.1) }
+        crossingPoint(a, b) != nil
+    }
+
+    /// A point on the actual road segment inside the camera footprint, for
+    /// targeted edge exclusions when excluding whole areas overblocks roads.
+    func crossingPoint(_ start: DrivePoint, _ end: DrivePoint) -> DrivePoint? {
+        let a = XY(x: (start.lon - origin.lon) * longitudeScale, y: (start.lat - origin.lat) * 111_320)
+        let b = XY(x: (end.lon - origin.lon) * longitudeScale, y: (end.lat - origin.lat) * 111_320)
+        for polygon in polygons {
+            let edges = Array(zip(polygon, polygon.dropFirst()))
+            let area = edges.reduce(0.0) { $0 + $1.0.x * $1.1.y - $1.1.x * $1.0.y }
+            let orientation = area >= 0 ? 1.0 : -1.0
+            var low = 0.0, high = 1.0
+            for (c, d) in edges {
+                let originSide = orientation * ((d.x - c.x) * (a.y - c.y) - (d.y - c.y) * (a.x - c.x))
+                let slope = orientation * ((d.x - c.x) * (b.y - a.y) - (d.y - c.y) * (b.x - a.x))
+                if abs(slope) < 1e-10 {
+                    if originSide < -1e-8 { low = 2; break }
+                } else {
+                    let t = -originSide / slope
+                    if slope > 0 { low = max(low, t) } else { high = min(high, t) }
+                }
+                if low > high + 1e-10 { break }
+            }
+            if low <= high + 1e-10 {
+                let t = max(0, min(1, (low + high) / 2))
+                return DrivePoint(lat: start.lat + t * (end.lat - start.lat), lon: start.lon + t * (end.lon - start.lon))
+            }
         }
-    }
-
-    private static func contains(_ point: XY, _ polygon: [XY]) -> Bool {
-        var inside = false
-        for (a, b) in zip(polygon, polygon.dropFirst()) where (a.y > point.y) != (b.y > point.y) {
-            if point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x { inside.toggle() }
-        }
-        return inside
-    }
-
-    private static func cross(_ a: XY, _ b: XY, _ c: XY) -> Double {
-        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    }
-
-    private static func crosses(_ a: XY, _ b: XY, _ c: XY, _ d: XY) -> Bool {
-        guard max(a.x, b.x) + 1e-8 >= min(c.x, d.x), max(c.x, d.x) + 1e-8 >= min(a.x, b.x),
-              max(a.y, b.y) + 1e-8 >= min(c.y, d.y), max(c.y, d.y) + 1e-8 >= min(a.y, b.y) else { return false }
-        let abC = cross(a, b, c), abD = cross(a, b, d), cdA = cross(c, d, a), cdB = cross(c, d, b)
-        return abC * abD <= 1e-8 && cdA * cdB <= 1e-8
+        return nil
     }
 }

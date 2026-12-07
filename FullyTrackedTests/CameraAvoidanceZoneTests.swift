@@ -49,6 +49,22 @@ final class CameraAvoidanceZoneTests: XCTestCase {
         XCTAssertTrue(rings.allSatisfy { $0.first == $0.last })
     }
 
+    func testRoadExclusionIsOnTheRouteInsideFacingZone() throws {
+        let index = try RouteCameraIndex(cameras: [camera([0])])
+        let cuts = index.exclusionPoints([point(-200, 40), point(200, 40)])
+        let cut = try XCTUnwrap(cuts.first)
+        XCTAssertEqual(cuts.count, 1)
+        XCTAssertEqual(cut.lat, point(0, 40).lat, accuracy: 0.00000001)
+        XCTAssertTrue(CameraAvoidanceZone(camera: camera([0])).intersects(cut, cut))
+        XCTAssertTrue(index.exclusionPoints([point(-200, -40), point(200, -40)]).isEmpty)
+        let payload = try PrivacyRouting.payload(points: [point(-200, 40), point(200, 40)], options: DriveOptions(), cameras: [], roadPoints: cuts)
+        let locations = try XCTUnwrap(payload["exclude_locations"] as? [[String: Any]])
+        XCTAssertEqual(locations[0]["lat"] as? Double, cut.lat)
+        XCTAssertEqual(locations[0]["search_cutoff"] as? Int, 10)
+        let disabled = try PrivacyRouting.payload(points: [origin, point(200, 0)], options: DriveOptions(avoidCameras: false), cameras: [camera()], roadPoints: cuts)
+        XCTAssertTrue((disabled["exclude_locations"] as? [[String: Any]])?.isEmpty == true)
+    }
+
     func testQuantizedTilePositionsMergeAllNearbyHeadingsWithoutGuessingOthers() throws {
         let nearby = point(2, 1), far = point(20, 0)
         let aims = [CameraAim(id: "a", lat: nearby.lat, lon: nearby.lon, directions: [0, 233]),
