@@ -1,9 +1,12 @@
 import Foundation
 
 /// One footprint drives both route verification and Valhalla exclusions.
-/// Known headings cover the facing half of the buffer; unknown headings cover
-/// every direction. All mapped headings, including north (0), are retained.
+/// Known headings use a cone; unknown headings cover every direction.
+/// All mapped headings, including north (0), are retained. These are modeled
+/// footprints, not measured visibility or a guarantee of camera coverage.
 struct CameraAvoidanceZone {
+    static let radius = 80.0
+    static let spread = 70.0
     private struct XY { var x: Double; var y: Double }
     private let origin: DrivePoint
     private let longitudeScale: Double
@@ -16,12 +19,12 @@ struct CameraAvoidanceZone {
         let headings = camera.directions.filter { $0.isFinite && $0 >= 0 && $0 <= 360 }
         // Circumscribe the arc by less than 10 cm, so straight polygon sides
         // do not leave gaps inside the advertised 80 m detection radius.
-        let radius = PrivacyRouting.cameraBuffer / cos(.pi / 72)
+        let radius = Self.radius / cos(.pi / 72)
         let directions: [Double?] = headings.isEmpty ? [nil] : headings.map { Optional($0) }
         let polygons: [[XY]] = directions.map { heading in
-            let steps = heading == nil ? 72 : 36
-            let start = (heading ?? 0) - (heading == nil ? 0 : 90)
-            let sweep = heading == nil ? 360.0 : 180.0
+            let steps = heading == nil ? 72 : Int(Self.spread / 5)
+            let start = (heading ?? 0) - (heading == nil ? 0 : Self.spread / 2)
+            let sweep = heading == nil ? 360.0 : Self.spread
             var polygon: [XY] = heading == nil ? [] : [XY(x: 0, y: 0)]
             for step in 0...steps {
                 let angle = (start + sweep * Double(step) / Double(steps)) * .pi / 180

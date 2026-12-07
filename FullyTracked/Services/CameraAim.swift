@@ -14,23 +14,16 @@ struct CameraAimCone: Identifiable {
     var id: String
     var coordinates: [CLLocationCoordinate2D]
 
-    static let radius = 45.72
-    static let spread = 50.0
+    static let radius = CameraAvoidanceZone.radius
+    static let spread = CameraAvoidanceZone.spread
 
     static func make(from aim: CameraAim) -> [CameraAimCone] {
-        aim.directions.map { heading in
-            let origin = CLLocationCoordinate2D(latitude: aim.lat, longitude: aim.lon)
-            let radians = Double.pi / 180
-            let latitude = aim.lat * radians, longitude = aim.lon * radians
-            let distance = radius / 6_371_000
-            var coordinates = [origin]
-            for step in 0...8 {
-                let bearing = (heading - spread / 2 + spread * Double(step) / 8) * radians
-                let lat = asin(sin(latitude) * cos(distance) + cos(latitude) * sin(distance) * cos(bearing))
-                let lon = longitude + atan2(sin(bearing) * sin(distance) * cos(latitude), cos(distance) - sin(latitude) * sin(lat))
-                coordinates.append(CLLocationCoordinate2D(latitude: lat / radians, longitude: lon / radians))
+        aim.directions.filter { $0.isFinite && $0 >= 0 && $0 <= 360 }.map { heading in
+            let camera = MappedCamera(id: aim.id, point: DrivePoint(lat: aim.lat, lon: aim.lon),
+                                      brand: "", operatorName: "", directions: [heading])
+            let coordinates = CameraAvoidanceZone(camera: camera).rings[0].map {
+                CLLocationCoordinate2D(latitude: $0[1], longitude: $0[0])
             }
-            coordinates.append(origin)
             return CameraAimCone(id: "\(aim.id):\(heading)", coordinates: coordinates)
         }
     }

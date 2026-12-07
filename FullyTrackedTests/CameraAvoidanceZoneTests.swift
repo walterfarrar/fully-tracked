@@ -17,6 +17,15 @@ final class CameraAvoidanceZoneTests: XCTestCase {
         XCTAssertEqual(index.encounters([point(0, -100), point(0, 100)]).count, 1)
     }
 
+    func testRoadBesideCameraOutsideConeIsNotCountedOrBlocked() throws {
+        let directional = try RouteCameraIndex(cameras: [camera([0])])
+        let alongside = [point(35, 5), point(65, 5)]
+        XCTAssertTrue(directional.encounters(alongside).isEmpty, "Facing a camera's broad half-circle does not mean entering its cone")
+        XCTAssertTrue(directional.exclusionPoints(alongside).isEmpty)
+        let unknown = try RouteCameraIndex(cameras: [camera()])
+        XCTAssertEqual(unknown.encounters(alongside).count, 1, "Missing aim must retain a full buffer")
+    }
+
     func testUnknownAimKeepsAllDirectionsButDoesNotCountSquareCorners() throws {
         let index = try RouteCameraIndex(cameras: [camera()])
         XCTAssertEqual(index.encounters([point(-100, -40), point(100, -40)]).count, 1)
@@ -47,6 +56,9 @@ final class CameraAvoidanceZoneTests: XCTestCase {
         XCTAssertEqual(rings, CameraAvoidanceZone(camera: mapped).rings)
         XCTAssertEqual(rings.count, 2)
         XCTAssertTrue(rings.allSatisfy { $0.first == $0.last })
+        let aim = CameraAim(id: mapped.id, lat: origin.lat, lon: origin.lon, directions: mapped.directions)
+        let displayed = CameraAimCone.make(from: aim).map { cone in cone.coordinates.map { [$0.longitude, $0.latitude] } }
+        XCTAssertEqual(displayed, rings, "Displayed cones, route counting and routing exclusions must not drift apart")
     }
 
     func testRoadExclusionIsOnTheRouteInsideFacingZone() throws {

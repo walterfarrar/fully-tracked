@@ -152,7 +152,7 @@ struct RoutingFailure: LocalizedError {
 
 enum PrivacyRouting {
     static let metersPerMile = 1609.344
-    static let cameraBuffer = 80.0
+    static let cameraBuffer = CameraAvoidanceZone.radius
     static let anchorSnapDistance = 30.0
     // radius=0 keeps the closest road candidate; increasing the search cutoff
     // permits off-road finger positions without admitting every road nearby.

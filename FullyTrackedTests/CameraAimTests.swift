@@ -32,13 +32,14 @@ final class CameraAimTests: XCTestCase {
         let cones = CameraAimCone.make(from: aim)
         XCTAssertEqual(cones.count, 2)
         XCTAssertNotEqual(cones[0].id, cones[1].id)
-        XCTAssertEqual(cones[0].coordinates.count, 11)
-        XCTAssertGreaterThan(cones[0].coordinates[5].latitude, aim.lat)
-        XCTAssertEqual(cones[0].coordinates[5].longitude, aim.lon, accuracy: 0.00000001)
-        XCTAssertGreaterThan(cones[1].coordinates[5].longitude, aim.lon)
+        XCTAssertGreaterThan(cones[0].coordinates.count, 3)
+        let middle = cones[0].coordinates.count / 2
+        XCTAssertGreaterThan(cones[0].coordinates[middle].latitude, aim.lat)
+        XCTAssertEqual(cones[0].coordinates[middle].longitude, aim.lon, accuracy: 0.00000001)
+        XCTAssertGreaterThan(cones[1].coordinates[middle].longitude, aim.lon)
         let origin = CLLocation(latitude: aim.lat, longitude: aim.lon)
         for point in cones[0].coordinates.dropFirst().dropLast() {
-            XCTAssertEqual(origin.distance(from: CLLocation(latitude: point.latitude, longitude: point.longitude)), 45.72, accuracy: 0.2)
+            XCTAssertEqual(origin.distance(from: CLLocation(latitude: point.latitude, longitude: point.longitude)), 80, accuracy: 0.4)
         }
         XCTAssertTrue(CameraAimCone.make(from: CameraAim(id: "unknown", lat: 32, lon: -86, directions: [])).isEmpty)
     }
