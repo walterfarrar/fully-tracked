@@ -47,6 +47,13 @@ struct PrivacyRoutePanel: View {
                         field: .to, focus: $focusedAddress, near: model.fromPlace?.point ?? current,
                         place: model.toPlace, selected: model.chooseTo, search: toSearch, recents: recentPlaces)
                     Toggle("Avoid known cameras", isOn: optionBinding(\.avoidCameras))
+                    if model.options.avoidCameras {
+                        Toggle("Be reasonable", isOn: optionBinding(\.reasonableCameraAvoidance))
+                        if model.options.reasonableCameraAvoidance {
+                            Stepper("Camera penalty: \(model.options.cameraPenaltyMinutes) min each", value: penaltyBinding, in: 0...60)
+                            Text("Choose the lowest score: driving time + this penalty for each mapped camera. The ETA remains the actual driving time. Toll and dirt-road preferences still apply.").font(.footnote)
+                        }
+                    }
                     Toggle("Avoid toll roads", isOn: optionBinding(\.avoidTolls))
                     Toggle("Avoid dirt roads", isOn: optionBinding(\.avoidDirt))
                     Button(model.busy ? "Finding route…" : "Find route") {
@@ -72,6 +79,7 @@ struct PrivacyRoutePanel: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min")
+                                        if route.usesReasonableAvoidance { Text(route.cameraTradeoffSummary).font(.caption).foregroundStyle(Theme.muted) }
                                         if route.isFallback { Text(route.fallbackSummary).font(.caption).foregroundStyle(Theme.danger) }
                                     }
                                     Spacer()
@@ -84,6 +92,7 @@ struct PrivacyRoutePanel: View {
                 }
                 if let route = model.activeRoute {
                     Section("Directions") {
+                        if route.usesReasonableAvoidance { Text(route.cameraTradeoffSummary).font(.footnote) }
                         if route.isFallback { Text(route.fallbackSummary).foregroundStyle(Theme.danger) }
                         else if route.roadWarning {
                             Text("The provider reports a toll or unpaved road on this route; review directions.").foregroundStyle(Theme.danger)
@@ -94,7 +103,7 @@ struct PrivacyRoutePanel: View {
                     }
                 }
                 Section {
-                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Routing avoids the displayed 80 m, 70° cones for mapped camera directions, and full circular zones when direction is unknown. Cones illustrate approximate aim, not measured visibility. Toll and unpaved exclusions can allow access at route endpoints.")
+                    Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Camera encounters use the displayed 80 m, 70° cones for mapped directions, and full circular zones when direction is unknown. Be reasonable can choose a route through cameras based on your time penalty. Cones illustrate approximate aim, not measured visibility. Toll and unpaved exclusions can allow access at route endpoints.")
                     Text("US/Canada camera data is downloaded from FlockHopper and saved on this phone. Place and address suggestions use Apple and need internet. The last five places are saved on this phone for quick selection. Route calculation uses downloaded roads on this iPhone. Planned routes are not saved in your journal.")
                     Link("OpenStreetMap contributors · ODbL", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
                     Link("DeFlock camera mapping", destination: URL(string: "https://deflock.org")!)
@@ -134,6 +143,14 @@ struct PrivacyRoutePanel: View {
                 model.editOptions(options)
             }
         )
+    }
+
+    private var penaltyBinding: Binding<Int> {
+        Binding(get: { model.options.cameraPenaltyMinutes }, set: { value in
+            var options = model.options
+            options.cameraPenaltyMinutes = value
+            model.editOptions(options)
+        })
     }
 }
 

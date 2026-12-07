@@ -102,10 +102,10 @@ struct RouteCameraIndex {
         return matches.sorted().map { cameras[$0] }
     }
 
-    func exclusionPoints(_ shape: [DrivePoint]) -> [DrivePoint] {
+    func exclusionPoints(_ shape: [DrivePoint], cameraIDs: Set<String>? = nil) -> [DrivePoint] {
         let hits = Set(encounters(shape).map(\.id))
         var result: [DrivePoint] = []
-        for (index, camera) in cameras.enumerated() where hits.contains(camera.id) {
+        for (index, camera) in cameras.enumerated() where hits.contains(camera.id) && (cameraIDs?.contains(camera.id) ?? true) {
             for (a, b) in zip(shape, shape.dropFirst()) where buffers[index].intersects(a, b) {
                 if let point = zones[index].crossingPoint(a, b) { result.append(point); break }
             }
