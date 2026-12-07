@@ -31,6 +31,21 @@ final class OnDeviceRoutingTests: XCTestCase {
             XCTAssertFalse((trip["legs"] as? [[String: Any]])?.isEmpty ?? true)
             let firstLeg = try XCTUnwrap((trip["legs"] as? [[String: Any]])?.first)
             let shape = try PrivacyRouting.decodePolyline(XCTUnwrap(firstLeg["shape"] as? String))
+            // Exercise the complete fallback planner against the bundled C++
+            // engine, including an exclusion around the origin's road.
+            let originCamera = MappedCamera(id: "origin", point: shape[0], brand: "Test", operatorName: "")
+            let fallback = try await RouteFallbackPlanner.search(points: points, requested: DriveOptions(), loadCameras: { _ in
+                CameraLoad(points: [originCamera], source: "Test")
+            }, requestRoutes: { received, applied, blocked in
+                let body = try PrivacyRouting.payload(points: received, options: applied, cameras: blocked)
+                let data = try await OnDeviceRouter.shared.route(payload: body, points: received)
+                return try PrivacyRouting.decodeRoutes(data, options: DriveOptions())
+            })
+            let best = try XCTUnwrap(fallback.routes.first)
+            XCTAssertTrue(PrivacyRouting.reachesAnchors(best, points: points))
+            let encounters = try RouteCameraIndex(cameras: [originCamera]).encounters(best.shape).count
+            XCTAssertEqual(best.cameraEncounters, encounters)
+            XCTAssertEqual(best.isFallback, encounters > 0 || best.usesTolls || best.usesUnpaved)
             var via = shape[shape.count / 2]; via.isDragged = true
             let anchoredPoints = [points[0], via, points[1]]
             let anchoredRequest = try PrivacyRouting.payload(points: anchoredPoints, options: DriveOptions(), cameras: [])

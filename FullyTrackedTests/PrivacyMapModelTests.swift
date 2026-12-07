@@ -9,6 +9,18 @@ final class PrivacyMapModelTests: XCTestCase {
         return DriveRoute(shape: shape, legs: [shape], instructions: ["Continue."], miles: 1, seconds: 120, roadWarning: false)
     }
 
+    func testSelectingAlternateUpdatesFallbackWarning() {
+        let model = PrivacyMapModel()
+        var fallback = route()
+        fallback.fallbackWarnings = ["uses toll roads"]
+        model.routes = [route(), fallback]
+        model.selectRoute(1)
+        XCTAssertEqual(model.routeStatus, fallback.fallbackSummary)
+        model.selectRoute(0)
+        XCTAssertFalse(model.routeStatus.contains("Best available"))
+        XCTAssertTrue(model.routeStatus.contains("Avoids known camera buffers"))
+    }
+
     func testUnchangedFieldWritesDoNotCancelRoutingOrRemoveCompletedRoute() async {
         let expected = route()
         let model = PrivacyMapModel(planRoute: { _, _ in

@@ -70,7 +70,10 @@ struct PrivacyRoutePanel: View {
                                 dismiss()
                             } label: {
                                 HStack {
-                                    Text("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min")
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min")
+                                        if route.isFallback { Text(route.fallbackSummary).font(.caption).foregroundStyle(Theme.danger) }
+                                    }
                                     Spacer()
                                     if index == model.selected { Image(systemName: "checkmark") }
                                 }
@@ -81,7 +84,8 @@ struct PrivacyRoutePanel: View {
                 }
                 if let route = model.activeRoute {
                     Section("Directions") {
-                        if route.roadWarning {
+                        if route.isFallback { Text(route.fallbackSummary).foregroundStyle(Theme.danger) }
+                        else if route.roadWarning {
                             Text("The provider reports a toll or unpaved road on this route; review directions.").foregroundStyle(Theme.danger)
                         }
                         ForEach(Array(route.instructions.enumerated()), id: \.offset) { index, instruction in

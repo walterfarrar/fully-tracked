@@ -86,6 +86,13 @@ struct DriveRoute: Identifiable {
     var miles: Double
     var seconds: Double
     var roadWarning: Bool
+    var usesTolls = false
+    var usesUnpaved = false
+    var cameraEncounters = 0
+    var cameraCoverageUnknown = false
+    var fallbackWarnings: [String] = []
+    var isFallback: Bool { !fallbackWarnings.isEmpty }
+    var fallbackSummary: String { "Best available route: " + fallbackWarnings.joined(separator: "; ") + "." }
 }
 
 struct DriveOptions: Equatable {
@@ -259,39 +266,18 @@ enum PrivacyRouting {
         // Validate a downloaded region before performing any data download.
         let (region, _) = try OfflineRoadFiles.active()
         guard points.allSatisfy(region.contains) else { throw RoutingFailure("Select a downloaded road region covering all route points.") }
-        var box = try CameraBounds(points: points, padding: metersPerMile, limitQuerySize: false)
-        var loadedBox: CameraBounds?
-        var load = CameraLoad(points: [])
-        var blocked: [MappedCamera] = []
-        var index = try RouteCameraIndex(cameras: [])
-        while true {
-            try Task.checkCancellation()
-            if options.avoidCameras, loadedBox != box {
-                load = try await cameras(in: box); loadedBox = box
-                index = try RouteCameraIndex(cameras: load.points)
-            }
-            let known = load.points
-            let body = try payload(points: points, options: options, cameras: blocked)
+        return try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { box in
+            try await cameras(in: box)
+        }, requestRoutes: { points, applied, blocked in
+            let body = try payload(points: points, options: applied, cameras: blocked)
             let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
-            let result = try JSONDecoder().decode(RouteResponse.self, from: data)
-            let routes = try ([result.trip] + (result.alternates ?? []).map(\.trip)).map { try $0.route(options: options) }
-                .filter { reachesAnchors($0, points: points) }
-            guard !routes.isEmpty else { throw RoutingFailure(anchorFailure) }
-            if options.avoidCameras, routes.contains(where: { $0.shape.contains(where: { !box.contains($0) }) }) {
-                box = try CameraBounds(points: points + routes.flatMap(\.shape), padding: metersPerMile, limitQuerySize: false)
-                continue
-            }
-            let encounters = routes.map { index.encounters($0.shape) }
-            let accepted = routes.enumerated().filter { !options.avoidCameras || encounters[$0.offset].isEmpty }.map(\.element)
-            if accepted.isEmpty {
-                let nearest = encounters.min { $0.count < $1.count } ?? []
-                let added = nearest.filter { camera in !blocked.contains { $0.id == camera.id } }
-                guard !added.isEmpty else { throw RoutingFailure("No route avoids the known camera buffers. Move an endpoint or turn off camera avoidance.") }
-                blocked += added
-                continue
-            }
-            return (accepted, known, load.source)
-        }
+            return try decodeRoutes(data, options: options)
+        })
+    }
+
+    static func decodeRoutes(_ data: Data, options: DriveOptions) throws -> [DriveRoute] {
+        let result = try JSONDecoder().decode(RouteResponse.self, from: data)
+        return try ([result.trip] + (result.alternates ?? []).map(\.trip)).map { try $0.route(options: options) }
     }
 
     static func decodePolyline(_ encoded: String) throws -> [DrivePoint] {
@@ -324,18 +310,20 @@ enum PrivacyRouting {
             var status: Int
             var summary: Summary
             var legs: [Leg]
-            struct Summary: Decodable { var length: Double; var time: Double }
+            struct Summary: Decodable { var length: Double; var time: Double; var has_toll: Bool? }
             struct Leg: Decodable {
                 var shape: String
                 var maneuvers: [Maneuver]
             }
-            struct Maneuver: Decodable { var instruction: String; var toll: Bool?; var unpaved: Bool? }
+            struct Maneuver: Decodable { var instruction: String; var toll: Bool?; var unpaved: Bool?; var rough: Bool? }
             func route(options: DriveOptions) throws -> DriveRoute {
                 guard status == 0, !legs.isEmpty else { throw RoutingFailure("No route found with these settings.") }
                 let shapes = try legs.map { try PrivacyRouting.decodePolyline($0.shape) }
+                let toll = summary.has_toll == true || legs.contains { $0.maneuvers.contains { $0.toll == true } }
+                let unpaved = legs.contains { $0.maneuvers.contains { $0.unpaved == true || $0.rough == true } }
                 return DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes,
                     instructions: legs.flatMap { $0.maneuvers.map(\.instruction) }, miles: summary.length, seconds: summary.time,
-                    roadWarning: legs.contains { $0.maneuvers.contains { (options.avoidTolls && $0.toll == true) || (options.avoidDirt && $0.unpaved == true) } })
+                    roadWarning: (options.avoidTolls && toll) || (options.avoidDirt && unpaved), usesTolls: toll, usesUnpaved: unpaved)
             }
         }
     }
@@ -594,7 +582,9 @@ final class PrivacyMapModel: ObservableObject {
                     try Task.checkCancellation()
                     guard isDraggingRoute, previewToken == token else { return }
                     dragPreviewRoute = result.routes.first { PrivacyRouting.reachesAnchors($0, points: request.points) }
-                    routeStatus = dragPreviewRoute == nil ? PrivacyRouting.anchorFailure : "Route preview · Release to set the point."
+                    if let preview = dragPreviewRoute {
+                        routeStatus = preview.isFallback ? preview.fallbackSummary + " Release to set the point." : "Route preview · Release to set the point."
+                    } else { routeStatus = PrivacyRouting.anchorFailure }
                 } catch {
                     guard !Task.isCancelled, previewToken == token else { return }
                     dragPreviewRoute = nil; routeStatus = error.localizedDescription
@@ -612,6 +602,8 @@ final class PrivacyMapModel: ObservableObject {
     func selectRoute(_ index: Int) {
         guard routes.indices.contains(index) else { return }
         preserveRouteViewport = false; selected = index
+        routeStatus = routes[index].isFallback ? routes[index].fallbackSummary :
+            (options.avoidCameras ? "Avoids known camera buffers (80 m). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route.")
     }
 
     private func updatePointLabels() {
@@ -643,7 +635,8 @@ final class PrivacyMapModel: ObservableObject {
             cameraStatus = "\(cameras.count) mapped cameras in the route search area · \(result.source)"
         }
         routes = matching; selected = 0; busy = false
-        routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route."
+        if let route = activeRoute, route.isFallback { routeStatus = route.fallbackSummary }
+        else { routeStatus = options.avoidCameras ? "Avoids known camera buffers (80 m) using \(result.source). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
     }
 
     private func resolve(_ text: String, current: DrivePoint?, place: RoutePlace?) async throws -> DrivePoint {
