@@ -50,8 +50,8 @@ enum RouteFallbackPlanner {
     static func preferred(_ a: DriveRoute, over b: DriveRoute, options: DriveOptions = DriveOptions()) -> Bool {
         if options.usesReasonableAvoidance {
             if a.cameraCoverageUnknown != b.cameraCoverageUnknown { return !a.cameraCoverageUnknown }
-            let aRoads = (options.avoidTolls && a.usesTolls ? 1 : 0) + (options.avoidDirt && a.usesUnpaved ? 1 : 0)
-            let bRoads = (options.avoidTolls && b.usesTolls ? 1 : 0) + (options.avoidDirt && b.usesUnpaved ? 1 : 0)
+            let aRoads = roadViolations(a, options: options)
+            let bRoads = roadViolations(b, options: options)
             if aRoads != bRoads { return aRoads < bRoads }
             if !a.cameraCoverageUnknown {
                 let aScore = score(a, options: options), bScore = score(b, options: options)
@@ -77,6 +77,11 @@ enum RouteFallbackPlanner {
         var verified = !requested.avoidCameras
         var directions: [String: [Double]] = [:]
         let seekCameraDetours = requested.avoidCameras && (!requested.usesReasonableAvoidance || requested.cameraPenaltySeconds > 0)
+        // A positive price changes the final choice, not which road paths are
+        // discovered. Otherwise a cheap useful bypass may only appear after
+        // increasing the price used to select the next search seed.
+        var discoveryOptions = requested
+        discoveryOptions.reasonableCameraAvoidance = false
         if requested.avoidCameras {
             do { load = try await loadCameras(box); index = try RouteCameraIndex(cameras: load.points); verified = true }
             catch is CancellationError { throw CancellationError() }
@@ -141,16 +146,15 @@ enum RouteFallbackPlanner {
         // A finite camera price needs mixed routes too: avoiding one expensive
         // camera can be worthwhile even when blocking every camera is not.
         if requested.usesReasonableAvoidance, seekCameraDetours, verified {
-            var frontier = candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }
-                .sorted { preferred($0, over: $1, options: requested) }.prefix(2)
+            var frontier = discoverySeeds(candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }, options: requested)
                 .map { WeightedSeed(route: $0, roads: []) }
             var seen = Set<String>()
             var attempts = 0
             for _ in 0..<3 {
                 var next: [WeightedSeed] = []
                 for seed in frontier where attempts < 24 {
-                    for camera in index.encounters(seed.route.shape).prefix(6) where attempts < 24 {
-                        let added = index.exclusionPoints(seed.route.shape, cameraIDs: Set([camera.id])).filter { point in
+                    for group in cameraGroups(index.encounters(seed.route.shape)) where attempts < 24 {
+                        let added = index.exclusionPoints(seed.route.shape, cameraIDs: group).filter { point in
                             !seed.roads.contains { abs($0.lat - point.lat) < 0.00001 && abs($0.lon - point.lon) < 0.00001 }
                         }
                         guard !added.isEmpty else { continue }
@@ -171,10 +175,8 @@ enum RouteFallbackPlanner {
                         catch { try Task.checkCancellation() }
                     }
                 }
-                frontier = next.sorted {
-                    preferred(assess($0.route, requested: requested, index: index, cameraVerified: verified),
-                              over: assess($1.route, requested: requested, index: index, cameraVerified: verified), options: requested)
-                }.prefix(2).map { $0 }
+                let selected = discoverySeeds(next.map { assess($0.route, requested: requested, index: index, cameraVerified: verified) }, options: requested)
+                frontier = selected.compactMap { route in next.first { $0.route.id == route.id } }
                 if frontier.isEmpty || attempts >= 24 { break }
             }
         }
@@ -193,7 +195,7 @@ enum RouteFallbackPlanner {
                     let assessed = try await record(routes)
                     let matched = assessed.filter { !$0.isFallback }.sorted { preferred($0, over: $1, options: requested) }
                     if !requested.usesReasonableAvoidance, !matched.isEmpty { return (matched, load.points, load.source) }
-                    guard let best = assessed.min(by: { preferred($0, over: $1, options: requested) }), verified else { break }
+                    guard let best = assessed.min(by: { preferred($0, over: $1, options: discoveryOptions) }), verified else { break }
                     let roadPoints = index.exclusionPoints(best.shape).filter { point in
                         !cuts.contains { old in
                             abs(old.lat - point.lat) < 0.00001 && abs(old.lon - point.lon) < 0.00001
@@ -210,9 +212,8 @@ enum RouteFallbackPlanner {
         // extending just one failed path. Internal steering stops are collapsed
         // back into the user's original legs before displaying a candidate.
         if seekCameraDetours, verified, points.count < 12 {
-            let sorted = candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }
-                .sorted { preferred($0, over: $1, options: requested) }
-            var frontier = sorted.prefix(2).map { SteeringSeed(route: $0, points: points, originalIndices: Array(points.indices)) }
+            let seeds = discoverySeeds(candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }, options: requested)
+            var frontier = seeds.map { SteeringSeed(route: $0, points: points, originalIndices: Array(points.indices)) }
             var attempts = 0
             for _ in 0..<3 {
                 var next: [SteeringSeed] = []
@@ -246,10 +247,8 @@ enum RouteFallbackPlanner {
                         }
                     }
                 }
-                frontier = next.sorted {
-                    preferred(assess($0.route, requested: requested, index: index, cameraVerified: verified),
-                              over: assess($1.route, requested: requested, index: index, cameraVerified: verified), options: requested)
-                }.prefix(2).map { $0 }
+                let selected = discoverySeeds(next.map { assess($0.route, requested: requested, index: index, cameraVerified: verified) }, options: requested)
+                frontier = selected.compactMap { route in next.first { $0.route.id == route.id } }
                 if frontier.isEmpty || attempts >= 24 { break }
             }
         }
@@ -268,6 +267,62 @@ enum RouteFallbackPlanner {
     private struct WeightedSeed {
         var route: DriveRoute
         var roads: [DrivePoint]
+    }
+
+    private static func roadViolations(_ route: DriveRoute, options: DriveOptions) -> Int {
+        (options.avoidTolls && route.usesTolls ? 1 : 0) + (options.avoidDirt && route.usesUnpaved ? 1 : 0)
+    }
+
+    /// Keep fast, low-exposure, and useful partial-exposure paths in play.
+    /// This ordering deliberately never reads the per-camera time price.
+    private static func discoverySeeds(_ routes: [DriveRoute], options: DriveOptions) -> [DriveRoute] {
+        guard options.usesReasonableAvoidance else {
+            return Array(routes.sorted { preferred($0, over: $1, options: options) }.prefix(2))
+        }
+        guard let minimumViolations = routes.map({ roadViolations($0, options: options) }).min() else { return [] }
+        let eligible = routes.filter { roadViolations($0, options: options) == minimumViolations }
+        var neutral = options
+        neutral.reasonableCameraAvoidance = false
+        let byExposure = eligible.sorted { preferred($0, over: $1, options: neutral) }
+        let byTime = eligible.sorted {
+            $0.seconds == $1.seconds ? preferred($0, over: $1, options: neutral) : $0.seconds < $1.seconds
+        }
+        var result: [DriveRoute] = []
+        let choices = [byTime.first, byExposure.first, byExposure.first { $0.cameraEncounters > 0 }].compactMap { $0 }
+        for route in choices + byExposure where !result.contains(where: { $0.shape == route.shape && $0.usesTolls == route.usesTolls && $0.usesUnpaved == route.usesUnpaved }) {
+            result.append(route)
+            if result.count == 3 { break }
+        }
+        return result
+    }
+
+    /// A short bypass can avoid several cameras together even if no useful
+    /// route exists around either one alone. Bound the number of trial groups,
+    /// not the number of cameras included in the route's cumulative score.
+    private static func cameraGroups(_ cameras: [MappedCamera]) -> [Set<String>] {
+        var nearby = cameras.map { Set([$0.id]) }
+        var pairs: [(ids: Set<String>, distance: Double, order: Int)] = []
+        for i in cameras.indices {
+            for j in cameras.indices where j > i {
+                let a = cameras[i].point, b = cameras[j].point
+                let dx = (a.lon - b.lon) * cos((a.lat + b.lat) * .pi / 360)
+                let distance = hypot(dx, a.lat - b.lat) * 111_320
+                guard distance <= 1_000 else { continue }
+                if nearby[i].count < 4 { nearby[i].insert(cameras[j].id) }
+                if nearby[j].count < 4 { nearby[j].insert(cameras[i].id) }
+                pairs.append((Set([cameras[i].id, cameras[j].id]), distance, i * cameras.count + j))
+                pairs.sort { $0.distance == $1.distance ? $0.order < $1.order : $0.distance < $1.distance }
+                if pairs.count > 3 { pairs.removeLast() }
+            }
+        }
+        var groups: [Set<String>] = []
+        if let cluster = nearby.enumerated().max(by: { $0.element.count < $1.element.count }), cluster.element.count > 2 {
+            groups.append(cluster.element)
+        }
+        groups += pairs.map { $0.ids }
+        groups += cameras.map { Set([$0.id]) }
+        var seen = Set<Set<String>>()
+        return Array(groups.filter { seen.insert($0).inserted }.prefix(8))
     }
 
     static func collapsingSteering(_ route: DriveRoute, originalIndices: [Int], requested: [DrivePoint]) -> DriveRoute? {
