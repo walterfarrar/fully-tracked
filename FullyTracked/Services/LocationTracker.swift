@@ -9,6 +9,9 @@ struct LocationFix: Sendable {
     var accuracy: Double
     var altitude: Double?
     var timestamp: Date
+    var speed: Double? = nil // meters per second
+    var speedAccuracy: Double? = nil
+    var course: Double? = nil // direction of travel, not the phone's compass
 
     init(latitude: Double, longitude: Double, accuracy: Double, altitude: Double?, timestamp: Date) {
         self.latitude = latitude
@@ -26,6 +29,9 @@ struct LocationFix: Sendable {
             altitude: location.verticalAccuracy < 0 ? nil : location.altitude,
             timestamp: location.timestamp
         )
+        speed = location.speed >= 0 ? location.speed : nil
+        speedAccuracy = location.speedAccuracy >= 0 ? location.speedAccuracy : nil
+        course = location.course >= 0 && location.course < 360 && location.courseAccuracy >= 0 && location.courseAccuracy <= 45 ? location.course : nil
     }
 
     func isRecordable(now: Date = Date()) -> Bool {
@@ -51,6 +57,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     /// Live fixes only notify the map, so they do not invalidate journal forms.
     let liveMapLocation = LiveMapLocation()
     private var mapVisible = false
+    private var navigationActive = false
     private var latestFix: LocationFix? {
         didSet {
             if mapVisible { liveMapLocation.fix = latestFix }
@@ -123,10 +130,29 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     func setMapVisible(_ visible: Bool) {
         mapVisible = visible
         if visible { liveMapLocation.fix = latestFix }
+        if !visible { setNavigationActive(false) }
+    }
+
+    /// Foreground navigation uses its own high-accuracy stream. Check-in save
+    /// intervals still apply to the journal and no navigation trace is stored.
+    func setNavigationActive(_ active: Bool) {
+        navigationActive = active
+        UIApplication.shared.isIdleTimerDisabled = active
+        if active {
+            mapManager.delegate = self
+            mapManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+            mapManager.distanceFilter = kCLDistanceFilterNone
+            mapManager.activityType = .automotiveNavigation
+            mapManager.pausesLocationUpdatesAutomatically = false
+            mapManager.startUpdatingLocation()
+        } else {
+            mapManager.stopUpdatingLocation()
+        }
     }
 
     /// A foreground map refresh never creates an extra journal entry.
     func refreshMapLocation() {
+        guard !navigationActive else { return }
         guard UIApplication.shared.applicationState == .active else { return }
         guard manager.authorizationStatus == .authorizedAlways
             || manager.authorizationStatus == .authorizedWhenInUse else { return }

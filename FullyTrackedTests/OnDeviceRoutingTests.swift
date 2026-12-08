@@ -32,6 +32,14 @@ final class OnDeviceRoutingTests: XCTestCase {
             XCTAssertFalse((trip["legs"] as? [[String: Any]])?.isEmpty ?? true)
             let firstLeg = try XCTUnwrap((trip["legs"] as? [[String: Any]])?.first)
             let shape = try PrivacyRouting.decodePolyline(XCTUnwrap(firstLeg["shape"] as? String))
+            // Exercise the pinned library's real trace_attributes API, not just
+            // synthetic JSON. Speed limits may legitimately be absent in OSM.
+            let details = try await OnDeviceRouter.shared.route(payload: DriveRoadMetadata.payload(shape: shape), points: shape, attributes: true)
+            let roadSpans = try DriveRoadMetadata.decode(details, expected: shape)
+            XCTAssertFalse(roadSpans.isEmpty, "The installed graph must expose road classes and routing speeds for navigation")
+            XCTAssertTrue(roadSpans.allSatisfy { $0.routerSpeed > 0 && $0.end > $0.start })
+            let decoded = try XCTUnwrap(PrivacyRouting.decodeRoutes(response, options: DriveOptions()).first)
+            XCTAssertFalse(decoded.maneuvers.isEmpty, "Native routes must include positioned maneuvers for live guidance")
             // Exercise the complete fallback planner against the bundled C++
             // engine, including an exclusion around the origin's road.
             let originCamera = MappedCamera(id: "origin", point: shape[0], brand: "Test", operatorName: "")

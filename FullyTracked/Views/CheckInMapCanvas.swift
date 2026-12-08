@@ -10,6 +10,7 @@ struct CheckInMapCanvas: View {
     @Binding var follow: Bool
     var cells: [HeatCell]
     @ObservedObject var privacy: PrivacyMapModel
+    var navigationRoute: DriveRoute? = nil
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
     @State private var latestCamera: MapCamera?
@@ -33,7 +34,7 @@ struct CheckInMapCanvas: View {
                 CameraAimContent(cones: privacy.cameraAimCones)
                 CameraMarkerContent(cameras: privacy.cameras)
             }
-            DriveRouteContent(route: privacy.activeRoute, preview: privacy.dragPreviewRoute, points: privacy.points,
+            DriveRouteContent(route: navigationRoute ?? privacy.activeRoute, preview: privacy.dragPreviewRoute, points: navigationRoute == nil ? privacy.points : [],
                 begin: beginRouteDrag, end: privacy.endRouteDrag,
                 remove: privacy.removeViaPoint, previewMove: { handle, translation in
                     guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
@@ -67,7 +68,7 @@ struct CheckInMapCanvas: View {
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
-        guard !privacy.isDraggingRoute,
+        guard navigationRoute == nil, !privacy.isDraggingRoute,
               let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
               let cell = cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
@@ -95,7 +96,8 @@ struct CheckInMapCanvas: View {
     private func stopFollowing() {
         guard !privacy.isDraggingRoute, follow, let latestRegion else { return }
         follow = false
-        camera = .region(latestRegion)
+        if let latestCamera { camera = .camera(latestCamera) }
+        else { camera = .region(latestRegion) }
     }
 }
 
@@ -163,7 +165,9 @@ private struct DriveRouteContent: MapContent {
             MapPolyline(coordinates: displayed.shape.map(\.coordinate))
                 .stroke(.blue, lineWidth: 5)
         }
-        DriveRouteHandleContent(handles: DriveRouteHandle.make(route: route, points: points), begin: begin, end: end, remove: remove, previewMove: previewMove, move: move)
+        if !points.isEmpty {
+            DriveRouteHandleContent(handles: DriveRouteHandle.make(route: route, points: points), begin: begin, end: end, remove: remove, previewMove: previewMove, move: move)
+        }
     }
 }
 

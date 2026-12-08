@@ -1,0 +1,202 @@
+import XCTest
+@testable import FullyTracked
+
+@MainActor
+final class DriveNavigationTests: XCTestCase {
+    private var preferences: UserDefaults!
+    private var suite: String!
+    private var profile: DriveSpeedProfile!
+
+    override func setUp() async throws {
+        suite = "DriveNavigationTests.\(UUID().uuidString)"
+        preferences = UserDefaults(suiteName: suite)!
+        profile = DriveSpeedProfile(preferences: preferences)
+    }
+
+    override func tearDown() async throws {
+        preferences.removePersistentDomain(forName: suite)
+    }
+
+    private func point(_ meters: Double, north: Double = 0) -> DrivePoint {
+        DrivePoint(lat: north / 111_320, lon: meters / 111_320)
+    }
+
+    private func route() -> DriveRoute {
+        let shape = [point(0), point(500), point(1000)]
+        return DriveRoute(shape: shape, legs: [shape], instructions: ["Turn right", "Arrive"], miles: 1000 / 1609.344,
+            seconds: 110, roadWarning: false,
+            maneuvers: [DriveManeuver(instruction: "Turn right", spoken: "Turn right", distance: 500),
+                        DriveManeuver(instruction: "Arrive", spoken: "Arrive", distance: 1000)],
+            roads: [DriveRoadSpan(start: 0, end: 1000, kind: .highway, limit: 10, routerSpeed: 10)])
+    }
+
+    private func fix(_ meters: Double, at date: Date, north: Double = 0, accuracy: Double = 5,
+                     speed: Double = 12, course: Double = 90) -> LocationFix {
+        let p = point(meters, north: north)
+        var fix = LocationFix(latitude: p.lat, longitude: p.lon, accuracy: accuracy, altitude: nil, timestamp: date)
+        fix.speed = speed; fix.speedAccuracy = 1; fix.course = course
+        return fix
+    }
+
+    func testTimeWeightedDifferencesStaySeparateAndSurviveRelaunch() throws {
+        profile.record(kind: .highway, speed: 12, limit: 10, seconds: 10)
+        profile.record(kind: .highway, speed: 8, limit: 10, seconds: 2)
+        profile.record(kind: .dirt, speed: 5, limit: 10, seconds: 10)
+        profile.flush()
+        let restored = DriveSpeedProfile(preferences: preferences)
+        XCTAssertEqual(try XCTUnwrap(restored.averages["highway"]).delta, 16.0 / 12, accuracy: 0.0001)
+        XCTAssertEqual(restored.averages["dirt"]?.delta, -5)
+        XCTAssertNil(restored.averages["interstate"])
+        restored.reset()
+        XCTAssertTrue(DriveSpeedProfile(preferences: preferences).averages.isEmpty)
+    }
+
+    func testETAUsesPostedLimitsUntilLearnedAndPreservesDelay() {
+        var route = route()
+        route.roads[0].limit = 20
+        XCTAssertEqual(profile.estimatedSeconds(for: route), 60, accuracy: 0.001, "50 seconds driving plus ten seconds modeled delay")
+        profile.record(kind: .highway, speed: 25, limit: 20, seconds: 5)
+        XCTAssertEqual(profile.estimatedSeconds(for: route), 50, accuracy: 0.001)
+        XCTAssertEqual(profile.estimatedSeconds(for: route, after: 500), 25, accuracy: 0.001)
+        route.roads[0].limit = nil
+        XCTAssertEqual(profile.estimatedSeconds(for: route), 110, accuracy: 0.001, "Never apply a learned offset to an unknown limit")
+    }
+
+    func testBadSamplesAndStopsDoNotCorruptCruisingAverages() {
+        for (speed, limit, duration) in [(Double.nan, 10.0, 2.0), (12, 0, 2), (0, 10, 2), (12, 10, 0), (12, 10, 20), (100, 10, 2)] {
+            profile.record(kind: .local, speed: speed, limit: limit, seconds: duration)
+        }
+        XCTAssertTrue(profile.averages.isEmpty)
+    }
+
+    func testRoadCategoriesKeepUnpavedMotorwaysSeparate() {
+        XCTAssertEqual(DriveRoadKind.classify(roadClass: "motorway", unpaved: false, use: "road"), .interstate)
+        XCTAssertEqual(DriveRoadKind.classify(roadClass: "primary", unpaved: false, use: "road"), .highway)
+        XCTAssertEqual(DriveRoadKind.classify(roadClass: "residential", unpaved: false, use: "road"), .neighborhood)
+        XCTAssertEqual(DriveRoadKind.classify(roadClass: "motorway", unpaved: true, use: "road"), .dirt)
+        XCTAssertEqual(DriveRoadKind.classify(roadClass: "residential", unpaved: false, use: "driveway"), .service)
+    }
+
+    func testNavigationAdvancesTurnsLearnsAndRejectsWeakAndDuplicateFixes() throws {
+        let route = route(), now = Date()
+        let navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        XCTAssertTrue(navigation.start(route: route, points: [point(0), point(1000)], options: DriveOptions(), fix: fix(100, at: now), now: now))
+        XCTAssertEqual(navigation.instruction, "Turn right")
+        let later = now.addingTimeInterval(5)
+        navigation.update(fix(160, at: later), now: later)
+        XCTAssertEqual(navigation.progress, 160, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(profile.averages["highway"]).delta, 2, accuracy: 0.001)
+        navigation.update(fix(200, at: later), now: later)
+        XCTAssertEqual(navigation.progress, 160, accuracy: 0.1)
+        navigation.update(fix(200, at: later.addingTimeInterval(1), accuracy: 100), now: later.addingTimeInterval(1))
+        XCTAssertEqual(navigation.progress, 160, accuracy: 0.1)
+        navigation.update(fix(520, at: now.addingTimeInterval(30)), now: now.addingTimeInterval(30))
+        XCTAssertEqual(navigation.instruction, "Arrive")
+        XCTAssertFalse(navigation.arrived)
+        navigation.update(fix(980, at: now.addingTimeInterval(60)), now: now.addingTimeInterval(60))
+        XCTAssertTrue(navigation.arrived)
+        XCTAssertEqual(navigation.remainingSeconds, 0)
+        navigation.stop()
+        XCTAssertFalse(navigation.active)
+    }
+
+    func testStaleGPSCannotStartNavigation() {
+        let navigation = DriveNavigation(profile: profile), now = Date()
+        XCTAssertFalse(navigation.start(route: route(), points: [point(0), point(1000)], options: DriveOptions(),
+                                        fix: fix(0, at: now.addingTimeInterval(-30)), now: now))
+        XCTAssertFalse(navigation.active)
+    }
+
+    func testNearbyDestinationOnLoopDoesNotSkipToArrival() throws {
+        let shape = [point(0), point(500), point(500, north: 500), point(0, north: 500), point(0, north: 10)]
+        let match = try XCTUnwrap(DriveGeometry.match(point(0, north: 10), shape: shape,
+            distances: DriveGeometry.distances(shape), near: 0, forward: 150))
+        XCTAssertLessThan(match.progress, 20)
+    }
+
+    func testOffRouteRecalculationRetainsAllUnvisitedStopsAndAvoidanceOptions() async throws {
+        let now = Date(), original = route()
+        var options = DriveOptions(); options.cameraPenaltyMinutes = 12
+        var requested: [DrivePoint] = []
+        var received: DriveOptions?
+        let recalculated = expectation(description: "Recalculated through remaining stops")
+        var multiLeg = original
+        multiLeg.legs = [[point(0), point(500)], [point(500), point(1000)]]
+        let navigation = DriveNavigation(profile: profile, planner: { points, options in
+            requested = points; received = options
+            recalculated.fulfill()
+            let shape = points
+            let replacement = DriveRoute(shape: shape, legs: [[points[0], points[1]], [points[1], points[2]]],
+                                         instructions: [], miles: 1, seconds: 100, roadWarning: false)
+            return ([replacement], [], "Test")
+        })
+        navigation.voiceEnabled = false
+        navigation.start(route: multiLeg, points: [point(0), point(500), point(1000)], options: options, fix: fix(0, at: now), now: now)
+        for second in [1.0, 4.0, 7.0] {
+            let date = now.addingTimeInterval(second)
+            navigation.update(fix(100, at: date, north: 150), now: date)
+        }
+        await fulfillment(of: [recalculated], timeout: 2)
+        XCTAssertEqual(Array(requested.dropFirst()), [point(500), point(1000)])
+        XCTAssertEqual(received, options)
+        XCTAssertTrue(profile.averages.isEmpty, "Off-route fixes cannot teach the planned road's limit")
+        navigation.stop()
+    }
+
+    func testSignalLossStopsLearningAndWrongWayFixesCannotAdvanceProgress() {
+        let now = Date(), route = route()
+        let navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        navigation.start(route: route, points: [point(0), point(1000)], options: DriveOptions(), fix: fix(100, at: now), now: now)
+        navigation.update(fix(110, at: now.addingTimeInterval(1), course: 270), now: now.addingTimeInterval(1))
+        XCTAssertEqual(navigation.progress, 100, accuracy: 0.1)
+        XCTAssertNil(navigation.limit)
+        XCTAssertTrue(profile.averages.isEmpty)
+        navigation.checkSignal(now: now.addingTimeInterval(20))
+        XCTAssertNil(navigation.speed)
+        XCTAssertTrue(navigation.status.contains("GPS"))
+        navigation.stop()
+    }
+
+    func testRoadMetadataAcceptsKnownLimitsButRejectsDifferentGeometry() throws {
+        let shape = [point(0), point(500), point(1000)]
+        let response: [String: Any] = ["shape": encode(shape), "edges": [
+            ["begin_shape_index": 0, "end_shape_index": 1, "road_class": "motorway", "speed": 90, "speed_limit": 100],
+            ["begin_shape_index": 1, "end_shape_index": 2, "road_class": "residential", "speed": 30, "speed_limit": "unlimited"]]]
+        let data = try JSONSerialization.data(withJSONObject: response)
+        let spans = try DriveRoadMetadata.decode(data, expected: shape)
+        XCTAssertEqual(spans.count, 2)
+        XCTAssertEqual(try XCTUnwrap(spans[0].limit), 100 / 3.6, accuracy: 0.001)
+        XCTAssertNil(spans[1].limit)
+        XCTAssertEqual(spans[0].kind, .interstate)
+        XCTAssertThrowsError(try DriveRoadMetadata.decode(data, expected: [point(0), point(500, north: 10), point(1000)]))
+    }
+
+    func testManeuverDistancesContinueAcrossLegBoundaries() throws {
+        let first = [point(0), point(500)], second = [point(500), point(1000)]
+        let response: [String: Any] = ["trip": ["status": 0, "summary": ["length": 1, "time": 100], "legs": [
+            ["shape": encode(first), "maneuvers": [["instruction": "Start", "begin_shape_index": 0], ["instruction": "Via", "begin_shape_index": 1]]],
+            ["shape": encode(second), "maneuvers": [["instruction": "Continue", "begin_shape_index": 0], ["instruction": "Arrive", "begin_shape_index": 1]]]]]]
+        let route = try XCTUnwrap(PrivacyRouting.decodeRoutes(JSONSerialization.data(withJSONObject: response), options: DriveOptions()).first)
+        XCTAssertEqual(route.maneuvers.count, 4)
+        XCTAssertEqual(route.maneuvers[2].distance, 500, accuracy: 0.1)
+        XCTAssertEqual(route.maneuvers[3].distance, 1000, accuracy: 0.1)
+    }
+
+    private func encode(_ shape: [DrivePoint]) -> String {
+        var result = "", previousLat = 0, previousLon = 0
+        func component(_ delta: Int) -> String {
+            var value = delta < 0 ? ~(delta << 1) : delta << 1
+            var text = ""
+            while value >= 32 { text.append(Character(UnicodeScalar((32 | (value & 31)) + 63)!)); value >>= 5 }
+            text.append(Character(UnicodeScalar(value + 63)!)); return text
+        }
+        for point in shape {
+            let lat = Int((point.lat * 1e6).rounded()), lon = Int((point.lon * 1e6).rounded())
+            result += component(lat - previousLat) + component(lon - previousLon)
+            previousLat = lat; previousLon = lon
+        }
+        return result
+    }
+}

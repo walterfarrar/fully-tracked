@@ -1,0 +1,359 @@
+import AVFoundation
+import Combine
+import Foundation
+
+enum DriveRoadKind: String, CaseIterable, Codable {
+    case interstate, highway, dirt, neighborhood, local, service
+
+    var title: String {
+        switch self {
+        case .interstate: "Interstates / motorways"
+        case .highway: "Highways"
+        case .dirt: "Dirt / unpaved roads"
+        case .neighborhood: "Neighborhood roads"
+        case .local: "Other local roads"
+        case .service: "Service roads"
+        }
+    }
+
+    static func classify(roadClass: String, unpaved: Bool, use: String) -> Self {
+        if unpaved { return .dirt }
+        if use == "driveway" || use == "parking_aisle" || roadClass == "service_other" { return .service }
+        switch roadClass {
+        case "motorway": return .interstate
+        case "trunk", "primary": return .highway
+        case "residential": return .neighborhood
+        default: return .local
+        }
+    }
+}
+
+struct DriveRoadSpan {
+    var start: Double // cumulative meters along the route
+    var end: Double
+    var kind: DriveRoadKind
+    var limit: Double? // m/s, nil for missing or unlimited
+    var routerSpeed: Double // m/s
+}
+
+struct DriveManeuver {
+    var instruction: String
+    var spoken: String
+    var distance: Double // cumulative meters to the maneuver
+}
+
+/// Only time-weighted speed differences and sample durations are persisted.
+/// No locations, trip paths, or individual speed readings are written to disk.
+@MainActor
+final class DriveSpeedProfile: ObservableObject {
+    static let shared = DriveSpeedProfile()
+    static let key = "drive.speedDifferences.v1"
+    struct Average: Codable {
+        var delta: Double // m/s above/below the posted limit
+        var seconds: Double
+    }
+    @Published private(set) var averages: [String: Average] = [:]
+    private let preferences: UserDefaults
+    private var unsavedSeconds = 0.0
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        if let data = preferences.data(forKey: Self.key),
+           let saved = try? JSONDecoder().decode([String: Average].self, from: data) {
+            averages = saved.filter { DriveRoadKind(rawValue: $0.key) != nil && $0.value.delta.isFinite
+                && abs($0.value.delta) <= 40 && $0.value.seconds.isFinite && $0.value.seconds > 0 }
+        }
+    }
+
+    func record(kind: DriveRoadKind, speed: Double, limit: Double, seconds: Double) {
+        guard speed.isFinite, limit.isFinite, seconds.isFinite,
+              speed >= 2, speed <= 70, limit > 0, limit <= 70, seconds >= 1, seconds <= 10,
+              abs(speed - limit) <= 40 else { return }
+        let old = averages[kind.rawValue] ?? Average(delta: 0, seconds: 0)
+        // Keep adapting after ten hours of samples in a category.
+        let weight = min(old.seconds, 36_000)
+        averages[kind.rawValue] = Average(delta: (old.delta * weight + (speed - limit) * seconds) / (weight + seconds),
+                                          seconds: weight + seconds)
+        unsavedSeconds += seconds
+        if unsavedSeconds >= 30 { flush() }
+    }
+
+    func expectedSpeed(for span: DriveRoadSpan) -> Double {
+        guard let limit = span.limit else { return span.routerSpeed }
+        return max(2, min(70, limit + (averages[span.kind.rawValue]?.delta ?? 0)))
+    }
+
+    func estimatedSeconds(for route: DriveRoute, after progress: Double = 0) -> Double {
+        let total = DriveGeometry.distances(route.shape).last ?? 0
+        guard total > 0 else { return route.seconds }
+        let remaining = max(0, total - progress)
+        var seconds = route.seconds * remaining / total
+        for span in route.roads {
+            let length = max(0, span.end - max(span.start, progress))
+            guard span.routerSpeed > 0 else { continue }
+            seconds += length / expectedSpeed(for: span) - length / span.routerSpeed
+        }
+        // Preserve the engine's modeled turn/delay time while replacing only
+        // known-limit cruising times. Unknown limits retain the engine estimate.
+        return max(0, seconds)
+    }
+
+    func flush() {
+        if let data = try? JSONEncoder().encode(averages) { preferences.set(data, forKey: Self.key) }
+        unsavedSeconds = 0
+    }
+
+    func reset() { averages = [:]; preferences.removeObject(forKey: Self.key); unsavedSeconds = 0 }
+}
+
+enum DriveGeometry {
+    static func distances(_ shape: [DrivePoint]) -> [Double] {
+        guard !shape.isEmpty else { return [] }
+        var result = [0.0]
+        for (a, b) in zip(shape, shape.dropFirst()) { result.append(result.last! + LocalRouteRefinement.distance(a, b)) }
+        return result
+    }
+
+    struct Match {
+        var progress: Double
+        var separation: Double
+        var heading: Double
+        var segment: Int
+    }
+
+    static func match(_ point: DrivePoint, shape: [DrivePoint], distances: [Double],
+                      near progress: Double?, forward: Double = 500, course: Double? = nil) -> Match? {
+        guard shape.count >= 2, distances.count == shape.count else { return nil }
+        let scale = max(0.01, cos(point.lat * .pi / 180))
+        var best: Match?
+        var bestScore = Double.infinity
+        for i in 0..<(shape.count - 1) {
+            if let progress, (distances[i + 1] < progress - 40 || distances[i] > progress + forward) { continue }
+            let a = shape[i], b = shape[i + 1]
+            let ax = (a.lon - point.lon) * scale * 111_320, ay = (a.lat - point.lat) * 111_320
+            let dx = (b.lon - a.lon) * scale * 111_320, dy = (b.lat - a.lat) * 111_320
+            let length2 = dx * dx + dy * dy
+            guard length2 > 0 else { continue }
+            let t = min(1, max(0, -(ax * dx + ay * dy) / length2))
+            let separation = hypot(ax + t * dx, ay + t * dy)
+            let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+            let difference = course.map { abs(($0 - heading + 540).truncatingRemainder(dividingBy: 360) - 180) } ?? 0
+            let score = separation + (difference > 90 ? 50 : 0)
+            if score < bestScore {
+                bestScore = score
+                best = Match(progress: distances[i] + t * (distances[i + 1] - distances[i]),
+                             separation: separation, heading: heading, segment: i)
+            }
+        }
+        return best
+    }
+}
+
+/// Foreground guidance state, independent of journal/check-in persistence.
+@MainActor
+final class DriveNavigation: ObservableObject {
+    @Published private(set) var route: DriveRoute?
+    @Published private(set) var progress = 0.0
+    @Published private(set) var remainingSeconds = 0.0
+    @Published private(set) var remainingMeters = 0.0
+    @Published private(set) var instruction = ""
+    @Published private(set) var turnMeters = 0.0
+    @Published private(set) var heading = 0.0
+    @Published private(set) var speed: Double?
+    @Published private(set) var limit: Double?
+    @Published private(set) var arrived = false
+    @Published private(set) var rerouting = false
+    @Published private(set) var status = ""
+    @Published var voiceEnabled = true { didSet { if !voiceEnabled { voice.stop() } } }
+    var active: Bool { route != nil }
+    private let profile: DriveSpeedProfile
+    private let voice = DriveVoice()
+    private let planner: ([DrivePoint], DriveOptions) async throws -> PrivacyMapModel.RoutePlan
+    private var distances: [Double] = []
+    private var stops: [(point: DrivePoint, distance: Double)] = []
+    private var options = DriveOptions()
+    private var previous: (fix: LocationFix, span: Int)?
+    private var lastFixAt: Date?
+    private var offRouteSince: Date?
+    private var offRouteCount = 0
+    private var lastReroute = Date.distantPast
+    private var rerouteTask: Task<Void, Never>?
+    private var spoken = Set<String>()
+    private var generation = UUID()
+
+    init(profile: DriveSpeedProfile = .shared,
+         planner: @escaping ([DrivePoint], DriveOptions) async throws -> PrivacyMapModel.RoutePlan = { try await PrivacyRouting.plan(points: $0, options: $1) }) {
+        self.profile = profile; self.planner = planner
+    }
+
+    @discardableResult
+    func start(route: DriveRoute, points: [DrivePoint], options: DriveOptions, fix: LocationFix?, now: Date = Date()) -> Bool {
+        guard let fix, usable(fix, now: now) else { status = "Waiting for an accurate current GPS location."; return false }
+        stop()
+        self.options = options
+        install(route, points: points)
+        // Start at the beginning. Starting far from the planned origin triggers
+        // recalculation from the actual car location, preserving all via stops.
+        update(fix, now: now)
+        return true
+    }
+
+    func stop() {
+        generation = UUID(); rerouteTask?.cancel(); rerouteTask = nil
+        profile.flush(); voice.stop(); route = nil; previous = nil; lastFixAt = nil
+        arrived = false; rerouting = false; status = ""; offRouteSince = nil; offRouteCount = 0
+        lastReroute = .distantPast
+    }
+
+    func suspend() { previous = nil; voice.stop(); profile.flush() }
+
+    private func install(_ value: DriveRoute, points: [DrivePoint]) {
+        route = value; distances = DriveGeometry.distances(value.shape); progress = 0
+        var offset = 0.0
+        stops = value.legs.enumerated().compactMap { index, leg in
+            offset += DriveGeometry.distances(leg).last ?? 0
+            guard index + 1 < points.count else { return nil }
+            return (points[index + 1], offset)
+        }
+        remainingMeters = distances.last ?? 0
+        remainingSeconds = profile.estimatedSeconds(for: value)
+        let next = value.maneuvers.first { $0.distance > 8 }
+        instruction = next?.instruction ?? "Continue to your destination"
+        turnMeters = next?.distance ?? remainingMeters
+        if let first = value.shape.first,
+           let match = DriveGeometry.match(first, shape: value.shape, distances: distances, near: 0) { heading = match.heading }
+        previous = nil; lastFixAt = nil; spoken = []; offRouteSince = nil; offRouteCount = 0
+    }
+
+    func update(_ fix: LocationFix, now: Date = Date()) {
+        guard let route, !arrived else { return }
+        guard usable(fix, now: now) else {
+            previous = nil; speed = nil; limit = nil; voice.stop()
+            status = "GPS signal is weak. Waiting for an accurate location."; return
+        }
+        guard fix.timestamp > (lastFixAt ?? .distantPast) else { return }
+        let elapsed = lastFixAt.map { min(30, max(1, fix.timestamp.timeIntervalSince($0))) } ?? 1
+        lastFixAt = fix.timestamp
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        speed = fix.speed
+        let course = (fix.speed ?? 0) >= 2 ? fix.course : nil
+        guard let match = DriveGeometry.match(point, shape: route.shape, distances: distances, near: progress,
+                                               forward: max(150, (fix.speed ?? 15) * elapsed + 80), course: course) else { return }
+        let headingDifference = course.map { abs(($0 - match.heading + 540).truncatingRemainder(dividingBy: 360) - 180) } ?? 0
+        if match.separation > max(35, fix.accuracy * 1.5) || headingDifference > 110 {
+            voice.stop()
+            previous = nil; limit = nil; offRouteCount += 1
+            if let course { heading = course }
+            if offRouteSince == nil { offRouteSince = fix.timestamp }
+            if !rerouting && !status.hasPrefix("Could not recalculate") { status = "Off route. Finding your position…" }
+            if offRouteCount >= 3, fix.timestamp.timeIntervalSince(offRouteSince!) >= 5 { recalculate(from: point, now: now) }
+            return
+        }
+        offRouteSince = nil; offRouteCount = 0
+        if !rerouting { status = route.isFallback ? route.fallbackSummary : "" }
+        progress = max(progress, match.progress)
+        if let course {
+            // Smooth small course noise across north without rotating the long way.
+            let change = (course - heading + 540).truncatingRemainder(dividingBy: 360) - 180
+            heading = (heading + change * 0.6 + 360).truncatingRemainder(dividingBy: 360)
+        } else if (fix.speed ?? 0) >= 2 { heading = match.heading }
+        remainingMeters = max(0, (distances.last ?? 0) - progress)
+        let spanIndex = route.roads.firstIndex { progress >= $0.start && progress < $0.end }
+        limit = spanIndex.flatMap { route.roads[$0].limit }
+        if match.separation <= 15 { learn(fix, spanIndex: spanIndex, route: route) }
+        else { previous = nil }
+        remainingSeconds = profile.estimatedSeconds(for: route, after: progress)
+        if remainingMeters <= 35, let end = route.shape.last, LocalRouteRefinement.distance(point, end) <= 35 {
+            arrived = true; remainingMeters = 0; remainingSeconds = 0; instruction = "You have arrived"; status = ""
+            profile.flush(); if voiceEnabled { voice.say(instruction) }; return
+        }
+        let next = route.maneuvers.enumerated().first { $0.element.distance > progress + 8 }
+        instruction = next?.element.instruction ?? "Continue to your destination"
+        turnMeters = max(0, (next?.element.distance ?? (distances.last ?? 0)) - progress)
+        if let next, voiceEnabled, !rerouting {
+            let threshold = max(80, (fix.speed ?? 10) * 20)
+            let stage = turnMeters < max(20, (fix.speed ?? 5) * 5) ? "now" : "soon"
+            let key = "\(next.offset)-\(stage)"
+            if turnMeters <= threshold, spoken.insert(key).inserted {
+                let distance = turnMeters < 160 ? "\(Int((turnMeters * 3.28084 / 10).rounded()) * 10) feet" : String(format: "%.1f miles", turnMeters / 1609.344)
+                let prefix = stage == "now" ? "Now, " : "In \(distance), "
+                voice.say(prefix + next.element.spoken)
+            }
+        }
+    }
+
+    func checkSignal(now: Date = Date()) {
+        guard active, !arrived, let lastFixAt, now.timeIntervalSince(lastFixAt) > 10 else { return }
+        previous = nil; speed = nil; limit = nil; voice.stop()
+        status = "GPS signal is weak. Waiting for an accurate location."
+    }
+
+    private func usable(_ fix: LocationFix, now: Date) -> Bool {
+        fix.isRecordable(now: now) && fix.accuracy <= 35 && now.timeIntervalSince(fix.timestamp) >= -2
+            && now.timeIntervalSince(fix.timestamp) <= 10
+    }
+
+    private func learn(_ fix: LocationFix, spanIndex: Int?, route: DriveRoute) {
+        defer { previous = spanIndex.map { (fix, $0) } }
+        guard !rerouting, let spanIndex, let previous, previous.span == spanIndex,
+              let limit = route.roads[spanIndex].limit,
+              let speed = fix.speed, let previousSpeed = previous.fix.speed,
+              let accuracy = fix.speedAccuracy, let previousAccuracy = previous.fix.speedAccuracy,
+              accuracy <= 3, previousAccuracy <= 3, fix.accuracy <= 20, previous.fix.accuracy <= 20,
+              speed >= 2, previousSpeed >= 2,
+              !route.maneuvers.contains(where: { abs($0.distance - progress) < 40 }) else { return }
+        profile.record(kind: route.roads[spanIndex].kind, speed: (speed + previousSpeed) / 2, limit: limit,
+                       seconds: fix.timestamp.timeIntervalSince(previous.fix.timestamp))
+    }
+
+    private func recalculate(from point: DrivePoint, now: Date) {
+        guard !rerouting, now.timeIntervalSince(lastReroute) >= 20 else { return }
+        let pending = stops.enumerated().compactMap { index, stop in
+            index == stops.count - 1 || stop.distance > progress + 25 ? stop.point : nil
+        }
+        guard !pending.isEmpty else { return }
+        rerouting = true; status = "Recalculating with your avoidance settings…"; lastReroute = now
+        voice.stop()
+        let token = generation, options = options
+        rerouteTask = Task {
+            do {
+                let points = [point] + pending
+                let result = try await planner(points, options)
+                try Task.checkCancellation()
+                guard token == generation else { return }
+                guard let best = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: points) }) else {
+                    throw RoutingFailure("Could not recalculate a route through the remaining stops.")
+                }
+                install(best, points: points); rerouting = false
+                status = best.isFallback ? best.fallbackSummary : "Route recalculated."
+            } catch {
+                guard !Task.isCancelled, token == generation else { return }
+                rerouting = false; status = "Could not recalculate. \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+@MainActor
+private final class DriveVoice: NSObject, AVSpeechSynthesizerDelegate {
+    private let synthesizer = AVSpeechSynthesizer()
+    override init() { super.init(); synthesizer.delegate = self }
+    func say(_ text: String) {
+        guard !synthesizer.isSpeaking else { return }
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
+        try? audio.setActive(true)
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        synthesizer.speak(utterance)
+    }
+    func stop() {
+        synthesizer.stopSpeaking(at: .immediate)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if !self.synthesizer.isSpeaking { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        }
+    }
+}

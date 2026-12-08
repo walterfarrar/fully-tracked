@@ -33,6 +33,8 @@ private struct LiveCheckInMap: View {
     @State private var clearError = ""
     @StateObject private var privacy = PrivacyMapModel()
     @State private var showRoutes = false
+    @StateObject private var guidance = DriveNavigation()
+    @ObservedObject private var speedProfile = DriveSpeedProfile.shared
 
     private var currentDrivePoint: DrivePoint? {
         guard let fix = liveLocation.fix else { return nil }
@@ -70,45 +72,58 @@ private struct LiveCheckInMap: View {
                 Text("These check-ins are removed from the journal.")
             }
             .sheet(isPresented: $showRoutes, onDismiss: fitActiveRoute) {
-                PrivacyRoutePanel(model: privacy, current: currentDrivePoint)
+                PrivacyRoutePanel(model: privacy, current: currentDrivePoint, go: startNavigation)
             }
             .onChange(of: privacy.activeRoute?.id) { _, _ in
+                if guidance.active { stopNavigation() }
                 if !privacy.preserveRouteViewport { fitActiveRoute() }
             }
             .onAppear(perform: appeared)
-            .onDisappear { tracker.setMapVisible(false) }
+            .onDisappear { guidance.stop(); tracker.setMapVisible(false) }
             .onChange(of: scenePhase) { _, phase in
                 tracker.setMapVisible(phase == .active && navigation.screen == .map)
+                tracker.setNavigationActive(phase == .active && navigation.screen == .map && guidance.active && !guidance.arrived)
+                if phase != .active { guidance.suspend() }
                 if phase == .active, navigation.screen == .map, follow {
                     followLatestLocation()
                     tracker.refreshMapLocation()
                 }
             }
             .onChange(of: liveLocation.fix?.timestamp) { _, _ in
+                if guidance.active, scenePhase == .active, let fix = liveLocation.fix {
+                    guidance.update(fix)
+                    if guidance.arrived { tracker.setNavigationActive(false) }
+                }
                 if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if follow, navigation.screen == .map { followLatestLocation() }
             }
             .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
+            .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { now in
+                if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
+            }
     }
 
     private var mapLayout: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            if checkInCount == 0 {
+            if checkInCount == 0 && !guidance.active {
                 Text("Allow location to center this map. Visited cells darken with each check-in.")
                     .font(Theme.font(15))
                     .foregroundStyle(Theme.muted)
             }
             controls
-            Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
-                .font(Theme.font(12))
-                .foregroundStyle(Theme.muted)
+            if guidance.active { navigationBanner }
+            else {
+                Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
+                    .font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
             CheckInMapCanvas(
                 camera: $camera,
                 latestRegion: $latestRegion,
                 follow: $follow,
                 cells: cells,
                 privacy: privacy,
+                navigationRoute: guidance.route,
                 accessibilityLabel: mapAccessLabel
             ) { cell in
                 clearError = ""
@@ -118,7 +133,7 @@ private struct LiveCheckInMap: View {
             if privacy.showCameras && privacy.showCameraAim {
                 Text(privacy.cameraAimStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
-            checkInStatus
+            if !guidance.active { checkInStatus }
             WeatherAttributionView()
         }
         .padding(.horizontal, 18)
@@ -143,23 +158,47 @@ private struct LiveCheckInMap: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            CapsuleButton(title: "Follow me", filled: follow, action: toggleFollow)
-            CapsuleButton(title: tracker.checkingIn ? "Checking in" : "Check in now", filled: false) {
-                tracker.checkInNow()
+            CapsuleButton(title: guidance.active ? "Recenter" : "Follow me", filled: follow, action: toggleFollow)
+            if guidance.active {
+                Button { guidance.voiceEnabled.toggle() } label: {
+                    Image(systemName: guidance.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                }
+                .accessibilityLabel(guidance.voiceEnabled ? "Mute directions" : "Unmute directions")
+                Spacer()
+                CapsuleButton(title: "End", filled: false, action: stopNavigation)
+            } else {
+                CapsuleButton(title: tracker.checkingIn ? "Checking in" : "Check in now", filled: false) {
+                    tracker.checkInNow()
+                }
+                .disabled(tracker.checkingIn)
+                .opacity(tracker.checkingIn ? 0.45 : 1)
+                CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
             }
-            .disabled(tracker.checkingIn)
-            .opacity(tracker.checkingIn ? 0.45 : 1)
-            CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
         }
     }
 
     @ViewBuilder
     private var routeSummary: some View {
-        if let route = privacy.activeRoute {
-            Button("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min · Directions & alternatives") {
-                showRoutes = true
+        if guidance.active {
+            HStack {
+                Text("\(guidance.remainingMeters / 1609.344, specifier: "%.1f") mi · \(Int(ceil(guidance.remainingSeconds / 60))) min")
+                Spacer()
+                if !guidance.arrived {
+                    Text(Date().addingTimeInterval(guidance.remainingSeconds), style: .time)
+                }
             }
             .font(Theme.font(14))
+            if !guidance.status.isEmpty { Text(guidance.status).font(Theme.font(12)) }
+        } else if let route = privacy.activeRoute {
+            HStack {
+                Button("\(route.miles, specifier: "%.1f") mi · \(Int(ceil(speedProfile.estimatedSeconds(for: route) / 60))) min · Directions") {
+                    showRoutes = true
+                }
+                Spacer()
+                CapsuleButton(title: "Go", filled: true, action: startNavigation)
+            }
+            .font(Theme.font(14))
+            if !guidance.status.isEmpty { Text(guidance.status).font(Theme.font(12)) }
             Text(route.usesReasonableAvoidance ? route.cameraTradeoffSummary + (route.isFallback ? " " + route.fallbackSummary : "") : route.isFallback ? route.fallbackSummary : "Drag + handles to change route. Camera coverage may be incomplete.")
                 .font(Theme.font(12)).foregroundStyle(Theme.muted)
         } else if !privacy.routeStatus.isEmpty && !privacy.busy {
@@ -201,6 +240,7 @@ private struct LiveCheckInMap: View {
     }
 
     private func toggleFollow() {
+        if guidance.active { follow = true; followLatestLocation(); return }
         if follow {
             follow = false
             if let latestRegion { camera = .region(latestRegion) }
@@ -222,6 +262,7 @@ private struct LiveCheckInMap: View {
     }
 
     private func fitActiveRoute() {
+        if guidance.active { if follow { followLatestLocation() }; return }
         guard let route = privacy.activeRoute else { return }
         follow = false
         let rect = route.shape.reduce(MKMapRect.null) { rect, point in
@@ -264,6 +305,11 @@ private struct LiveCheckInMap: View {
     }
 
     private func followLatestLocation() {
+        if guidance.active, let fix = liveLocation.fix {
+            camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
+                distance: min(1800, max(650, 650 + (fix.speed ?? 0) * 25)), heading: guidance.heading, pitch: 55))
+            return
+        }
         let fallback: MapCameraPosition
         if let fix = liveLocation.fix,
            fix.latitude >= -90, fix.latitude <= 90,
@@ -276,6 +322,39 @@ private struct LiveCheckInMap: View {
             fallback = .automatic
         }
         camera = .userLocation(fallback: fallback)
+    }
+
+    private var navigationBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !guidance.arrived {
+                Text(guidance.turnMeters < 160 ? "\(Int((guidance.turnMeters * 3.28084 / 10).rounded()) * 10) ft" : String(format: "%.1f mi", guidance.turnMeters / 1609.344))
+                    .font(Theme.font(14))
+            }
+            Text(guidance.instruction).font(Theme.font(20, weight: .medium))
+                .accessibilityAddTraits(.updatesFrequently)
+            HStack {
+                Text(guidance.speed.map { "Speed \(Int(($0 * 2.23694).rounded())) mph" } ?? "Speed unavailable")
+                Spacer()
+                Text(guidance.limit.map { "Limit \(Int(($0 * 2.23694).rounded())) mph" } ?? "Limit unknown")
+            }.font(Theme.font(13))
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func startNavigation() {
+        guard let route = privacy.activeRoute else { return }
+        guard guidance.start(route: route, points: privacy.points, options: privacy.options, fix: liveLocation.fix) else {
+            privacy.routeStatus = guidance.status
+            tracker.refreshMapLocation(); return
+        }
+        showRoutes = false; follow = true
+        tracker.setNavigationActive(!guidance.arrived)
+        followLatestLocation()
+    }
+
+    private func stopNavigation() {
+        guidance.stop(); tracker.setNavigationActive(false); fitActiveRoute()
     }
 
     private func applyFocusIfNeeded() {

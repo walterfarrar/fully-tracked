@@ -13,7 +13,7 @@ actor OnDeviceRouter {
         engine = nil; loadedVersion = nil
     }
 
-    func route(payload: [String: Any], points: [DrivePoint], matchingTrace: Bool = false) throws -> Data {
+    func route(payload: [String: Any], points: [DrivePoint], matchingTrace: Bool = false, attributes: Bool = false) throws -> Data {
         try Task.checkCancellation()
         let (region, archive) = try OfflineRoadFiles.active()
         guard points.allSatisfy(region.contains) else {
@@ -32,7 +32,8 @@ actor OnDeviceRouter {
         guard let request = String(data: input, encoding: .utf8), let engine else { throw RoutingFailure("The on-device router could not start.") }
         let response: String
         do {
-            response = try matchingTrace ? engine.traceRoute(rawRequest: request) : engine.route(rawRequest: request)
+            if attributes { response = try engine.traceAttributes(rawRequest: request) }
+            else { response = try matchingTrace ? engine.traceRoute(rawRequest: request) : engine.route(rawRequest: request) }
         }
         catch {
             if points.count > 2 || points.contains(where: \.isDragged) { throw RoutingFailure(PrivacyRouting.anchorFailure) }

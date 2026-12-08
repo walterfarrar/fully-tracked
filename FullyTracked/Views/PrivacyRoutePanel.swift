@@ -6,6 +6,8 @@ struct PrivacyRoutePanel: View {
     @ObservedObject var model: PrivacyMapModel
     @ObservedObject private var roadMaps = OfflineRoadMaps.shared
     var current: DrivePoint?
+    var go: () -> Void = {}
+    @ObservedObject private var speedProfile = DriveSpeedProfile.shared
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedAddress: RouteAddressField?
     @StateObject private var fromSearch = RoutePlaceSearchModel()
@@ -78,7 +80,7 @@ struct PrivacyRoutePanel: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("\(route.miles, specifier: "%.1f") mi · \(Int((route.seconds / 60).rounded())) min")
+                                        Text("\(route.miles, specifier: "%.1f") mi · \(Int(ceil(speedProfile.estimatedSeconds(for: route) / 60))) min")
                                         if route.usesReasonableAvoidance { Text(route.cameraTradeoffSummary).font(.caption).foregroundStyle(Theme.muted) }
                                         if route.isFallback { Text(route.fallbackSummary).font(.caption).foregroundStyle(Theme.danger) }
                                     }
@@ -92,6 +94,7 @@ struct PrivacyRoutePanel: View {
                 }
                 if let route = model.activeRoute {
                     Section("Directions") {
+                        Button("Go — start navigation") { go() }.disabled(current == nil)
                         if route.usesReasonableAvoidance { Text(route.cameraTradeoffSummary).font(.footnote) }
                         if route.isFallback { Text(route.fallbackSummary).foregroundStyle(Theme.danger) }
                         else if route.roadWarning {
@@ -101,6 +104,19 @@ struct PrivacyRoutePanel: View {
                             Text("\(index + 1). \(instruction)")
                         }
                     }
+                }
+                Section("Learned driving speeds") {
+                    Text("Arrival estimates learn your average difference from posted limits by road type while navigating. Until learned, known limits are used. Roads without a mapped limit keep the router estimate. Only averages are saved on this phone.").font(.footnote)
+                    ForEach(DriveRoadKind.allCases, id: \.self) { kind in
+                        HStack {
+                            Text(kind.title)
+                            Spacer()
+                            if let average = speedProfile.averages[kind.rawValue] {
+                                Text(String(format: "%+.1f mph", average.delta * 2.23694))
+                            } else { Text("Posted limit").foregroundStyle(Theme.muted) }
+                        }
+                    }
+                    Button("Reset learned speeds", role: .destructive) { speedProfile.reset() }
                 }
                 Section {
                     Text("Camera coverage is crowdsourced and may be missing or outdated. Markers include Flock and other ALPR brands. Camera encounters use the displayed 80 m, 70° cones for mapped directions, and full circular zones when direction is unknown. Be reasonable can choose a route through cameras based on your time penalty. Cones illustrate approximate aim, not measured visibility. Toll and unpaved exclusions can allow access at route endpoints.")

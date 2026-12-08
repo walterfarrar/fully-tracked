@@ -95,6 +95,8 @@ struct DriveRoute: Identifiable {
     var usesReasonableAvoidance = false
     var cameraPenaltySeconds = 0.0
     var fallbackWarnings: [String] = []
+    var maneuvers: [DriveManeuver] = []
+    var roads: [DriveRoadSpan] = []
     var isFallback: Bool { !fallbackWarnings.isEmpty }
     var fallbackSummary: String { "Best available route: " + fallbackWarnings.joined(separator: "; ") + "." }
     var cameraAdjustedSeconds: Double { seconds + Double(cameraEncounters) * cameraPenaltySeconds }
@@ -340,7 +342,7 @@ enum PrivacyRouting {
         // Validate a downloaded region before performing any data download.
         let (region, _) = try OfflineRoadFiles.active()
         guard points.allSatisfy(region.contains) else { throw RoutingFailure("Select a downloaded road region covering all route points.") }
-        return try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { box in
+        var result = try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { box in
             try await cameras(in: box)
         }, loadDirections: { cameras in
             try await CameraAimTiles.shared.enrich(cameras)
@@ -356,6 +358,13 @@ enum PrivacyRouting {
             }
             return route
         })
+        // Enrich only the retained alternatives, after the avoidance search.
+        // A metadata failure must not discard an otherwise usable route.
+        for index in result.routes.indices {
+            try Task.checkCancellation()
+            result.routes[index].roads = await DriveRoadMetadata.load(for: result.routes[index])
+        }
+        return result
     }
 
     static func decodeRoutes(_ data: Data, options: DriveOptions) throws -> [DriveRoute] {
@@ -398,15 +407,32 @@ enum PrivacyRouting {
                 var shape: String
                 var maneuvers: [Maneuver]
             }
-            struct Maneuver: Decodable { var instruction: String; var toll: Bool?; var unpaved: Bool?; var rough: Bool? }
+            struct Maneuver: Decodable {
+                var instruction: String; var toll: Bool?; var unpaved: Bool?; var rough: Bool?
+                var begin_shape_index: Int?
+                var verbal_pre_transition_instruction: String?
+            }
             func route(options: DriveOptions) throws -> DriveRoute {
                 guard status == 0, !legs.isEmpty else { throw RoutingFailure("No route found with these settings.") }
                 let shapes = try legs.map { try PrivacyRouting.decodePolyline($0.shape) }
                 let toll = summary.has_toll == true || legs.contains { $0.maneuvers.contains { $0.toll == true } }
                 let unpaved = legs.contains { $0.maneuvers.contains { $0.unpaved == true || $0.rough == true } }
+                var offset = 0.0
+                var maneuvers: [DriveManeuver] = []
+                for (leg, shape) in zip(legs, shapes) {
+                    let distances = DriveGeometry.distances(shape)
+                    for maneuver in leg.maneuvers {
+                        guard let index = maneuver.begin_shape_index, distances.indices.contains(index) else { continue }
+                        maneuvers.append(DriveManeuver(instruction: maneuver.instruction,
+                            spoken: maneuver.verbal_pre_transition_instruction ?? maneuver.instruction,
+                            distance: offset + distances[index]))
+                    }
+                    offset += distances.last ?? 0
+                }
                 return DriveRoute(shape: shapes.flatMap { $0 }, legs: shapes,
                     instructions: legs.flatMap { $0.maneuvers.map(\.instruction) }, miles: summary.length, seconds: summary.time,
-                    roadWarning: (options.avoidTolls && toll) || (options.avoidDirt && unpaved), usesTolls: toll, usesUnpaved: unpaved)
+                    roadWarning: (options.avoidTolls && toll) || (options.avoidDirt && unpaved), usesTolls: toll, usesUnpaved: unpaved,
+                    maneuvers: maneuvers)
             }
         }
     }
