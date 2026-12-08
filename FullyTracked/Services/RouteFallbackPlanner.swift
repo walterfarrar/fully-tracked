@@ -234,7 +234,7 @@ enum RouteFallbackPlanner {
                             let angle = target.bearing + side * .pi / 2
                             let via = DrivePoint(lat: camera.point.lat + distance * cos(angle) / 111_320,
                                 lon: camera.point.lon + distance * sin(angle) / (111_320 * max(0.05, cos(camera.point.lat * .pi / 180))),
-                                isDragged: distance >= 300)
+                                isDragged: distance >= 300, isSteering: true)
                             var stops = seed.points
                             let insertion = target.leg + 1
                             stops.insert(via, at: insertion)

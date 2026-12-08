@@ -198,6 +198,10 @@ final class ReasonableRoutingTests: XCTestCase {
                   (90...120).contains((via.lat - self.cameras[0].point.lat) * 111_320) else {
                 throw RoutingFailure("Only the nearby street bypasses the first camera")
             }
+            let payload = try PrivacyRouting.payload(points: received, options: options, cameras: [])
+            let locations = try XCTUnwrap(payload["locations"] as? [[String: Any]])
+            XCTAssertEqual(locations.map { $0["type"] as? String }, ["break", "break_through", "break"],
+                           "The side street is a pass-through, while user stops keep their existing behavior")
             var bypass = self.route([self.points[0], via, DrivePoint(lat: 41, lon: -86.991), self.points[1]], minutes: 31)
             bypass.legs = [Array(bypass.shape.prefix(2)), Array(bypass.shape.dropFirst())]
             return [bypass]

@@ -7,6 +7,7 @@ struct DrivePoint: Hashable, Sendable {
     var lat: Double
     var lon: Double
     var isDragged = false
+    var isSteering = false
     var coordinate: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
     var valid: Bool { lat.isFinite && lon.isFinite && abs(lat) <= 90 && abs(lon) <= 180 }
 }
@@ -286,7 +287,10 @@ enum PrivacyRouting {
         if options.avoidCameras { rings = cameras.flatMap { CameraAvoidanceZone(camera: $0).rings } }
         else { rings = [] }
         let locations: [[String: Any]] = points.enumerated().map { index, point in
-            var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": "break"]
+            // Automatic detours must continue through the selected side road.
+            // A normal break can turn around and drive back past the camera.
+            let type = point.isSteering ? "break_through" : "break"
+            var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": type]
             if point.isDragged || (index > 0 && index < points.count - 1) {
                 location["search_cutoff"] = point.isDragged ? draggedRoadSearchDistance : anchorSnapDistance
                 location["radius"] = 0
