@@ -3,7 +3,7 @@ import Combine
 import Foundation
 import MapKit
 
-struct DrivePoint: Equatable, Sendable {
+struct DrivePoint: Hashable, Sendable {
     var lat: Double
     var lon: Double
     var isDragged = false
