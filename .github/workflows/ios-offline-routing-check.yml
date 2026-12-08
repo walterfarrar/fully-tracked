@@ -19,6 +19,10 @@ jobs:
           curl -4 --fail --location --retry 3 \
             https://raw.githubusercontent.com/Rallista/valhalla-mobile/0.6.6/apple/Tests/ValhallaTests/TestData/valhalla_tiles.tar \
             --output FullyTrackedTests/Fixtures/valhalla_tiles.tar
+          curl -4 --fail --location --retry 3 \
+            https://github.com/walterfarrar/fully-tracked/releases/download/roads-alabama-47567294222/alabama-roads.tar \
+            --output FullyTrackedTests/Fixtures/alabama-roads.tar
+          echo '284e360328aadb0663f15343320e767102b3f52e1906a9813b8f1b1261dd1d7d  FullyTrackedTests/Fixtures/alabama-roads.tar' | shasum -a 256 -c
           # Include the downloaded fixture in the generated test bundle.
           xcodegen generate
       - name: Select available iPhone simulator
