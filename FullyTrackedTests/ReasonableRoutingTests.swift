@@ -186,6 +186,33 @@ final class ReasonableRoutingTests: XCTestCase {
         XCTAssertEqual(assessed.cameraAdjustedSeconds, 30 * 60, "Two cameras must add ten minutes, even where their zones overlap")
     }
 
+    func testShortBypassIsTriedForCameraBeforeLastEncounter() async throws {
+        let options = DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: 10)
+        let result = try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { _ in
+            CameraLoad(points: self.cameras, source: "Test")
+        }, requestRoutes: { received, _, exclusions in
+            guard exclusions.isEmpty else { throw RoutingFailure("Blocking whole road edges does not find the local bypass") }
+            if received.count == 2 { return [self.route(self.points, minutes: 30)] }
+            let via = received[1]
+            guard received.count == 3, !via.isDragged, abs(via.lon - self.cameras[0].point.lon) < 0.00001,
+                  (90...120).contains((via.lat - self.cameras[0].point.lat) * 111_320) else {
+                throw RoutingFailure("Only the nearby street bypasses the first camera")
+            }
+            let payload = try PrivacyRouting.payload(points: received, options: options, cameras: [])
+            let locations = try XCTUnwrap(payload["locations"] as? [[String: Any]])
+            XCTAssertEqual(locations.map { $0["type"] as? String }, ["break", "break_through", "break"],
+                           "The side street is a pass-through, while user stops keep their existing behavior")
+            var bypass = self.route([self.points[0], via, DrivePoint(lat: 41, lon: -86.991), self.points[1]], minutes: 31)
+            bypass.legs = [Array(bypass.shape.prefix(2)), Array(bypass.shape.dropFirst())]
+            return [bypass]
+        })
+        let best = try XCTUnwrap(result.routes.first)
+        XCTAssertEqual(best.seconds, 31 * 60)
+        XCTAssertEqual(best.cameraEncounters, 1)
+        XCTAssertEqual(best.cameraAdjustedSeconds, 41 * 60)
+        XCTAssertEqual(best.legs.count, 1)
+    }
+
     func testCameraPriceDoesNotSilentlyOverrideTollPreference() async throws {
         let best = try await search(options: DriveOptions(reasonableCameraAvoidance: true),
             routes: [route(clearShape, minutes: 5, toll: true), route(points, minutes: 20)])

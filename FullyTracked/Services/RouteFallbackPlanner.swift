@@ -214,19 +214,27 @@ enum RouteFallbackPlanner {
         if seekCameraDetours, verified, points.count < 12 {
             let seeds = discoverySeeds(candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }, options: requested)
             var frontier = seeds.map { SteeringSeed(route: $0, points: points, originalIndices: Array(points.indices)) }
-            var attempts = 0
-            for _ in 0..<3 {
+            var attempted = Set<SteeringRequest>()
+            for round in 0..<3 {
+                let limit = (round + 1) * 8
+                let targets = frontier.filter { $0.points.count < 12 }.flatMap { seed in
+                    index.encounters(seed.route.shape).compactMap { camera -> SteeringTarget? in
+                        guard let target = steeringTarget(camera: camera, route: seed.route) else { return nil }
+                        return SteeringTarget(seed: seed, camera: camera, leg: target.leg, bearing: target.bearing)
+                    }
+                }
+                guard !targets.isEmpty else { break }
                 var next: [SteeringSeed] = []
-                for seed in frontier where attempts < 24 && seed.points.count < 12 {
-                    guard let camera = index.encounters(seed.route.shape).last,
-                          let target = steeringTarget(camera: camera, route: seed.route) else { continue }
-                    for distance in [300.0, 600.0, 1_000.0] {
-                        for side in [-1.0, 1.0] where attempts < 24 {
-                            try Task.checkCancellation()
-                            attempts += 1
+                // Try neighborhood streets around every encounter before broadening
+                // the search. Tight probes must actually reach a nearby road.
+                for distance in [100.0, 175.0, 300.0, 600.0, 1_000.0] {
+                    for target in targets where attempted.count < limit {
+                        let seed = target.seed, camera = target.camera
+                        for side in [-1.0, 1.0] where attempted.count < limit {
                             let angle = target.bearing + side * .pi / 2
                             let via = DrivePoint(lat: camera.point.lat + distance * cos(angle) / 111_320,
-                                lon: camera.point.lon + distance * sin(angle) / (111_320 * max(0.05, cos(camera.point.lat * .pi / 180))), isDragged: true)
+                                lon: camera.point.lon + distance * sin(angle) / (111_320 * max(0.05, cos(camera.point.lat * .pi / 180))),
+                                isDragged: distance >= 300, isSteering: true)
                             var stops = seed.points
                             let insertion = target.leg + 1
                             stops.insert(via, at: insertion)
@@ -234,6 +242,9 @@ enum RouteFallbackPlanner {
                             let applied = DriveOptions(avoidCameras: true,
                                 avoidTolls: requested.avoidTolls && !seed.route.usesTolls,
                                 avoidDirt: requested.avoidDirt && !seed.route.usesUnpaved)
+                            try Task.checkCancellation()
+                            guard attempted.insert(SteeringRequest(points: stops, avoidTolls: applied.avoidTolls, avoidDirt: applied.avoidDirt)).inserted
+                            else { continue }
                             do {
                                 let raw = try await requestRoutes(stops, applied, Exclusions())
                                 for route in raw where PrivacyRouting.reachesAnchors(route, points: stops) {
@@ -248,8 +259,9 @@ enum RouteFallbackPlanner {
                     }
                 }
                 let selected = discoverySeeds(next.map { assess($0.route, requested: requested, index: index, cameraVerified: verified) }, options: requested)
-                frontier = selected.compactMap { route in next.first { $0.route.id == route.id } }
-                if frontier.isEmpty || attempts >= 24 { break }
+                // Keep prior seeds available for probes deferred by this round's
+                // budget, even if none of the last requests returned a route.
+                frontier = selected.compactMap { route in next.first { $0.route.id == route.id } } + frontier
             }
         }
         try Task.checkCancellation()
@@ -262,6 +274,19 @@ enum RouteFallbackPlanner {
         var route: DriveRoute
         var points: [DrivePoint]
         var originalIndices: [Int]
+    }
+
+    private struct SteeringTarget {
+        var seed: SteeringSeed
+        var camera: MappedCamera
+        var leg: Int
+        var bearing: Double
+    }
+
+    private struct SteeringRequest: Hashable {
+        var points: [DrivePoint]
+        var avoidTolls: Bool
+        var avoidDirt: Bool
     }
 
     private struct WeightedSeed {
