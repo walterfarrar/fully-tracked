@@ -18,6 +18,7 @@ enum RouteFallbackPlanner {
         var isEmpty: Bool { cameras.isEmpty && roads.isEmpty && roadCosts.isEmpty }
     }
     typealias RouteRequest = ([DrivePoint], DriveOptions, Exclusions) async throws -> [DriveRoute]
+    typealias TraceRequest = ([[DrivePoint]], DriveOptions) async throws -> DriveRoute
     typealias DirectionLookup = ([MappedCamera]) async throws -> [MappedCamera]
 
     static func variants(_ requested: DriveOptions) -> [DriveOptions] {
@@ -76,7 +77,8 @@ enum RouteFallbackPlanner {
         return a.miles < b.miles
     }
 
-    static func search(points: [DrivePoint], requested: DriveOptions, loadCameras: CameraLookup, loadDirections: DirectionLookup = { $0 }, requestRoutes: RouteRequest) async throws -> (routes: [DriveRoute], cameras: [MappedCamera], source: String) {
+    static func search(points: [DrivePoint], requested: DriveOptions, loadCameras: CameraLookup, loadDirections: DirectionLookup = { $0 },
+                       requestRoutes: RouteRequest, matchTrace: TraceRequest? = nil) async throws -> (routes: [DriveRoute], cameras: [MappedCamera], source: String) {
         guard points.count >= 2, points.count <= 12, points.allSatisfy(\.valid) else { throw RoutingFailure("Choose 2–12 route points.") }
         var box = try CameraBounds(points: points, padding: PrivacyRouting.metersPerMile, limitQuerySize: false)
         var load = CameraLoad(points: [], source: "Camera avoidance off")
@@ -311,6 +313,61 @@ enum RouteFallbackPlanner {
                 frontier = selected.compactMap { route in next.first { $0.route.id == route.id } } + frontier
             }
         }
+        if let matchTrace, requested.usesReasonableAvoidance, seekCameraDetours, verified {
+            var localRoutes: [LocalDetourRequest: [DriveRoute]] = [:]
+            var traced = Set<[[DrivePoint]]>()
+            for round in 0..<3 {
+                let routes = candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }
+                let seeds = refinementSeeds(routes, options: requested)
+                let targets = seeds.flatMap { route in
+                    route.legs.enumerated().flatMap { leg, shape in
+                        let path = LocalRouteRefinement.Path(shape)
+                        return index.encounters(shape).compactMap { camera -> LocalDetourTarget? in
+                            guard let cut = index.exclusionPoints(shape, cameraIDs: [camera.id]).first else { return nil }
+                            return LocalDetourTarget(route: route, leg: leg, path: path, cameraID: camera.id, cut: cut)
+                        }
+                    }
+                }
+                let attemptsBefore = localRoutes.count
+                let tracesBefore = traced.count
+                for radius in [500.0, 250.0, 1_000.0, 2_000.0] {
+                    for target in targets where verified && traced.count < 18 {
+                        guard let window = target.path.window(leg: target.leg, crossing: target.cut, radius: radius) else { continue }
+                        let route = target.route
+                        var applied = requested
+                        applied.avoidTolls = requested.avoidTolls && !route.usesTolls
+                        applied.avoidDirt = requested.avoidDirt && !route.usesUnpaved
+                        var entry = window.start, exit = window.end
+                        entry.isSteering = true
+                        exit.isSteering = true
+                        let key = LocalDetourRequest(entry: entry, exit: exit, cut: target.cut,
+                                                     avoidTolls: applied.avoidTolls, avoidDirt: applied.avoidDirt)
+                        try Task.checkCancellation()
+                        if localRoutes[key] == nil {
+                            guard localRoutes.count < (round + 1) * 10 else { continue }
+                            do { localRoutes[key] = try await requestRoutes([entry, exit], applied, Exclusions(roads: [target.cut])) }
+                            catch is CancellationError { throw CancellationError() }
+                            catch { try Task.checkCancellation(); localRoutes[key] = [] }
+                        }
+                        // The same local road can improve several complete
+                        // routes that take different roads somewhere else.
+                        for detour in localRoutes[key] ?? [] where traced.count < 18 {
+                            guard !index.encounters(detour.shape).contains(where: { $0.id == target.cameraID }),
+                                  let joined = window.replacing(in: route.legs, with: detour.shape),
+                                  traced.insert(joined).inserted else { continue }
+                            do {
+                                let matched = try await matchTrace(joined, applied)
+                                guard PrivacyRouting.reachesAnchors(matched, points: points),
+                                      LocalRouteRefinement.matches(joined, matched.legs) else { continue }
+                                _ = try await record([matched])
+                            } catch is CancellationError { throw CancellationError() }
+                            catch { try Task.checkCancellation() }
+                        }
+                    }
+                }
+                if (attemptsBefore == localRoutes.count && tracesBefore == traced.count) || traced.count >= 18 || !verified { break }
+            }
+        }
         try Task.checkCancellation()
         let ranked = candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }.sorted { preferred($0, over: $1, options: requested) }
         guard !ranked.isEmpty else { throw lastError }
@@ -321,6 +378,37 @@ enum RouteFallbackPlanner {
         var route: DriveRoute
         var points: [DrivePoint]
         var originalIndices: [Int]
+    }
+
+    private struct LocalDetourTarget {
+        let route: DriveRoute
+        let leg: Int
+        let path: LocalRouteRefinement.Path
+        let cameraID: String
+        let cut: DrivePoint
+    }
+
+    private struct LocalDetourRequest: Hashable {
+        let entry: DrivePoint
+        let exit: DrivePoint
+        let cut: DrivePoint
+        let avoidTolls: Bool
+        let avoidDirt: Bool
+    }
+
+    private static func refinementSeeds(_ routes: [DriveRoute], options: DriveOptions) -> [DriveRoute] {
+        var seeds: [DriveRoute] = []
+        // Keep the useful tradeoffs at several prices, independent of the
+        // current slider setting, and improve each remaining encounter locally.
+        for price in [5, 1, 10, 30] {
+            var priceOptions = options
+            priceOptions.cameraPenaltyMinutes = price
+            if let best = routes.min(by: { preferred($0, over: $1, options: priceOptions) }),
+               best.cameraEncounters > 0, !seeds.contains(where: { $0.id == best.id }) {
+                seeds.append(best)
+            }
+        }
+        return seeds
     }
 
     private struct SteeringTarget {

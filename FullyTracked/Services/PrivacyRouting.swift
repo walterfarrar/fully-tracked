@@ -292,7 +292,7 @@ enum PrivacyRouting {
             // A normal break can turn around and drive back past the camera.
             let type = point.isSteering ? "break_through" : "break"
             var location: [String: Any] = ["lat": point.lat, "lon": point.lon, "type": type]
-            if point.isDragged || (index > 0 && index < points.count - 1) {
+            if point.isDragged || point.isSteering || (index > 0 && index < points.count - 1) {
                 location["search_cutoff"] = point.isDragged ? draggedRoadSearchDistance : anchorSnapDistance
                 location["radius"] = 0
                 location["node_snap_tolerance"] = 0
@@ -315,6 +315,27 @@ enum PrivacyRouting {
         return body
     }
 
+    static func tracePayload(legs: [[DrivePoint]], options: DriveOptions) throws -> [String: Any] {
+        var samples: [[String: Any]] = []
+        var previous: DrivePoint?
+        for leg in legs {
+            guard leg.count >= 2, let first = leg.first, leg.allSatisfy(\.valid),
+                  previous.map({ LocalRouteRefinement.distance($0, first) <= 5 }) ?? true
+            else { throw RoutingFailure("Could not reconnect the detour to the trip.") }
+            for (index, point) in leg.enumerated() {
+                let boundary = index == 0 || index == leg.count - 1
+                // The previous leg already records the shared stop.
+                if index == 0 && previous != nil { continue }
+                if previous == point, !boundary { continue }
+                samples.append(["lat": point.lat, "lon": point.lon, "type": boundary ? "break" : "via"])
+                previous = point
+            }
+        }
+        return ["shape": samples, "shape_match": "map_snap", "costing": "auto", "units": "miles", "language": "en-US",
+                "trace_options": ["search_radius": 12, "gps_accuracy": 3, "interpolation_distance": 12],
+                "costing_options": ["auto": ["exclude_tolls": options.avoidTolls, "exclude_unpaved": options.avoidDirt]]]
+    }
+
     static func plan(points: [DrivePoint], options: DriveOptions) async throws -> (routes: [DriveRoute], cameras: [MappedCamera], source: String) {
         // Validate a downloaded region before performing any data download.
         let (region, _) = try OfflineRoadFiles.active()
@@ -327,6 +348,13 @@ enum PrivacyRouting {
             let body = try payload(points: points, options: applied, cameras: blocked.cameras, roadPoints: blocked.roads, roadCosts: blocked.roadCosts)
             let data = try await OnDeviceRouter.shared.route(payload: body, points: points)
             return try decodeRoutes(data, options: options)
+        }, matchTrace: { legs, applied in
+            let body = try tracePayload(legs: legs, options: applied)
+            let response = try await OnDeviceRouter.shared.route(payload: body, points: legs.flatMap { $0 }, matchingTrace: true)
+            guard let route = try decodeRoutes(response, options: options).first else {
+                throw RoutingFailure("Could not reconnect the detour to the trip.")
+            }
+            return route
         })
     }
 

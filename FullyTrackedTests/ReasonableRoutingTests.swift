@@ -2,6 +2,47 @@ import XCTest
 @testable import FullyTracked
 
 final class ReasonableRoutingTests: XCTestCase {
+    func testLocalDetourKeepsAnExistingBypassAndRejectsAnExpensiveSecondDetour() async throws {
+        let start = DrivePoint(lat: 41, lon: -87), end = DrivePoint(lat: 41, lon: -86.94)
+        let earlierBypass = DrivePoint(lat: 41.004, lon: -86.951)
+        let original = [start, DrivePoint(lat: 41, lon: -86.957), earlierBypass, end]
+        let mapped = [-86.99, -86.973, -86.951].enumerated().map { i, lon in
+            MappedCamera(id: "passage-\(i)", point: DrivePoint(lat: 41, lon: lon), brand: "Test", operatorName: "")
+        }
+        let index = try RouteCameraIndex(cameras: mapped)
+        XCTAssertEqual(index.encounters(original).map(\.id), [mapped[0].id, mapped[1].id])
+        let options = DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: 5)
+        let result = try await RouteFallbackPlanner.search(points: [start, end], requested: options, loadCameras: { _ in
+            CameraLoad(points: mapped, source: "Test")
+        }, requestRoutes: { stops, _, exclusions in
+            if stops == [start, end], exclusions.isEmpty { return [self.route(original, minutes: 31)] }
+            guard stops.count == 2, stops.allSatisfy(\.isSteering), let cut = exclusions.roads.first else { return [] }
+            let via = DrivePoint(lat: 41.003, lon: cut.lon)
+            return [self.route([stops[0], via, stops[1]], minutes: 2)]
+        }, matchTrace: { legs, _ in
+            let joined = try XCTUnwrap(legs.first)
+            XCTAssertTrue(joined.contains(earlierBypass), "Improving one passage must keep the existing bypass.")
+            let remaining = index.encounters(joined).map(\.id)
+            let minutes: Double = remaining.isEmpty ? 39 : remaining.contains(mapped[0].id) ? 32.3 : 38
+            return self.route(joined, minutes: minutes)
+        })
+        let best = try XCTUnwrap(result.routes.first)
+        XCTAssertEqual(best.cameraEncounters, 1)
+        XCTAssertEqual(best.seconds, 32.3 * 60, accuracy: 0.001)
+        XCTAssertTrue(best.shape.contains(earlierBypass))
+        XCTAssertEqual(index.encounters(best.shape).map(\.id), [mapped[0].id])
+    }
+
+    func testWholeTripTraceRejectsMissingRoadOrStop() {
+        let a = DrivePoint(lat: 41, lon: -87), b = DrivePoint(lat: 41, lon: -86.99)
+        let c = DrivePoint(lat: 41, lon: -86.98), bypass = DrivePoint(lat: 41.002, lon: -86.985)
+        let planned = [[a, b], [b, bypass, c]]
+        XCTAssertTrue(LocalRouteRefinement.matches(planned, planned))
+        XCTAssertFalse(LocalRouteRefinement.matches(planned, [[a, b], [b, c]]))
+        XCTAssertFalse(LocalRouteRefinement.matches(planned, [[a, b, bypass, c]]))
+        XCTAssertFalse(LocalRouteRefinement.matches(planned, [[b], [b, bypass, c]]))
+    }
+
     private let points = [DrivePoint(lat: 41, lon: -87), DrivePoint(lat: 41, lon: -86.98)]
     private var cameras: [MappedCamera] {
         [-86.995, -86.985].enumerated().map { index, lon in
