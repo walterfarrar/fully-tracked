@@ -13,7 +13,7 @@ actor OnDeviceRouter {
         engine = nil; loadedVersion = nil
     }
 
-    func route(payload: [String: Any], points: [DrivePoint]) throws -> Data {
+    func route(payload: [String: Any], points: [DrivePoint], matchingTrace: Bool = false) throws -> Data {
         try Task.checkCancellation()
         let (region, archive) = try OfflineRoadFiles.active()
         guard points.allSatisfy(region.contains) else {
@@ -31,7 +31,9 @@ actor OnDeviceRouter {
         let input = try JSONSerialization.data(withJSONObject: payload)
         guard let request = String(data: input, encoding: .utf8), let engine else { throw RoutingFailure("The on-device router could not start.") }
         let response: String
-        do { response = try engine.route(rawRequest: request) }
+        do {
+            response = try matchingTrace ? engine.traceRoute(rawRequest: request) : engine.route(rawRequest: request)
+        }
         catch {
             if points.count > 2 || points.contains(where: \.isDragged) { throw RoutingFailure(PrivacyRouting.anchorFailure) }
             throw RoutingFailure("No route found in the downloaded road map with these avoidance settings. Move a route point or select a larger region.")
