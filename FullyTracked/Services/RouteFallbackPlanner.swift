@@ -5,10 +5,17 @@ import Foundation
 /// when its search allowed cameras, tolls, or unpaved roads.
 enum RouteFallbackPlanner {
     typealias CameraLookup = (CameraBounds) async throws -> CameraLoad
+    struct RoadCost {
+        var start: DrivePoint
+        var end: DrivePoint
+        var factor: Double
+    }
+
     struct Exclusions {
         var cameras: [MappedCamera] = []
         var roads: [DrivePoint] = []
-        var isEmpty: Bool { cameras.isEmpty && roads.isEmpty }
+        var roadCosts: [RoadCost] = []
+        var isEmpty: Bool { cameras.isEmpty && roads.isEmpty && roadCosts.isEmpty }
     }
     typealias RouteRequest = ([DrivePoint], DriveOptions, Exclusions) async throws -> [DriveRoute]
     typealias DirectionLookup = ([MappedCamera]) async throws -> [MappedCamera]
@@ -141,6 +148,46 @@ enum RouteFallbackPlanner {
                 let added = crossings.filter { camera in !blocked.contains { $0.id == camera.id } }
                 guard !added.isEmpty else { break }
                 blocked += added
+            }
+        }
+        // Put the camera cost into the road search so the engine can find
+        // detours that its ordinary alternatives never return. Valhalla
+        // accepts section cost multipliers, not fixed charges per camera ID.
+        // Search a range of multipliers and score every resulting path by
+        // the user's exact price, once per distinct camera.
+        if requested.usesReasonableAvoidance, seekCameraDetours, verified {
+            var spans: [RouteCameraIndex.RoadSpan: Double] = [:]
+            var explored = Set<UUID>()
+            for _ in 0..<3 {
+                let seeds = discoverySeeds(candidates.map { assess($0, requested: requested, index: index, cameraVerified: verified) }, options: requested)
+                guard let seed = seeds.first, verified else { break }
+                let previous = spans
+                for route in seeds where explored.insert(route.id).inserted {
+                    spans.merge(index.costSpans(route.shape), uniquingKeysWith: min)
+                }
+                guard !spans.isEmpty, spans != previous else { break }
+                var applied = requested
+                applied.avoidTolls = requested.avoidTolls && !seed.usesTolls
+                applied.avoidDirt = requested.avoidDirt && !seed.usesUnpaved
+                let sortedSpans = spans.keys.sorted {
+                    ($0.cameraID, $0.start.lat, $0.start.lon, $0.end.lat, $0.end.lon)
+                        < ($1.cameraID, $1.start.lat, $1.start.lon, $1.end.lat, $1.end.lon)
+                }
+                for seconds in [60.0, 300.0, 900.0, 2_400.0] {
+                    try Task.checkCancellation()
+                    // Use 35 mph to estimate travel time on these short spans.
+                    // Several prices cover differences in local road speeds.
+                    let costs = sortedSpans.map { span in
+                        RoadCost(start: span.start, end: span.end,
+                                 factor: 1 + seconds * 15.65 / max(4, spans[span, default: 4]))
+                    }
+                    do {
+                        let routes = try await requestRoutes(points, applied, Exclusions(roadCosts: costs))
+                            .filter { PrivacyRouting.reachesAnchors($0, points: points) }
+                        _ = try await record(routes)
+                    } catch is CancellationError { throw CancellationError() }
+                    catch { try Task.checkCancellation() }
+                }
             }
         }
         // A finite camera price needs mixed routes too: avoiding one expensive

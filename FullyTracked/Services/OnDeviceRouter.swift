@@ -72,6 +72,12 @@ actor OnDeviceRouter {
 /// Bin the camera buffers once, then test nearby buffers against every route
 /// segment. Dense camera maps do not require a camera × shape-point scan.
 struct RouteCameraIndex {
+    struct RoadSpan: Hashable {
+        var cameraID: String
+        var start: DrivePoint
+        var end: DrivePoint
+    }
+
     private struct Cell: Hashable { var row: Int; var column: Int }
     private let cameras: [MappedCamera]
     private var buffers: [CameraBounds] = []
@@ -111,6 +117,37 @@ struct RouteCameraIndex {
             }
         }
         return result
+    }
+
+    /// Distribute each camera's search cost over the road it covers. Every
+    /// returned route is still scored by distinct camera ID and its actual ETA.
+    func costSpans(_ shape: [DrivePoint]) -> [RoadSpan: Double] {
+        var spans = Set<RoadSpan>()
+        var metersPerCamera: [String: Double] = [:]
+        for (a, b) in zip(shape, shape.dropFirst()) {
+            let segmentMeters = hypot((b.lon - a.lon) * cos((a.lat + b.lat) * .pi / 360), b.lat - a.lat) * 111_320
+            guard segmentMeters >= 2 else { continue }
+            let cells = Self.cells(south: min(a.lat, b.lat), west: min(a.lon, b.lon),
+                                   north: max(a.lat, b.lat), east: max(a.lon, b.lon))
+            for index in Set(cells.flatMap { buckets[$0] ?? [] }) where buffers[index].intersects(a, b) {
+                guard let crossing = zones[index].crossingRange(a, b) else { continue }
+                let length = (crossing.upperBound - crossing.lowerBound) * segmentMeters
+                guard length >= 2 else { continue }
+                let span = RoadSpan(cameraID: cameras[index].id,
+                                    start: Self.tracePoint(a, b, fraction: crossing.lowerBound),
+                                    end: Self.tracePoint(a, b, fraction: crossing.upperBound))
+                if spans.insert(span).inserted { metersPerCamera[span.cameraID, default: 0] += length }
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: spans.map { ($0, metersPerCamera[$0.cameraID, default: 0]) })
+    }
+
+    private static func tracePoint(_ a: DrivePoint, _ b: DrivePoint, fraction: Double) -> DrivePoint {
+        let point = CameraAvoidanceZone.interpolate(a, b, at: fraction)
+        // Match the road geometry's precision so overlapping routes can share
+        // the same trace when their surrounding shape points differ.
+        return DrivePoint(lat: (point.lat * 1_000_000).rounded() / 1_000_000,
+                          lon: (point.lon * 1_000_000).rounded() / 1_000_000)
     }
 
     private static func cells(south: Double, west: Double, north: Double, east: Double) -> [Cell] {

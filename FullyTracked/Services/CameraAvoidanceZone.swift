@@ -47,6 +47,11 @@ struct CameraAvoidanceZone {
     /// A point on the actual road segment inside the camera footprint, for
     /// targeted edge exclusions when excluding whole areas overblocks roads.
     func crossingPoint(_ start: DrivePoint, _ end: DrivePoint) -> DrivePoint? {
+        guard let intersection = crossingRange(start, end) else { return nil }
+        return Self.interpolate(start, end, at: (intersection.lowerBound + intersection.upperBound) / 2)
+    }
+
+    func crossingRange(_ start: DrivePoint, _ end: DrivePoint) -> ClosedRange<Double>? {
         let a = XY(x: (start.lon - origin.lon) * longitudeScale, y: (start.lat - origin.lat) * 111_320)
         let b = XY(x: (end.lon - origin.lon) * longitudeScale, y: (end.lat - origin.lat) * 111_320)
         for polygon in polygons {
@@ -66,10 +71,14 @@ struct CameraAvoidanceZone {
                 if low > high + 1e-10 { break }
             }
             if low <= high + 1e-10 {
-                let t = max(0, min(1, (low + high) / 2))
-                return DrivePoint(lat: start.lat + t * (end.lat - start.lat), lon: start.lon + t * (end.lon - start.lon))
+                let start = max(0, min(1, low))
+                return start...max(start, min(1, high))
             }
         }
         return nil
+    }
+
+    static func interpolate(_ start: DrivePoint, _ end: DrivePoint, at fraction: Double) -> DrivePoint {
+        DrivePoint(lat: start.lat + fraction * (end.lat - start.lat), lon: start.lon + fraction * (end.lon - start.lon))
     }
 }

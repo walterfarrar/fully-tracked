@@ -163,7 +163,8 @@ final class ReasonableRoutingTests: XCTestCase {
                 requested: DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: price), loadCameras: { _ in
                     CameraLoad(points: self.cameras, source: "Test")
                 }, requestRoutes: { received, applied, exclusions in
-                    let payload = try PrivacyRouting.payload(points: received, options: applied, cameras: exclusions.cameras, roadPoints: exclusions.roads)
+                    let payload = try PrivacyRouting.payload(points: received, options: applied, cameras: exclusions.cameras,
+                                                             roadPoints: exclusions.roads, roadCosts: exclusions.roadCosts)
                     queries.insert(try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]).base64EncodedString())
                     if !exclusions.isEmpty { throw RoutingFailure("No further detour") }
                     return alternatives
@@ -184,6 +185,36 @@ final class ReasonableRoutingTests: XCTestCase {
             requested: DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: 5), index: index, cameraVerified: true)
         XCTAssertEqual(assessed.cameraEncounters, 2)
         XCTAssertEqual(assessed.cameraAdjustedSeconds, 30 * 60, "Two cameras must add ten minutes, even where their zones overlap")
+    }
+
+    func testRouteEngineCanFindLowerScoreWithCameraCostsBeforeFinalRanking() async throws {
+        let mapped = [-86.997, -86.994, -86.988, -86.984].enumerated().map { index, lon in
+            MappedCamera(id: "cost-\(index)", point: DrivePoint(lat: 41, lon: lon), brand: "Test", operatorName: "")
+        }
+        let direct = route(points, minutes: 30)
+        let mixed = route(partialShape, minutes: 31)
+        let clear = route(clearShape, minutes: 47)
+        let index = try RouteCameraIndex(cameras: mapped)
+        XCTAssertEqual(index.encounters(mixed.shape).count, 2)
+
+        for (price, expectedCameras, expectedMinutes) in [(5, 2, 41), (10, 0, 47)] {
+            let options = DriveOptions(reasonableCameraAvoidance: true, cameraPenaltyMinutes: price)
+            let result = try await RouteFallbackPlanner.search(points: points, requested: options, loadCameras: { _ in
+                CameraLoad(points: mapped, source: "Test")
+            }, requestRoutes: { points, applied, exclusions in
+                guard points == self.points, exclusions.roads.isEmpty, exclusions.cameras.isEmpty else { return [] }
+                if exclusions.roadCosts.isEmpty { return [direct] }
+                let payload = try PrivacyRouting.payload(points: points, options: applied, cameras: [], roadCosts: exclusions.roadCosts)
+                let costs = try XCTUnwrap(payload["linear_cost_factors"] as? [[String: Any]])
+                XCTAssertEqual(costs.count, 4)
+                XCTAssertTrue(exclusions.roadCosts.allSatisfy { $0.factor > 1 })
+                return [mixed, clear]
+            })
+            let best = try XCTUnwrap(result.routes.first)
+            XCTAssertEqual(best.cameraEncounters, expectedCameras)
+            XCTAssertEqual(best.cameraAdjustedSeconds, Double(expectedMinutes * 60))
+            XCTAssertEqual(best.seconds, expectedCameras == 0 ? clear.seconds : mixed.seconds)
+        }
     }
 
     func testShortBypassIsTriedForCameraBeforeLastEncounter() async throws {
