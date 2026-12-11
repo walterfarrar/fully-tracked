@@ -288,6 +288,27 @@ final class DriveNavigation: ObservableObject {
         status = "GPS signal is weak. Waiting for an accurate location."
     }
 
+    /// Follow bends and upcoming turns for camera warnings, using only the next
+    /// portion of the route while GPS still matches it.
+    func cameraLookAhead(meters: Double) -> [DrivePoint] {
+        guard let route, !arrived, !rerouting, offRouteCount == 0, meters > 0 else { return [] }
+        var path: [DrivePoint] = []
+        let end = progress + meters
+        for i in 0..<max(0, route.shape.count - 1) {
+            let startDistance = distances[i], endDistance = distances[i + 1]
+            guard endDistance > progress, endDistance > startDistance else { continue }
+            if startDistance >= end { break }
+            if path.isEmpty {
+                let fraction = max(0, (progress - startDistance) / (endDistance - startDistance))
+                path.append(CameraAvoidanceZone.interpolate(route.shape[i], route.shape[i + 1], at: fraction))
+            }
+            let fraction = min(1, (end - startDistance) / (endDistance - startDistance))
+            path.append(CameraAvoidanceZone.interpolate(route.shape[i], route.shape[i + 1], at: fraction))
+            if endDistance >= end { break }
+        }
+        return path
+    }
+
     private func usable(_ fix: LocationFix, now: Date) -> Bool {
         fix.isRecordable(now: now) && fix.accuracy <= 35 && now.timeIntervalSince(fix.timestamp) >= -2
             && now.timeIntervalSince(fix.timestamp) <= 10
@@ -314,16 +335,17 @@ final class DriveNavigation: ObservableObject {
         guard !pending.isEmpty else { return }
         rerouting = true; status = "Recalculating with your avoidance settings…"; lastReroute = now
         voice.stop()
-        let token = generation, options = options
+        let token = generation, options = options, strategy = route?.cameraStrategy
         rerouteTask = Task {
             do {
                 let points = [point] + pending
                 let result = try await planner(points, options)
                 try Task.checkCancellation()
                 guard token == generation else { return }
-                guard let best = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: points) }) else {
+                guard var best = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: points) }) else {
                     throw RoutingFailure("Could not recalculate a route through the remaining stops.")
                 }
+                best.cameraStrategy = strategy
                 install(best, points: points); rerouting = false
                 status = best.isFallback ? best.fallbackSummary : "Route recalculated."
             } catch {
@@ -340,20 +362,18 @@ private final class DriveVoice: NSObject, AVSpeechSynthesizerDelegate {
     override init() { super.init(); synthesizer.delegate = self }
     func say(_ text: String) {
         guard !synthesizer.isSpeaking else { return }
-        let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
-        try? audio.setActive(true)
+        try? DriveAudioSession.acquire("directions")
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         synthesizer.speak(utterance)
     }
     func stop() {
         synthesizer.stopSpeaking(at: .immediate)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        DriveAudioSession.release("directions")
     }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            if !self.synthesizer.isSpeaking { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+            if !self.synthesizer.isSpeaking { DriveAudioSession.release("directions") }
         }
     }
 }

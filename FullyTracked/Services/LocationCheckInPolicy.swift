@@ -50,3 +50,18 @@ enum LocationCheckInPolicy {
         return cell != previousCell || now.timeIntervalSince(lastSavedAt) >= sameCellSaveInterval
     }
 }
+
+/// The ring measures time since a real saved check-in, including the same-cell
+/// hourly hold. Reaching full means due; it does not claim a GPS save occurred.
+struct CheckInTimerState {
+    let progress: Double
+    let remaining: TimeInterval
+
+    init(lastSavedAt: Date?, intervalMinutes: Int, sameCell: Bool, now: Date) {
+        let interval = TimeInterval(max(1, intervalMinutes) * 60)
+        let duration = sameCell ? max(interval, LocationCheckInPolicy.sameCellSaveInterval) : interval
+        let elapsed = lastSavedAt.map { max(0, now.timeIntervalSince($0)) } ?? duration
+        progress = min(1, elapsed / duration)
+        remaining = max(0, duration - elapsed)
+    }
+}

@@ -27,6 +27,7 @@ enum RouteFallbackPlanner {
             $0.nonzeroBitCount == $1.nonzeroBitCount ? $0 > $1 : $0.nonzeroBitCount > $1.nonzeroBitCount
         }.map { mask in
             var options = requested
+            options.distanceCosting = requested.usesDistanceCosting
             options.avoidCameras = mask & 4 != 0
             options.avoidTolls = mask & 2 != 0
             options.avoidDirt = mask & 1 != 0
@@ -40,7 +41,7 @@ enum RouteFallbackPlanner {
         route.cameraEncounters = requested.avoidCameras ? index.encounters(route.shape).count : 0
         route.cameraCoverageUnknown = requested.avoidCameras && !cameraVerified
         route.usesReasonableAvoidance = requested.usesReasonableAvoidance
-        route.cameraPenaltySeconds = requested.usesReasonableAvoidance ? requested.cameraPenaltySeconds : 0
+        route.cameraPenaltyMiles = requested.usesReasonableAvoidance ? DriveOptions.boundedCameraPenalty(requested.cameraPenaltyMiles) : 0
         if route.cameraCoverageUnknown { route.fallbackWarnings.append("camera avoidance unverified (camera data unavailable)") }
         else if requested.avoidCameras, !requested.usesReasonableAvoidance, route.cameraEncounters > 0 {
             route.fallbackWarnings.append("passes \(route.cameraEncounters) mapped camera zone\(route.cameraEncounters == 1 ? "" : "s")")
@@ -52,7 +53,10 @@ enum RouteFallbackPlanner {
     }
 
     static func score(_ route: DriveRoute, options: DriveOptions) -> Double {
-        route.seconds + (options.usesReasonableAvoidance ? Double(route.cameraEncounters) * options.cameraPenaltySeconds : 0)
+        if options.usesReasonableAvoidance {
+            return route.miles + Double(route.cameraEncounters) * DriveOptions.boundedCameraPenalty(options.cameraPenaltyMiles)
+        }
+        return route.seconds
     }
 
     static func preferred(_ a: DriveRoute, over b: DriveRoute, options: DriveOptions = DriveOptions()) -> Bool {
@@ -66,13 +70,14 @@ enum RouteFallbackPlanner {
                 if aScore != bScore { return aScore < bScore }
                 if a.cameraEncounters != b.cameraEncounters { return a.cameraEncounters < b.cameraEncounters }
             }
-            if a.seconds != b.seconds { return a.seconds < b.seconds }
-            return a.miles < b.miles
+            if a.miles != b.miles { return a.miles < b.miles }
+            return a.seconds < b.seconds
         }
         let aCameras = a.cameraCoverageUnknown ? Int.max : a.cameraEncounters
         let bCameras = b.cameraCoverageUnknown ? Int.max : b.cameraEncounters
         if aCameras != bCameras { return aCameras < bCameras }
         if a.fallbackWarnings.count != b.fallbackWarnings.count { return a.fallbackWarnings.count < b.fallbackWarnings.count }
+        if options.usesDistanceCosting, a.miles != b.miles { return a.miles < b.miles }
         if a.seconds != b.seconds { return a.seconds < b.seconds }
         return a.miles < b.miles
     }
@@ -85,11 +90,12 @@ enum RouteFallbackPlanner {
         var index = try RouteCameraIndex(cameras: [])
         var verified = !requested.avoidCameras
         var directions: [String: [Double]] = [:]
-        let seekCameraDetours = requested.avoidCameras && (!requested.usesReasonableAvoidance || requested.cameraPenaltySeconds > 0)
+        let seekCameraDetours = requested.avoidCameras && (!requested.usesReasonableAvoidance || DriveOptions.boundedCameraPenalty(requested.cameraPenaltyMiles) > 0)
         // A positive price changes the final choice, not which road paths are
         // discovered. Otherwise a cheap useful bypass may only appear after
         // increasing the price used to select the next search seed.
         var discoveryOptions = requested
+        discoveryOptions.distanceCosting = requested.usesDistanceCosting
         discoveryOptions.reasonableCameraAvoidance = false
         if requested.avoidCameras {
             do { load = try await loadCameras(box); index = try RouteCameraIndex(cameras: load.points); verified = true }
@@ -127,7 +133,10 @@ enum RouteFallbackPlanner {
             }
             for route in routes {
                 if let existing = candidates.firstIndex(where: { $0.shape == route.shape && $0.usesTolls == route.usesTolls && $0.usesUnpaved == route.usesUnpaved }) {
-                    if route.seconds < candidates[existing].seconds { candidates[existing] = route }
+                    let old = candidates[existing]
+                    if (requested.usesReasonableAvoidance && route.miles < old.miles)
+                        || (route.miles == old.miles && route.seconds < old.seconds)
+                        || (!requested.usesReasonableAvoidance && route.seconds < old.seconds) { candidates[existing] = route }
                 } else { candidates.append(route) }
             }
             return routes.map { assess($0, requested: requested, index: index, cameraVerified: verified) }
@@ -175,13 +184,13 @@ enum RouteFallbackPlanner {
                     ($0.cameraID, $0.start.lat, $0.start.lon, $0.end.lat, $0.end.lon)
                         < ($1.cameraID, $1.start.lat, $1.start.lon, $1.end.lat, $1.end.lon)
                 }
-                for seconds in [60.0, 300.0, 900.0, 2_400.0] {
+                for miles in [0.25, 1.0, 5.0, 20.0] {
                     try Task.checkCancellation()
-                    // Use 35 mph to estimate travel time on these short spans.
-                    // Several prices cover differences in local road speeds.
+                    // Add a fixed distance per camera spread across its mapped
+                    // road span. No speed assumption enters this cost.
                     let costs = sortedSpans.map { span in
                         RoadCost(start: span.start, end: span.end,
-                                 factor: 1 + seconds * 15.65 / max(4, spans[span, default: 4]))
+                                 factor: 1 + miles * PrivacyRouting.metersPerMile / max(4, spans[span, default: 4]))
                     }
                     do {
                         let routes = try await requestRoutes(points, applied, Exclusions(roadCosts: costs))
@@ -400,9 +409,9 @@ enum RouteFallbackPlanner {
         var seeds: [DriveRoute] = []
         // Keep the useful tradeoffs at several prices, independent of the
         // current slider setting, and improve each remaining encounter locally.
-        for price in [5, 1, 10, 30] {
+        for price in [1.0, 0.5, 5.0, 20.0] {
             var priceOptions = options
-            priceOptions.cameraPenaltyMinutes = price
+            priceOptions.cameraPenaltyMiles = price
             if let best = routes.min(by: { preferred($0, over: $1, options: priceOptions) }),
                best.cameraEncounters > 0, !seeds.contains(where: { $0.id == best.id }) {
                 seeds.append(best)
@@ -433,8 +442,8 @@ enum RouteFallbackPlanner {
         (options.avoidTolls && route.usesTolls ? 1 : 0) + (options.avoidDirt && route.usesUnpaved ? 1 : 0)
     }
 
-    /// Keep fast, low-exposure, and useful partial-exposure paths in play.
-    /// This ordering deliberately never reads the per-camera time price.
+    /// Keep short, low-exposure, and useful partial-exposure paths in play.
+    /// This ordering deliberately never reads the per-camera distance price.
     private static func discoverySeeds(_ routes: [DriveRoute], options: DriveOptions) -> [DriveRoute] {
         guard options.usesReasonableAvoidance else {
             return Array(routes.sorted { preferred($0, over: $1, options: options) }.prefix(2))
@@ -442,13 +451,14 @@ enum RouteFallbackPlanner {
         guard let minimumViolations = routes.map({ roadViolations($0, options: options) }).min() else { return [] }
         let eligible = routes.filter { roadViolations($0, options: options) == minimumViolations }
         var neutral = options
+        neutral.distanceCosting = true
         neutral.reasonableCameraAvoidance = false
         let byExposure = eligible.sorted { preferred($0, over: $1, options: neutral) }
-        let byTime = eligible.sorted {
-            $0.seconds == $1.seconds ? preferred($0, over: $1, options: neutral) : $0.seconds < $1.seconds
+        let byDistance = eligible.sorted {
+            $0.miles == $1.miles ? preferred($0, over: $1, options: neutral) : $0.miles < $1.miles
         }
         var result: [DriveRoute] = []
-        let choices = [byTime.first, byExposure.first, byExposure.first { $0.cameraEncounters > 0 }].compactMap { $0 }
+        let choices = [byDistance.first, byExposure.first, byExposure.first { $0.cameraEncounters > 0 }].compactMap { $0 }
         for route in choices + byExposure where !result.contains(where: { $0.shape == route.shape && $0.usesTolls == route.usesTolls && $0.usesUnpaved == route.usesUnpaved }) {
             result.append(route)
             if result.count == 3 { break }

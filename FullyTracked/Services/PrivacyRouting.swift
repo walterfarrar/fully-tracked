@@ -93,19 +93,19 @@ struct DriveRoute: Identifiable {
     var cameraEncounters = 0
     var cameraCoverageUnknown = false
     var usesReasonableAvoidance = false
-    var cameraPenaltySeconds = 0.0
+    var cameraPenaltyMiles = 0.0
     var fallbackWarnings: [String] = []
     var maneuvers: [DriveManeuver] = []
     var roads: [DriveRoadSpan] = []
+    var cameraStrategy: DriveCameraStrategy?
     var isFallback: Bool { !fallbackWarnings.isEmpty }
     var fallbackSummary: String { "Best available route: " + fallbackWarnings.joined(separator: "; ") + "." }
-    var cameraAdjustedSeconds: Double { seconds + Double(cameraEncounters) * cameraPenaltySeconds }
+    var cameraAdjustedMiles: Double { miles + Double(cameraEncounters) * cameraPenaltyMiles }
     var cameraTradeoffSummary: String {
         if cameraCoverageUnknown { return "Camera penalty cannot be verified: camera data unavailable." }
-        let penalty = Int((Double(cameraEncounters) * cameraPenaltySeconds / 60).rounded())
-        let drive = Int((seconds / 60).rounded())
-        let score = Int((cameraAdjustedSeconds / 60).rounded())
-        return "\(cameraEncounters) mapped camera\(cameraEncounters == 1 ? "" : "s") · \(score) min score (\(drive) min driving + \(penalty) min camera penalty)."
+        let penalty = Double(cameraEncounters) * cameraPenaltyMiles
+        return "\(cameraEncounters) mapped camera\(cameraEncounters == 1 ? "" : "s") · "
+            + String(format: "%.1f mi score (%.1f mi driving + %.1f mi camera penalty).", cameraAdjustedMiles, miles, penalty)
     }
 }
 
@@ -114,9 +114,31 @@ struct DriveOptions: Equatable {
     var avoidTolls = true
     var avoidDirt = true
     var reasonableCameraAvoidance = false
-    var cameraPenaltyMinutes = 5
+    var cameraPenaltyMiles = 1.0
+    // Internal fallback searches retain the distance objective even when a
+    // particular query permits camera roads to discover mixed-exposure routes.
+    var distanceCosting = false
     var usesReasonableAvoidance: Bool { avoidCameras && reasonableCameraAvoidance }
-    var cameraPenaltySeconds: Double { Double(max(0, min(60, cameraPenaltyMinutes))) * 60 }
+    var usesDistanceCosting: Bool { usesReasonableAvoidance || distanceCosting }
+    static func boundedCameraPenalty(_ miles: Double) -> Double { miles.isFinite ? max(0, min(20, miles)) : 1 }
+}
+
+enum DriveCameraStrategy: String, CaseIterable, Identifiable {
+    case minimum, reasonable, unrestricted
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .minimum: "Fewest cameras"
+        case .reasonable: "Be reasonable"
+        case .unrestricted: "Ignore cameras"
+        }
+    }
+    func options(from base: DriveOptions) -> DriveOptions {
+        var value = base
+        value.avoidCameras = self != .unrestricted
+        value.reasonableCameraAvoidance = self == .reasonable
+        return value
+    }
 }
 
 struct CameraBounds: Equatable {
@@ -308,6 +330,13 @@ enum PrivacyRouting {
                                    "costing": "auto", "units": "miles", "language": "en-US", "alternates": points.count == 2 ? 2 : 0,
                                    "costing_options": ["auto": ["exclude_tolls": options.avoidTolls, "exclude_unpaved": options.avoidDirt]],
                                    "exclude_polygons": rings]
+        if options.usesDistanceCosting {
+            var costing: [String: Any] = ["exclude_tolls": options.avoidTolls, "exclude_unpaved": options.avoidDirt]
+            // use_distance keeps linear camera costs active; shortest ignores
+            // those factors in the pinned local engine.
+            costing["use_distance"] = 1.0
+            body["costing_options"] = ["auto": costing]
+        }
         if options.avoidCameras, !roadCosts.isEmpty {
             body["linear_cost_factors"] = roadCosts.map { feature -> [String: Any] in
                 ["type": "Feature", "properties": ["factor": feature.factor],
@@ -461,6 +490,8 @@ final class PrivacyMapModel: ObservableObject {
     @Published private(set) var cameraAimCones: [CameraAimCone] = []
     @Published private(set) var cameraAimStatus = "Cones show approximate mapped aim. Actual visibility varies."
     @Published var radiusMiles = 5
+    @Published var monitorCameras = false
+    @Published private(set) var routeChoiceErrors: [DriveCameraStrategy: String] = [:]
     var points: [DrivePoint] = []
     private var cameraTask: Task<Void, Never>?
     private var cameraLoading = false
@@ -476,26 +507,34 @@ final class PrivacyMapModel: ObservableObject {
     private var cameraAimRegion: MKCoordinateRegion?
     private var nearbyKey = ""
     private var nearbyAt = Date.distantPast
+    private var nearbyRetryAfter = Date.distantPast
     private var nearbyCenter: DrivePoint?
     private var nearbyCameras: [MappedCamera] = []
     private var nearbyRadius = 0
     private var nearbySource = "OpenStreetMap / Overpass"
     private let planRoute: ([DrivePoint], DriveOptions) async throws -> RoutePlan
+    private let loadCameras: (CameraBounds, Bool) async throws -> CameraLoad
     private let recentPlaces: RouteRecentPlaces
     private let preferences: UserDefaults
+    private var compareCameraModes = false
+    private var preferredCameraStrategy = DriveCameraStrategy.minimum
     static let reasonableKey = "route.reasonableCameraAvoidance.v1"
-    static let penaltyKey = "route.cameraPenaltyMinutes.v1"
+    static let penaltyKey = "route.cameraPenaltyMiles.v1"
     var activeRoute: DriveRoute? { routes.indices.contains(selected) ? routes[selected] : nil }
+    var activeOptions: DriveOptions { activeRoute?.cameraStrategy?.options(from: options) ?? options }
 
-    init(recentPlaces: RouteRecentPlaces? = nil, preferences: UserDefaults = .standard, planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
+    init(recentPlaces: RouteRecentPlaces? = nil, preferences: UserDefaults = .standard,
+         loadCameras: @escaping (CameraBounds, Bool) async throws -> CameraLoad = { try await PrivacyRouting.cameras(in: $0, refresh: $1) },
+         planRoute: @escaping ([DrivePoint], DriveOptions) async throws -> RoutePlan = { points, options in
         try await PrivacyRouting.plan(points: points, options: options)
     }) {
         self.planRoute = planRoute
+        self.loadCameras = loadCameras
         self.recentPlaces = recentPlaces ?? .shared
         self.preferences = preferences
         options.reasonableCameraAvoidance = preferences.bool(forKey: Self.reasonableKey)
         if preferences.object(forKey: Self.penaltyKey) != nil {
-            options.cameraPenaltyMinutes = max(0, min(60, preferences.integer(forKey: Self.penaltyKey)))
+            options.cameraPenaltyMiles = DriveOptions.boundedCameraPenalty(preferences.double(forKey: Self.penaltyKey))
         }
     }
 
@@ -517,11 +556,11 @@ final class PrivacyMapModel: ObservableObject {
 
     func editOptions(_ value: DriveOptions) {
         var value = value
-        value.cameraPenaltyMinutes = max(0, min(60, value.cameraPenaltyMinutes))
+        value.cameraPenaltyMiles = DriveOptions.boundedCameraPenalty(value.cameraPenaltyMiles)
         guard value != options else { return }
         options = value
         preferences.set(value.reasonableCameraAvoidance, forKey: Self.reasonableKey)
-        preferences.set(value.cameraPenaltyMinutes, forKey: Self.penaltyKey)
+        preferences.set(value.cameraPenaltyMiles, forKey: Self.penaltyKey)
         invalidate()
     }
 
@@ -543,7 +582,7 @@ final class PrivacyMapModel: ObservableObject {
 
     func updateCameraAim(in region: MKCoordinateRegion, refresh: Bool = false) {
         cameraAimRegion = region
-        guard showCameras, showCameraAim else {
+        guard (showCameras && showCameraAim) || monitorCameras else {
             cameraAimTask?.cancel(); cameraAimCones = []; cameraAimKey = ""
             return
         }
@@ -567,6 +606,8 @@ final class PrivacyMapModel: ObservableObject {
                 let bounds = try CameraBounds(points: corners, padding: 0)
                 let aims = try await CameraAimTiles.shared.load(bounds: bounds, refresh: refresh)
                 try Task.checkCancellation()
+                cameras = CameraAimTiles.applying(aims: aims, to: cameras)
+                nearbyCameras = CameraAimTiles.applying(aims: aims, to: nearbyCameras)
                 cameraAimCones = aims.flatMap(CameraAimCone.make)
                 cameraAimStatus = "Cones show approximate mapped aim. Actual visibility varies."
             } catch {
@@ -577,21 +618,26 @@ final class PrivacyMapModel: ObservableObject {
         }
     }
 
-    func nearby(_ point: DrivePoint?, force: Bool = false) {
+    func nearby(_ point: DrivePoint?, force: Bool = false, now: Date = Date()) {
         if force, let cameraAimRegion { updateCameraAim(in: cameraAimRegion, refresh: true) }
-        guard showCameras else { cameraTask?.cancel(); cameras = []; cameraStatus = "Cameras hidden"; return }
+        guard showCameras || monitorCameras else {
+            cameraTask?.cancel(); cameraToken = UUID(); cameraLoading = false
+            cameras = []; cameraStatus = "Cameras hidden"; return
+        }
         guard let point else { cameraStatus = "Allow location to find nearby cameras."; return }
         guard force || !cameraLoading else { return }
+        guard force || now >= nearbyRetryAfter else { return }
         let key = "\((point.lat * 1000).rounded()),\((point.lon * 1000).rounded()),\(radiusMiles)"
-        let radius = Double(radiusMiles) * PrivacyRouting.metersPerMile
+        let requestedRadius = radiusMiles
+        let radius = Double(requestedRadius) * PrivacyRouting.metersPerMile
         let origin = CLLocation(latitude: point.lat, longitude: point.lon)
-        if !force, let nearbyCenter, nearbyRadius == radiusMiles, Date().timeIntervalSince(nearbyAt) < 600,
+        if !force, let nearbyCenter, nearbyRadius == radiusMiles, now.timeIntervalSince(nearbyAt) < 600,
            origin.distance(from: CLLocation(latitude: nearbyCenter.lat, longitude: nearbyCenter.lon)) < radius * 0.2 {
             cameras = nearbyCameras.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
             cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(nearbySource)"
             return
         }
-        guard force || key != nearbyKey || Date().timeIntervalSince(nearbyAt) >= 600 else { return }
+        guard force || key != nearbyKey || now.timeIntervalSince(nearbyAt) >= 600 else { return }
         nearbyKey = key
         cameraTask?.cancel()
         cameraLoading = true
@@ -600,26 +646,30 @@ final class PrivacyMapModel: ObservableObject {
             defer { if cameraToken == token { cameraLoading = false } }
             cameraStatus = "Loading mapped cameras…"
             do {
-                let result = try await PrivacyRouting.cameras(in: CameraBounds(points: [point], padding: radius * 1.25), refresh: force)
+                let result = try await loadCameras(CameraBounds(points: [point], padding: radius * 1.25), force)
                 try Task.checkCancellation()
-                nearbyCameras = result.points; nearbyCenter = point; nearbyRadius = radiusMiles; nearbyAt = Date(); nearbySource = result.source
+                nearbyCameras = result.points; nearbyCenter = point; nearbyRadius = requestedRadius; nearbyAt = now; nearbySource = result.source
+                nearbyRetryAfter = .distantPast
                 cameras = result.points.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
                 cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(result.source)"
+                if let cameraAimRegion { updateCameraAim(in: cameraAimRegion, refresh: true) }
             } catch {
                 guard !Task.isCancelled else { return }
-                nearbyKey = ""; cameras = []; cameraStatus = error.localizedDescription
+                nearbyKey = ""; nearbyRetryAfter = now.addingTimeInterval(30)
+                cameraStatus = error.localizedDescription + (cameras.isEmpty ? "" : " Using previously loaded cameras.")
             }
         }
     }
 
     func invalidate(clearPoints: Bool = false) {
         endRouteDrag()
-        routeTask?.cancel(); routes = []; busy = false
+        routeTask?.cancel(); routes = []; routeChoiceErrors = [:]; busy = false
         if clearPoints { points = [] }
         routeStatus = "Route changed. Tap Find route to calculate."
     }
 
-    func find(current: DrivePoint?) {
+    func find(current: DrivePoint?, compareCameraModes: Bool = false) {
+        self.compareCameraModes = compareCameraModes
         preserveRouteViewport = false
         let previousStart = points.first, previousEnd = points.last
         let viaPoints = Array(points.dropFirst().dropLast())
@@ -640,11 +690,12 @@ final class PrivacyMapModel: ObservableObject {
         }
     }
 
-    func reverse(current: DrivePoint?) {
+    func reverse(current: DrivePoint?, compareCameraModes: Bool? = nil) {
+        if let compareCameraModes { self.compareCameraModes = compareCameraModes }
         preserveRouteViewport = false
         (from, to) = (to, from)
         (fromPlace, toPlace) = (toPlace, fromPlace)
-        guard points.count >= 2 else { find(current: current); return }
+        guard points.count >= 2 else { find(current: current, compareCameraModes: self.compareCameraModes); return }
         points.reverse(); updatePointLabels(); recalculate()
     }
 
@@ -687,7 +738,7 @@ final class PrivacyMapModel: ObservableObject {
     func previewHandle(leg: Int?, pointIndex: Int?, to coordinate: CLLocationCoordinate2D) {
         let point = DrivePoint(lat: coordinate.latitude, lon: coordinate.longitude, isDragged: true)
         guard isDraggingRoute, let edited = editedPoints(leg: leg, pointIndex: pointIndex, point: point) else { return }
-        pendingPreview = DragPreview(points: edited, options: options)
+        pendingPreview = DragPreview(points: edited, options: activeOptions)
         guard previewTask == nil else { return }
         let token = previewToken
         previewTask = Task {
@@ -724,6 +775,7 @@ final class PrivacyMapModel: ObservableObject {
     func selectRoute(_ index: Int) {
         guard routes.indices.contains(index) else { return }
         preserveRouteViewport = false; selected = index
+        if let strategy = activeRoute?.cameraStrategy { preferredCameraStrategy = strategy }
         if let snapped = PrivacyRouting.snappedPoints(for: routes[index], requested: points), snapped != points {
             points = snapped; updatePointLabels()
         }
@@ -735,7 +787,7 @@ final class PrivacyMapModel: ObservableObject {
         if route.usesReasonableAvoidance {
             routeStatus = (route.isFallback ? route.fallbackSummary + " " : "") + "Be reasonable: " + route.cameraTradeoffSummary
         } else if route.isFallback { routeStatus = route.fallbackSummary }
-        else { routeStatus = options.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
+        else { routeStatus = activeOptions.avoidCameras ? "Avoids mapped camera zones (80 m, direction-aware). Drag + handles on the map to change the route." : "Camera avoidance is off. Drag + handles to change the route." }
     }
 
     private func updatePointLabels() {
@@ -758,6 +810,10 @@ final class PrivacyMapModel: ObservableObject {
     private func calculate() async throws {
         routeStatus = "Finding routes with your avoidance settings…"
         let requestedPoints = points
+        if compareCameraModes {
+            try await calculateDriveChoices(points: requestedPoints)
+            return
+        }
         let result = try await planRoute(requestedPoints, options)
         try Task.checkCancellation()
         let matching = result.routes.filter { PrivacyRouting.reachesAnchors($0, points: requestedPoints) }
@@ -769,6 +825,44 @@ final class PrivacyMapModel: ObservableObject {
         routes = matching; selected = 0; busy = false
         if let route = activeRoute, let snapped = PrivacyRouting.snappedPoints(for: route, requested: requestedPoints), snapped != points {
             points = snapped; updatePointLabels()
+        }
+        updateRouteStatus()
+    }
+
+    private func calculateDriveChoices(points requested: [DrivePoint]) async throws {
+        let base = options
+        var choices: [DriveRoute] = []
+        var errors: [DriveCameraStrategy: String] = [:]
+        var loaded: [String: MappedCamera] = [:]
+        // The local engine is serial. Each policy gets its own search and keeps
+        // the same road preferences, anchors, and camera penalty setting.
+        for strategy in DriveCameraStrategy.allCases {
+            routeStatus = "Finding route: \(strategy.title)…"
+            do {
+                let result = try await planRoute(requested, strategy.options(from: base))
+                try Task.checkCancellation()
+                guard var best = result.routes.first(where: { PrivacyRouting.reachesAnchors($0, points: requested) }) else {
+                    throw RoutingFailure(PrivacyRouting.anchorFailure)
+                }
+                best.cameraStrategy = strategy
+                choices.append(best)
+                for camera in result.cameras { loaded[camera.id] = camera }
+            } catch {
+                try Task.checkCancellation()
+                errors[strategy] = error.localizedDescription
+            }
+        }
+        try Task.checkCancellation()
+        routeChoiceErrors = errors
+        guard !choices.isEmpty else { throw RoutingFailure(errors[.minimum] ?? "No route is available with the downloaded roads.") }
+        if showCameras || monitorCameras {
+            cameras = Array(loaded.values)
+        }
+        routes = choices
+        selected = choices.firstIndex { $0.cameraStrategy == preferredCameraStrategy } ?? 0
+        busy = false
+        if let route = activeRoute, let snapped = PrivacyRouting.snappedPoints(for: route, requested: requested) {
+            points = snapped
         }
         updateRouteStatus()
     }

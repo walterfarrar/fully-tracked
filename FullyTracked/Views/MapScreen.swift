@@ -33,7 +33,11 @@ private struct LiveCheckInMap: View {
     @State private var clearError = ""
     @StateObject private var privacy = PrivacyMapModel()
     @State private var showRoutes = false
+    @State private var showSettings = false
     @StateObject private var guidance = DriveNavigation()
+    @StateObject private var cameraAlerts = DriveCameraAlerts()
+    @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
+    @State private var driveHeading = 0.0
     @ObservedObject private var speedProfile = DriveSpeedProfile.shared
 
     private var currentDrivePoint: DrivePoint? {
@@ -56,6 +60,7 @@ private struct LiveCheckInMap: View {
 
     var body: some View {
         mapLayout
+            .toolbarVisibility(navigation.driveMode ? .hidden : .visible, for: .tabBar)
             .confirmationDialog(
                 clearTitle,
                 isPresented: Binding(
@@ -72,18 +77,33 @@ private struct LiveCheckInMap: View {
                 Text("These check-ins are removed from the journal.")
             }
             .sheet(isPresented: $showRoutes, onDismiss: fitActiveRoute) {
-                PrivacyRoutePanel(model: privacy, current: currentDrivePoint, go: startNavigation)
+                PrivacyRoutePanel(model: privacy, current: currentDrivePoint, go: startNavigation, focusDestination: true)
+            }
+            .sheet(isPresented: $showSettings) {
+                MapSettingsView(model: privacy, guidance: guidance,
+                    driveMode: Binding(get: { navigation.driveMode }, set: { navigation.driveMode = $0 }), current: currentDrivePoint)
             }
             .onChange(of: privacy.activeRoute?.id) { _, _ in
                 if guidance.active { stopNavigation() }
                 if !privacy.preserveRouteViewport { fitActiveRoute() }
             }
             .onAppear(perform: appeared)
-            .onDisappear { guidance.stop(); tracker.setMapVisible(false) }
+            .onDisappear {
+                guidance.stop(); cameraAlerts.stop(); privacy.monitorCameras = false
+                navigation.driveMode = false; tracker.setMapVisible(false)
+            }
+            .onChange(of: navigation.driveMode) { _, enabled in
+                privacy.monitorCameras = enabled
+                if enabled { follow = true; privacy.nearby(currentDrivePoint); followLatestLocation() }
+                else { cameraAlerts.stop(); stopNavigation(); follow = true; followLatestLocation() }
+                updateDrivingLocation()
+            }
+            .onChange(of: cameraSounds) { _, enabled in if !enabled { cameraAlerts.mute() } }
             .onChange(of: scenePhase) { _, phase in
                 tracker.setMapVisible(phase == .active && navigation.screen == .map)
-                tracker.setNavigationActive(phase == .active && navigation.screen == .map && guidance.active && !guidance.arrived)
-                if phase != .active { guidance.suspend() }
+                updateDrivingLocation()
+                if phase != .active { guidance.suspend(); cameraAlerts.suspend() }
+                if phase == .active, navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if phase == .active, navigation.screen == .map, follow {
                     followLatestLocation()
                     tracker.refreshMapLocation()
@@ -92,8 +112,9 @@ private struct LiveCheckInMap: View {
             .onChange(of: liveLocation.fix?.timestamp) { _, _ in
                 if guidance.active, scenePhase == .active, let fix = liveLocation.fix {
                     guidance.update(fix)
-                    if guidance.arrived { tracker.setNavigationActive(false) }
+                    if guidance.arrived { updateDrivingLocation() }
                 }
+                updateDriveCameraAlerts()
                 if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if follow, navigation.screen == .map { followLatestLocation() }
             }
@@ -101,9 +122,21 @@ private struct LiveCheckInMap: View {
             .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { now in
                 if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
             }
+            .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+                guard scenePhase == .active, navigation.screen == .map else { return }
+                privacy.nearby(currentDrivePoint)
+                if let latestRegion { privacy.updateCameraAim(in: latestRegion) }
+            }
+            .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
     }
 
+    @ViewBuilder
     private var mapLayout: some View {
+        if navigation.driveMode { driveLayout }
+        else { standardLayout }
+    }
+
+    private var standardLayout: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             if checkInCount == 0 && !guidance.active {
@@ -117,18 +150,7 @@ private struct LiveCheckInMap: View {
                 Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
                     .font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
-            CheckInMapCanvas(
-                camera: $camera,
-                latestRegion: $latestRegion,
-                follow: $follow,
-                cells: cells,
-                privacy: privacy,
-                navigationRoute: guidance.route,
-                accessibilityLabel: mapAccessLabel
-            ) { cell in
-                clearError = ""
-                cellToClear = cell
-            }
+            mapCanvas
             routeSummary
             if privacy.showCameras && privacy.showCameraAim {
                 Text(privacy.cameraAimStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
@@ -142,12 +164,124 @@ private struct LiveCheckInMap: View {
         .background(Theme.background)
     }
 
+    private var mapCanvas: some View {
+        CheckInMapCanvas(camera: $camera, latestRegion: $latestRegion, follow: $follow,
+            cells: cells, privacy: privacy, navigationRoute: guidance.route,
+            driveMode: navigation.driveMode, accessibilityLabel: mapAccessLabel) { cell in
+                clearError = ""; cellToClear = cell
+            }
+    }
+
+    private var driveLayout: some View {
+        ZStack {
+            mapCanvas.ignoresSafeArea()
+            VStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 10) {
+                    checkInRing
+                    Spacer()
+                    Button { navigation.driveMode = false } label: {
+                        Label("Exit drive", systemImage: "xmark")
+                            .font(Theme.font(14, weight: .medium)).padding(14)
+                            .background(Theme.surface, in: Capsule())
+                    }
+                    settingsButton
+                }
+                if guidance.active { navigationBanner }
+                Spacer(minLength: 20)
+                if !cameraAlerts.message.isEmpty {
+                    Label(cameraAlerts.message, systemImage: "camera.fill")
+                        .font(Theme.font(16, weight: .medium))
+                        .padding(14).frame(maxWidth: .infinity)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                HStack {
+                    Spacer()
+                    Button { follow = true; followLatestLocation(); tracker.refreshMapLocation() } label: {
+                        Label("Recenter", systemImage: "location.fill")
+                            .font(Theme.font(15, weight: .medium)).padding(14)
+                            .background(Theme.surface, in: Capsule())
+                    }
+                }
+                driveDestinationBar
+            }
+            .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
+            .foregroundStyle(Theme.ink)
+        }
+    }
+
+    private var driveDestinationBar: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { showRoutes = true } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                    Text(privacy.to.isEmpty ? "Where to?" : privacy.to).lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.up")
+                }
+                .font(Theme.font(18, weight: .medium))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Search destinations and navigation")
+            if guidance.active {
+                routeSummary
+                HStack {
+                    Text(guidance.route?.cameraStrategy?.title ?? "Navigating")
+                    Spacer()
+                    Button("End navigation", action: stopNavigation).frame(minHeight: 44)
+                }.font(Theme.font(14))
+            } else if privacy.activeRoute != nil { routeSummary }
+            Text(privacy.cameraStatus).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(2)
+        }
+        .padding(16)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private var checkInRing: some View {
+        let saved = entries.max { $0.savedAt < $1.savedAt }
+        let sameCell: Bool = {
+            guard let fix = liveLocation.fix, let lat = saved?.latitude, let lon = saved?.longitude else { return true }
+            return LocationGridCell(latitude: lat, longitude: lon) == LocationGridCell(latitude: fix.latitude, longitude: fix.longitude)
+        }()
+        return TimelineView(.periodic(from: .now, by: 1)) { timeline in
+            let timer = CheckInTimerState(lastSavedAt: saved?.savedAt, intervalMinutes: tracker.intervalMinutes,
+                sameCell: sameCell, now: timeline.date)
+            Button { tracker.checkInNow() } label: {
+                ZStack {
+                    Circle().stroke(Theme.line, lineWidth: 5)
+                    Circle().trim(from: 0, to: timer.progress)
+                        .stroke(Theme.accent, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    VStack(spacing: 2) {
+                        if tracker.checkingIn { ProgressView().tint(Theme.ink) }
+                        else { Text(timer.remaining == 0 ? "Due" : "\(Int(ceil(timer.remaining / 60)))m").font(Theme.font(17, weight: .medium)) }
+                        Text("CHECK IN").font(Theme.font(8, weight: .medium))
+                    }
+                }
+                .frame(width: 66, height: 66).padding(8)
+                .background(Theme.surface, in: Circle())
+            }
+            .disabled(tracker.checkingIn)
+            .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.remaining == 0 ? "Next check-in due" : "Next check-in in \(Int(ceil(timer.remaining / 60))) minutes"). Tap to check in now.")
+        }
+    }
+
+    private var settingsButton: some View {
+        Button { showSettings = true } label: {
+            Image(systemName: "gearshape.fill").font(.system(size: 20))
+                .frame(width: 48, height: 48).background(Theme.surface, in: Circle())
+        }
+        .accessibilityLabel("Map settings")
+    }
+
     private var header: some View {
         HStack(alignment: .lastTextBaseline) {
             Text("Map")
                 .font(Theme.font(28, weight: .medium))
                 .foregroundStyle(Theme.ink)
             Spacer()
+            settingsButton
             Text(countLabel)
                 .font(Theme.font(12))
                 .tracking(1)
@@ -172,7 +306,7 @@ private struct LiveCheckInMap: View {
                 }
                 .disabled(tracker.checkingIn)
                 .opacity(tracker.checkingIn ? 0.45 : 1)
-                CapsuleButton(title: "Drive", filled: false) { showRoutes = true }
+                CapsuleButton(title: "Drive", filled: false) { navigation.driveMode = true }
             }
         }
     }
@@ -252,8 +386,10 @@ private struct LiveCheckInMap: View {
     }
 
     private func appeared() {
+        privacy.monitorCameras = navigation.driveMode
         privacy.nearby(currentDrivePoint)
         tracker.setMapVisible(true)
+        updateDrivingLocation()
         applyFocusIfNeeded()
         if follow {
             followLatestLocation()
@@ -305,9 +441,12 @@ private struct LiveCheckInMap: View {
     }
 
     private func followLatestLocation() {
-        if guidance.active, let fix = liveLocation.fix {
-            camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
-                distance: min(1800, max(650, 650 + (fix.speed ?? 0) * 25)), heading: guidance.heading, pitch: 55))
+        if navigation.driveMode || guidance.active, let fix = liveLocation.fix,
+           DrivePoint(lat: fix.latitude, lon: fix.longitude).valid {
+            withAnimation(.linear(duration: 0.8)) {
+                camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
+                    distance: min(1800, max(650, 650 + (fix.speed ?? 0) * 25)), heading: guidance.active && !guidance.arrived ? guidance.heading : driveHeading, pitch: 55))
+            }
             return
         }
         let fallback: MapCameraPosition
@@ -344,17 +483,34 @@ private struct LiveCheckInMap: View {
 
     private func startNavigation() {
         guard let route = privacy.activeRoute else { return }
-        guard guidance.start(route: route, points: privacy.points, options: privacy.options, fix: liveLocation.fix) else {
+        guard guidance.start(route: route, points: privacy.points, options: privacy.activeOptions, fix: liveLocation.fix) else {
             privacy.routeStatus = guidance.status
             tracker.refreshMapLocation(); return
         }
-        showRoutes = false; follow = true
-        tracker.setNavigationActive(!guidance.arrived)
+        showRoutes = false; navigation.driveMode = true; follow = true
+        updateDrivingLocation()
         followLatestLocation()
     }
 
     private func stopNavigation() {
-        guidance.stop(); tracker.setNavigationActive(false); fitActiveRoute()
+        guidance.stop(); updateDrivingLocation()
+        if navigation.driveMode { follow = true; followLatestLocation() }
+        else { fitActiveRoute() }
+    }
+
+    private func updateDrivingLocation() {
+        tracker.setNavigationActive(scenePhase == .active && navigation.screen == .map
+            && (navigation.driveMode || (guidance.active && !guidance.arrived)))
+    }
+
+    private func updateDriveCameraAlerts() {
+        guard navigation.driveMode, navigation.screen == .map, scenePhase == .active, let fix = liveLocation.fix else { return }
+        if let course = fix.course, course.isFinite, course >= 0, course < 360, (fix.speed ?? 0) >= 2 {
+            let change = (course - driveHeading + 540).truncatingRemainder(dividingBy: 360) - 180
+            driveHeading = (driveHeading + change * 0.6 + 360).truncatingRemainder(dividingBy: 360)
+        }
+        cameraAlerts.update(fix, cameras: privacy.cameras,
+            pathAhead: guidance.cameraLookAhead(meters: DriveCameraEncounterDetector.warningDistance(speed: fix.speed)), soundEnabled: cameraSounds)
     }
 
     private func applyFocusIfNeeded() {

@@ -79,6 +79,21 @@ final class LocationCheckInPolicyTests: XCTestCase {
         ))
     }
 
+    func testDriveRingRespectsHourlyHoldAndResetsOnlyForSavedCheckIns() {
+        let same = CheckInTimerState(lastSavedAt: start, intervalMinutes: 30, sameCell: true, now: start.addingTimeInterval(1800))
+        XCTAssertEqual(same.progress, 0.5)
+        XCTAssertEqual(same.remaining, 1800)
+        let moving = CheckInTimerState(lastSavedAt: start, intervalMinutes: 30, sameCell: false, now: start.addingTimeInterval(1800))
+        XCTAssertEqual(moving.progress, 1)
+        XCTAssertEqual(moving.remaining, 0)
+        let reset = CheckInTimerState(lastSavedAt: start.addingTimeInterval(1800), intervalMinutes: 30, sameCell: false, now: start.addingTimeInterval(1800))
+        XCTAssertEqual(reset.progress, 0)
+        XCTAssertEqual(reset.remaining, 1800)
+        let first = CheckInTimerState(lastSavedAt: nil, intervalMinutes: 30, sameCell: true, now: start)
+        XCTAssertEqual(first.progress, 1)
+        XCTAssertEqual(first.remaining, 0)
+    }
+
     @MainActor
     func testMapDrawsOccupiedQuartersOfEachSaveCell() {
         XCTAssertEqual(HeatCell.degrees * 2, LocationGridCell.degrees, accuracy: 1e-12)

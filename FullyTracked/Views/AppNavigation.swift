@@ -57,6 +57,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Equatable {
 @Observable
 final class AppNavigation {
     var screen: Screen = .home
+    var driveMode = false
     var mapFocus: MapFocus?
 
     struct MapFocus: Equatable {

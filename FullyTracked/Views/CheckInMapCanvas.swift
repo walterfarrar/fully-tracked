@@ -11,6 +11,7 @@ struct CheckInMapCanvas: View {
     var cells: [HeatCell]
     @ObservedObject var privacy: PrivacyMapModel
     var navigationRoute: DriveRoute? = nil
+    var driveMode = false
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
     @State private var latestCamera: MapCamera?
@@ -19,7 +20,7 @@ struct CheckInMapCanvas: View {
         MapReader { proxy in
             mapCanvas(proxy: proxy)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: driveMode ? 0 : 12, style: .continuous))
         .background(Theme.surface)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .frame(minHeight: 280)
@@ -44,7 +45,7 @@ struct CheckInMapCanvas: View {
                 }
         }
         .coordinateSpace(name: "privacyRouteMap")
-        .mapStyle(.standard)
+        .mapStyle(.standard(elevation: .realistic))
         .onMapCameraChange(frequency: .continuous) {
             latestRegion = $0.region
             latestCamera = $0.camera
@@ -68,7 +69,7 @@ struct CheckInMapCanvas: View {
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
-        guard navigationRoute == nil, !privacy.isDraggingRoute,
+        guard !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
               let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
               let cell = cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)

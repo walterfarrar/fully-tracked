@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import FullyTracked
 
@@ -117,7 +118,7 @@ final class DriveNavigationTests: XCTestCase {
 
     func testOffRouteRecalculationRetainsAllUnvisitedStopsAndAvoidanceOptions() async throws {
         let now = Date(), original = route()
-        var options = DriveOptions(); options.cameraPenaltyMinutes = 12
+        var options = DriveOptions(); options.cameraPenaltyMiles = 12
         var requested: [DrivePoint] = []
         var received: DriveOptions?
         let recalculated = expectation(description: "Recalculated through remaining stops")
@@ -156,6 +157,47 @@ final class DriveNavigationTests: XCTestCase {
         navigation.checkSignal(now: now.addingTimeInterval(20))
         XCTAssertNil(navigation.speed)
         XCTAssertTrue(navigation.status.contains("GPS"))
+        navigation.stop()
+    }
+
+    func testEachDrivePolicySurvivesAutomaticRerouting() async {
+        let now = Date()
+        for strategy in DriveCameraStrategy.allCases {
+            var original = route()
+            original.cameraStrategy = strategy
+            var base = DriveOptions(); base.cameraPenaltyMiles = 13; base.avoidTolls = false
+            let options = strategy.options(from: base)
+            let replaced = expectation(description: "Rerouted \(strategy.title)")
+            var received: DriveOptions?
+            let navigation = DriveNavigation(profile: profile, planner: { points, request in
+                received = request
+                let replacement = DriveRoute(shape: points, legs: [points], instructions: [], miles: 1, seconds: 100, roadWarning: false)
+                return ([replacement], [], "Test")
+            })
+            navigation.voiceEnabled = false
+            navigation.start(route: original, points: [point(0), point(1000)], options: options, fix: fix(0, at: now), now: now)
+            let observation = navigation.$route.compactMap { $0 }.filter { $0.id != original.id }.prefix(1).sink { _ in replaced.fulfill() }
+            for second in [1.0, 4.0, 7.0] {
+                let date = now.addingTimeInterval(second)
+                navigation.update(fix(100, at: date, north: 150), now: date)
+            }
+            await fulfillment(of: [replaced], timeout: 2)
+            XCTAssertEqual(received, options)
+            XCTAssertEqual(navigation.route?.cameraStrategy, strategy)
+            navigation.stop(); observation.cancel()
+        }
+    }
+
+    func testCameraLookAheadClipsThePathAndDisablesItOffRoute() {
+        let now = Date()
+        let navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        navigation.start(route: route(), points: [point(0), point(1000)], options: DriveOptions(), fix: fix(100, at: now), now: now)
+        let path = navigation.cameraLookAhead(meters: 200)
+        XCTAssertEqual(path.first?.lon ?? 0, point(100).lon, accuracy: 0.000001)
+        XCTAssertEqual(path.last?.lon ?? 0, point(300).lon, accuracy: 0.000001)
+        navigation.update(fix(100, at: now.addingTimeInterval(1), north: 150), now: now.addingTimeInterval(1))
+        XCTAssertTrue(navigation.cameraLookAhead(meters: 200).isEmpty)
         navigation.stop()
     }
 

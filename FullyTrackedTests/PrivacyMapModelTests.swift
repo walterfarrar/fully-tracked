@@ -4,6 +4,95 @@ import XCTest
 
 @MainActor
 final class PrivacyMapModelTests: XCTestCase {
+    func testThreeDriveChoicesPreserveRoadSettingsAndSelectTheirOwnCameraPolicy() async throws {
+        var calls: [DriveOptions] = []
+        let suite = "DriveChoices.\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let model = PrivacyMapModel(preferences: preferences, planRoute: { _, options in
+            calls.append(options)
+            return ([self.route()], [], "Test")
+        })
+        var base = model.options
+        base.cameraPenaltyMiles = 17; base.avoidTolls = false; base.avoidDirt = true
+        model.editOptions(base)
+        model.editFrom("41, -87"); model.editTo("41.01, -87.01")
+        let completed = expectation(description: "Three choices")
+        let observation = model.$routes.filter { $0.count == 3 }.sink { _ in completed.fulfill() }
+        model.find(current: nil, compareCameraModes: true)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(model.routes.compactMap(\.cameraStrategy), DriveCameraStrategy.allCases)
+        XCTAssertEqual(calls, DriveCameraStrategy.allCases.map { $0.options(from: base) })
+        for index in 0..<3 {
+            model.selectRoute(index)
+            XCTAssertEqual(model.activeOptions, calls[index], "Navigation and automatic rerouting must use the selected camera policy")
+        }
+        XCTAssertFalse(model.busy)
+        observation.cancel()
+    }
+
+    func testFailedPolicyDoesNotHideUsableDriveChoices() async {
+        let model = PrivacyMapModel(planRoute: { _, options in
+            if options.usesReasonableAvoidance { throw RoutingFailure("Test policy unavailable") }
+            return ([self.route()], [], "Test")
+        })
+        model.editFrom("41, -87"); model.editTo("41.01, -87.01")
+        let completed = expectation(description: "Usable choices retained")
+        let observation = model.$routes.filter { $0.count == 2 }.sink { _ in completed.fulfill() }
+        model.find(current: nil, compareCameraModes: true)
+        await fulfillment(of: [completed], timeout: 2)
+        XCTAssertEqual(model.routes.compactMap(\.cameraStrategy), [.minimum, .unrestricted])
+        XCTAssertEqual(model.routeChoiceErrors[.reasonable], "Test policy unavailable")
+        observation.cancel()
+    }
+
+    func testStationaryDriveRefreshesCamerasAndHiddenMarkersStillAllowMonitoring() async {
+        let point = DrivePoint(lat: 41, lon: -87), now = Date()
+        let first = MappedCamera(id: "one", point: point, brand: "Flock", operatorName: "")
+        var calls = 0
+        let loaded = expectation(description: "Automatic camera refresh")
+        loaded.expectedFulfillmentCount = 2
+        let model = PrivacyMapModel(loadCameras: { _, _ in
+            calls += 1
+            loaded.fulfill()
+            return CameraLoad(points: calls == 1 ? [first] : [])
+        })
+        model.showCameras = false; model.monitorCameras = true
+        let firstLoaded = expectation(description: "First cameras installed")
+        let observation = model.$cameras.filter { !$0.isEmpty }.prefix(1).sink { _ in firstLoaded.fulfill() }
+        model.nearby(point, now: now)
+        await fulfillment(of: [firstLoaded], timeout: 2)
+        model.nearby(point, now: now.addingTimeInterval(30))
+        XCTAssertEqual(calls, 1, "Timer polling must reuse a fresh nearby index")
+        model.nearby(point, now: now.addingTimeInterval(601))
+        await fulfillment(of: [loaded], timeout: 2)
+        XCTAssertEqual(calls, 2, "A stationary map must refresh without another GPS movement")
+        observation.cancel()
+    }
+
+    func testFailedCameraRefreshRetainsExistingMarkersAndThrottlesRetries() async {
+        let point = DrivePoint(lat: 41, lon: -87), now = Date()
+        let camera = MappedCamera(id: "one", point: point, brand: "Flock", operatorName: "")
+        var calls = 0
+        let model = PrivacyMapModel(loadCameras: { _, _ in
+            calls += 1
+            if calls == 1 { return CameraLoad(points: [camera]) }
+            throw RoutingFailure("Offline")
+        })
+        let ready = expectation(description: "Initial cameras")
+        let observation = model.$cameras.filter { !$0.isEmpty }.prefix(1).sink { _ in ready.fulfill() }
+        model.nearby(point, now: now)
+        await fulfillment(of: [ready], timeout: 2)
+        let failed = expectation(description: "Refresh failed")
+        let status = model.$cameraStatus.filter { $0.contains("Offline") }.prefix(1).sink { _ in failed.fulfill() }
+        model.nearby(point, now: now.addingTimeInterval(601))
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(model.cameras.map(\.id), [camera.id])
+        model.nearby(point, now: now.addingTimeInterval(602))
+        XCTAssertEqual(calls, 2)
+        observation.cancel(); status.cancel()
+    }
+
     private func route() -> DriveRoute {
         let shape = [DrivePoint(lat: 41, lon: -87), DrivePoint(lat: 41.01, lon: -87.01)]
         return DriveRoute(shape: shape, legs: [shape], instructions: ["Continue."], miles: 1, seconds: 120, roadWarning: false)
