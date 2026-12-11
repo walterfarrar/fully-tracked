@@ -36,6 +36,7 @@ actor OnDeviceRouter {
             else { response = try matchingTrace ? engine.traceRoute(rawRequest: request) : engine.route(rawRequest: request) }
         }
         catch {
+            if attributes { throw RoutingFailure("Could not read the downloaded road details. \(error.localizedDescription)") }
             if points.count > 2 || points.contains(where: \.isDragged) { throw RoutingFailure(PrivacyRouting.anchorFailure) }
             throw RoutingFailure("No route found in the downloaded road map with these avoidance settings. Move a route point or select a larger region.")
         }

@@ -78,19 +78,19 @@ enum LocalRouteRefinement {
 
         // Reject partial matches and a matcher silently choosing other roads.
         // The samples are compared in order so loops and reversals also differ.
-        func matches(_ other: Path) -> Bool {
+        func matches(_ other: Path, tolerance: Double = 15, lengthTolerance: Double = 20) -> Bool {
             guard points.count > 1, other.points.count > 1, length > 0, other.length > 0,
-                  abs(length - other.length) <= 20,
-                  LocalRouteRefinement.distance(points[0], other.points[0]) <= 5,
-                  LocalRouteRefinement.distance(points[points.count - 1], other.points[other.points.count - 1]) <= 5
+                  abs(length - other.length) <= lengthTolerance,
+                  LocalRouteRefinement.distance(points[0], other.points[0]) <= min(5, tolerance),
+                  LocalRouteRefinement.distance(points[points.count - 1], other.points[other.points.count - 1]) <= min(5, tolerance)
             else { return false }
-            return follows(other) && other.follows(self)
+            return follows(other, tolerance: tolerance) && other.follows(self, tolerance: tolerance)
         }
 
-        private func follows(_ other: Path) -> Bool {
+        private func follows(_ other: Path, tolerance: Double) -> Bool {
             for (point, offset) in zip(points, distances) {
                 let matched = other.position(at: offset * other.length / length).point
-                if LocalRouteRefinement.distance(point, matched) > 15 { return false }
+                if LocalRouteRefinement.distance(point, matched) > tolerance { return false }
             }
             return true
         }

@@ -1,0 +1,73 @@
+{
+  "units": "miles",
+  "shape": "cekapAk~z{ALj@Pd@V`@ZX??",
+  "edges": [
+    {
+      "speed_limit": 31,
+      "id": 46271585848,
+      "internal_intersection": false,
+      "roundabout": true,
+      "unpaved": false,
+      "use": "road",
+      "end_shape_index": 3,
+      "begin_shape_index": 0,
+      "road_class": "primary"
+    },
+    {
+      "speed_limit": 31,
+      "id": 49023049272,
+      "internal_intersection": false,
+      "roundabout": true,
+      "unpaved": false,
+      "use": "road",
+      "end_shape_index": 5,
+      "begin_shape_index": 3,
+      "road_class": "primary"
+    }
+  ],
+  "matched_points": [
+    {
+      "lon": 1.521654,
+      "lat": 42.506338,
+      "type": "matched",
+      "edge_index": 0,
+      "distance_from_trace_point": 0.0
+    },
+    {
+      "lon": 1.521631,
+      "lat": 42.50633,
+      "type": "matched",
+      "edge_index": 0,
+      "distance_from_trace_point": 0.0
+    },
+    {
+      "lon": 1.521613,
+      "lat": 42.506322,
+      "type": "matched",
+      "edge_index": 0,
+      "distance_from_trace_point": 0.0
+    },
+    {
+      "lon": 1.521596,
+      "lat": 42.50631,
+      "type": "matched",
+      "edge_index": 0,
+      "distance_from_trace_point": 0.0
+    },
+    {
+      "lon": 1.521583,
+      "lat": 42.506296,
+      "type": "matched",
+      "edge_index": 1,
+      "distance_from_trace_point": 0.0
+    }
+  ],
+  "alternate_paths": [],
+  "_fixture": {
+    "engine": "pyvalhalla 3.9.3",
+    "graph": "Rallista/valhalla-mobile 0.6.6 public Andorra test graph",
+    "source": "https://github.com/Rallista/valhalla-mobile/blob/0.6.6/apple/Tests/ValhallaTests/TestData/valhalla_tiles.tar",
+    "attribution": "OpenStreetMap contributors, ODbL",
+    "note": "Actual trace_attributes response, not personal GPS data. The native integration test separately exercises the pinned iOS engine."
+  }
+}

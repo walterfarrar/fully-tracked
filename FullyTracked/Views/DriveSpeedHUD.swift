@@ -1,0 +1,52 @@
+import SwiftUI
+
+struct DriveSpeedHUD: View {
+    var speed: Double?
+    var limit: Double?
+
+    private var warning: DriveSpeedWarning { .level(speed: speed, limit: limit) }
+    private var speedColor: Color {
+        switch warning {
+        case .normal: .white
+        case .yellow: .yellow
+        case .orange: .orange
+        case .red: .red
+        }
+    }
+    private func label(_ value: Double?) -> String {
+        DriveSpeedWarning.milesPerHour(value).map { String(Int($0.rounded())) } ?? "—"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            tile(title: "YOUR\nSPEED", value: label(speed), background: speedColor)
+                .accessibilityLabel("Your speed: \(label(speed)) miles per hour. \(warningText)")
+            tile(title: "SPEED\nLIMIT", value: label(limit), background: .white)
+                .accessibilityLabel(limit == nil ? "Posted speed limit unavailable" : "Speed limit: \(label(limit)) miles per hour")
+        }
+    }
+
+    private func tile(title: String, value: String, background: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(title).font(.system(size: 9, weight: .bold)).multilineTextAlignment(.center)
+            Text(value).font(.system(size: 29, weight: .bold, design: .rounded)).monospacedDigit()
+                .minimumScaleFactor(0.6).lineLimit(1)
+            Text("MPH").font(.system(size: 8, weight: .semibold))
+        }
+        .foregroundStyle(.black)
+        .frame(width: 64, height: 80)
+        .background(background, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 5).stroke(.black, lineWidth: 2).padding(3))
+        .shadow(color: .black.opacity(0.2), radius: 3, y: 2)
+        .accessibilityElement(children: .ignore)
+    }
+
+    private var warningText: String {
+        switch warning {
+        case .normal: ""
+        case .yellow: "Over the speed limit."
+        case .orange: "More than five miles per hour over the limit."
+        case .red: "More than ten miles per hour over the limit."
+        }
+    }
+}

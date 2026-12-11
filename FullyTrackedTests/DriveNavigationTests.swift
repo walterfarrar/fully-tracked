@@ -215,6 +215,25 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertThrowsError(try DriveRoadMetadata.decode(data, expected: [point(0), point(500, north: 10), point(1000)]))
     }
 
+    func testVerifiedLiveLimitRepairsOnlyTheSameRouteEdgeAndUpdatesETA() throws {
+        let now = Date()
+        var original = route()
+        original.roads[0].limit = nil; original.roads[0].roadID = "same-edge"
+        profile.record(kind: .highway, speed: 12, limit: 10, seconds: 5)
+        let navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        navigation.start(route: original, points: [point(0), point(1000)], options: DriveOptions(), fix: fix(100, at: now), now: now)
+        var reading = DriveRoadReading(point: point(100), timestamp: now, id: "other-edge", kind: .highway, limit: 10, heading: 90)
+        navigation.acceptLiveRoadLimit(reading)
+        XCTAssertNil(navigation.limit, "A nearby road's sign must not be assigned to the planned road")
+        reading.id = "same-edge"
+        navigation.acceptLiveRoadLimit(reading)
+        XCTAssertEqual(navigation.limit, 10)
+        XCTAssertEqual(navigation.route?.roads[0].limit, 10)
+        XCTAssertEqual(navigation.remainingSeconds, 84, accuracy: 0.01, "900 m at the learned 12 m/s plus preserved router delay")
+        navigation.stop()
+    }
+
     func testManeuverDistancesContinueAcrossLegBoundaries() throws {
         let first = [point(0), point(500)], second = [point(500), point(1000)]
         let response: [String: Any] = ["trip": ["status": 0, "summary": ["length": 1, "time": 100], "legs": [

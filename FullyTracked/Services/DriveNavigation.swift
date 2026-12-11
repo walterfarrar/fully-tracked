@@ -34,6 +34,8 @@ struct DriveRoadSpan {
     var kind: DriveRoadKind
     var limit: Double? // m/s, nil for missing or unlimited
     var routerSpeed: Double // m/s
+    var roadID: String? = nil // directed graph edge, shared with live matching
+    var learnable = true
 }
 
 struct DriveManeuver {
@@ -166,6 +168,10 @@ final class DriveNavigation: ObservableObject {
     @Published private(set) var status = ""
     @Published var voiceEnabled = true { didSet { if !voiceEnabled { voice.stop() } } }
     var active: Bool { route != nil }
+    var currentRoad: DriveRoadSpan? {
+        guard active, !arrived, offRouteCount == 0, speed != nil else { return nil }
+        return route?.roads.first { progress >= $0.start && progress < $0.end }
+    }
     private let profile: DriveSpeedProfile
     private let voice = DriveVoice()
     private let planner: ([DrivePoint], DriveOptions) async throws -> PrivacyMapModel.RoutePlan
@@ -288,6 +294,18 @@ final class DriveNavigation: ObservableObject {
         status = "GPS signal is weak. Waiting for an accurate location."
     }
 
+    func acceptLiveRoadLimit(_ reading: DriveRoadReading) {
+        guard var route, !arrived, offRouteCount == 0, reading.timestamp == lastFixAt, let posted = reading.limit,
+              let index = route.roads.firstIndex(where: { progress >= $0.start && progress < $0.end }),
+              route.roads[index].roadID == reading.id, route.roads[index].kind == reading.kind,
+              route.roads[index].limit == nil else { return }
+        // Fill a missing route limit only for the very same directed edge.
+        // Do not spread a nearby road's sign across another road or the trip.
+        route.roads[index].limit = posted
+        self.route = route; limit = posted
+        remainingSeconds = profile.estimatedSeconds(for: route, after: progress)
+    }
+
     /// Follow bends and upcoming turns for camera warnings, using only the next
     /// portion of the route while GPS still matches it.
     func cameraLookAhead(meters: Double) -> [DrivePoint] {
@@ -317,6 +335,7 @@ final class DriveNavigation: ObservableObject {
     private func learn(_ fix: LocationFix, spanIndex: Int?, route: DriveRoute) {
         defer { previous = spanIndex.map { (fix, $0) } }
         guard !rerouting, let spanIndex, let previous, previous.span == spanIndex,
+              route.roads[spanIndex].learnable,
               let limit = route.roads[spanIndex].limit,
               let speed = fix.speed, let previousSpeed = previous.fix.speed,
               let accuracy = fix.speedAccuracy, let previousAccuracy = previous.fix.speedAccuracy,

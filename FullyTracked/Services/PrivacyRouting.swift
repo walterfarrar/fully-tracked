@@ -97,6 +97,7 @@ struct DriveRoute: Identifiable {
     var fallbackWarnings: [String] = []
     var maneuvers: [DriveManeuver] = []
     var roads: [DriveRoadSpan] = []
+    var roadMetadataStatus = ""
     var cameraStrategy: DriveCameraStrategy?
     var isFallback: Bool { !fallbackWarnings.isEmpty }
     var fallbackSummary: String { "Best available route: " + fallbackWarnings.joined(separator: "; ") + "." }
@@ -391,7 +392,9 @@ enum PrivacyRouting {
         // A metadata failure must not discard an otherwise usable route.
         for index in result.routes.indices {
             try Task.checkCancellation()
-            result.routes[index].roads = await DriveRoadMetadata.load(for: result.routes[index])
+            let metadata = await DriveRoadMetadata.load(for: result.routes[index])
+            result.routes[index].roads = metadata.spans
+            result.routes[index].roadMetadataStatus = metadata.status
         }
         return result
     }

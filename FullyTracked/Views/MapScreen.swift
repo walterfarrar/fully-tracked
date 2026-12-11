@@ -35,6 +35,7 @@ private struct LiveCheckInMap: View {
     @State private var showRoutes = false
     @State private var showSettings = false
     @StateObject private var guidance = DriveNavigation()
+    @StateObject private var roadMonitor = DriveRoadMonitor()
     @StateObject private var cameraAlerts = DriveCameraAlerts()
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
     @State private var driveHeading = 0.0
@@ -80,7 +81,7 @@ private struct LiveCheckInMap: View {
                 PrivacyRoutePanel(model: privacy, current: currentDrivePoint, go: startNavigation, focusDestination: true)
             }
             .sheet(isPresented: $showSettings) {
-                MapSettingsView(model: privacy, guidance: guidance,
+                MapSettingsView(model: privacy, guidance: guidance, roadMonitor: roadMonitor,
                     driveMode: Binding(get: { navigation.driveMode }, set: { navigation.driveMode = $0 }), current: currentDrivePoint)
             }
             .onChange(of: privacy.activeRoute?.id) { _, _ in
@@ -89,20 +90,22 @@ private struct LiveCheckInMap: View {
             }
             .onAppear(perform: appeared)
             .onDisappear {
-                guidance.stop(); cameraAlerts.stop(); privacy.monitorCameras = false
+                guidance.stop(); cameraAlerts.stop(); roadMonitor.suspend(); privacy.monitorCameras = false
                 navigation.driveMode = false; tracker.setMapVisible(false)
             }
             .onChange(of: navigation.driveMode) { _, enabled in
                 privacy.monitorCameras = enabled
-                if enabled { follow = true; privacy.nearby(currentDrivePoint); followLatestLocation() }
-                else { cameraAlerts.stop(); stopNavigation(); follow = true; followLatestLocation() }
+                if enabled {
+                    follow = true; privacy.nearby(currentDrivePoint); followLatestLocation()
+                    updateRoadSpeed()
+                } else { cameraAlerts.stop(); roadMonitor.suspend(); stopNavigation(); follow = true; followLatestLocation() }
                 updateDrivingLocation()
             }
             .onChange(of: cameraSounds) { _, enabled in if !enabled { cameraAlerts.mute() } }
             .onChange(of: scenePhase) { _, phase in
                 tracker.setMapVisible(phase == .active && navigation.screen == .map)
                 updateDrivingLocation()
-                if phase != .active { guidance.suspend(); cameraAlerts.suspend() }
+                if phase != .active { guidance.suspend(); cameraAlerts.suspend(); roadMonitor.suspend() }
                 if phase == .active, navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if phase == .active, navigation.screen == .map, follow {
                     followLatestLocation()
@@ -115,12 +118,14 @@ private struct LiveCheckInMap: View {
                     if guidance.arrived { updateDrivingLocation() }
                 }
                 updateDriveCameraAlerts()
+                updateRoadSpeed()
                 if navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if follow, navigation.screen == .map { followLatestLocation() }
             }
             .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
             .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { now in
                 if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
+                if navigation.driveMode, scenePhase == .active { roadMonitor.checkSignal(now: now) }
             }
             .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
                 guard scenePhase == .active, navigation.screen == .map else { return }
@@ -128,6 +133,9 @@ private struct LiveCheckInMap: View {
                 if let latestRegion { privacy.updateCameraAim(in: latestRegion) }
             }
             .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
+            .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
+                if let reading = roadMonitor.currentReading { guidance.acceptLiveRoadLimit(reading) }
+            }
     }
 
     @ViewBuilder
@@ -176,15 +184,23 @@ private struct LiveCheckInMap: View {
         ZStack {
             mapCanvas.ignoresSafeArea()
             VStack(spacing: 12) {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 6) {
                     checkInRing
-                    Spacer()
-                    Button { navigation.driveMode = false } label: {
-                        Label("Exit drive", systemImage: "xmark")
-                            .font(Theme.font(14, weight: .medium)).padding(14)
-                            .background(Theme.surface, in: Capsule())
+                    Spacer(minLength: 0)
+                    DriveSpeedHUD(speed: roadMonitor.speed, limit: roadMonitor.limit)
+                    Spacer(minLength: 0)
+                    VStack(spacing: 4) {
+                        settingsButton
+                        Button { navigation.driveMode = false } label: {
+                            Text("Exit").font(Theme.font(13, weight: .medium))
+                                .frame(width: 48, height: 30).background(Theme.surface, in: Capsule())
+                        }
+                        .accessibilityLabel("Exit drive mode")
                     }
-                    settingsButton
+                }
+                if roadMonitor.limit == nil {
+                    Text(roadMonitor.status).font(Theme.font(11)).lineLimit(2)
+                        .padding(8).background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
                 if guidance.active { navigationBanner }
                 Spacer(minLength: 20)
@@ -471,11 +487,6 @@ private struct LiveCheckInMap: View {
             }
             Text(guidance.instruction).font(Theme.font(20, weight: .medium))
                 .accessibilityAddTraits(.updatesFrequently)
-            HStack {
-                Text(guidance.speed.map { "Speed \(Int(($0 * 2.23694).rounded())) mph" } ?? "Speed unavailable")
-                Spacer()
-                Text(guidance.limit.map { "Limit \(Int(($0 * 2.23694).rounded())) mph" } ?? "Limit unknown")
-            }.font(Theme.font(13))
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -488,6 +499,7 @@ private struct LiveCheckInMap: View {
             tracker.refreshMapLocation(); return
         }
         showRoutes = false; navigation.driveMode = true; follow = true
+        roadMonitor.suspend(); updateRoadSpeed()
         updateDrivingLocation()
         followLatestLocation()
     }
@@ -501,6 +513,12 @@ private struct LiveCheckInMap: View {
     private func updateDrivingLocation() {
         tracker.setNavigationActive(scenePhase == .active && navigation.screen == .map
             && (navigation.driveMode || (guidance.active && !guidance.arrived)))
+    }
+
+    private func updateRoadSpeed() {
+        guard (navigation.driveMode || guidance.active), navigation.screen == .map, scenePhase == .active,
+              let fix = liveLocation.fix else { return }
+        roadMonitor.update(fix, plannedRoad: guidance.currentRoad)
     }
 
     private func updateDriveCameraAlerts() {

@@ -1,0 +1,148 @@
+import Combine
+import Foundation
+
+struct DriveRoadReading {
+    var point: DrivePoint
+    var timestamp: Date
+    var id: String
+    var kind: DriveRoadKind
+    var limit: Double?
+    var heading: Double
+    var learnable = true
+
+    static func headingDifference(_ a: Double, _ b: Double) -> Double {
+        abs((a - b + 540).truncatingRemainder(dividingBy: 360) - 180)
+    }
+
+    func applies(to fix: LocationFix) -> Bool {
+        let distance = LocalRouteRefinement.distance(point, DrivePoint(lat: fix.latitude, lon: fix.longitude))
+        let age = fix.timestamp.timeIntervalSince(timestamp)
+        guard age >= 0, distance <= 25,
+              age <= 5 || ((fix.speed ?? .infinity) < 1 && distance <= 5) else { return false }
+        return (fix.speed ?? 0) < 2 || fix.course.map { Self.headingDifference($0, heading) <= 40 } != false
+    }
+}
+
+enum DriveSpeedWarning: Equatable {
+    case normal, yellow, orange, red
+
+    static func milesPerHour(_ metersPerSecond: Double?) -> Double? {
+        metersPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 / 0.44704 : nil }
+    }
+
+    static func level(speed: Double?, limit: Double?) -> Self {
+        guard let speed = milesPerHour(speed), let limit = milesPerHour(limit), limit > 0 else { return .normal }
+        // Compare to the same whole-mph sign the driver sees. OSM stores mph
+        // signs as rounded km/h (e.g. 55 mph becomes 89 km/h).
+        let delta = speed - limit.rounded()
+        if delta > 10 + 0.000001 { return .red }
+        if delta > 5 + 0.000001 { return .orange }
+        if delta > 0.000001 { return .yellow }
+        return .normal
+    }
+}
+
+/// Live road metadata is independent of route guidance. It works without a
+/// destination, and fills gaps when route metadata lacks a posted speed limit.
+@MainActor
+final class DriveRoadMonitor: ObservableObject {
+    @Published private(set) var speed: Double?
+    @Published private(set) var limit: Double?
+    @Published private(set) var currentReading: DriveRoadReading?
+    @Published private(set) var status = "Waiting for an accurate GPS reading."
+    private let profile: DriveSpeedProfile
+    private let lookup: ([LocationFix]) async throws -> DriveRoadReading
+    private var fixes: [LocationFix] = []
+    private var reading: DriveRoadReading?
+    private var previous: (fix: LocationFix, reading: DriveRoadReading)?
+    private var task: Task<Void, Never>?
+    private var generation = UUID()
+    private var lastAttempt = Date.distantPast
+    private var usesPlannedLimit = false
+
+    init(profile: DriveSpeedProfile = .shared,
+         lookup: @escaping ([LocationFix]) async throws -> DriveRoadReading = { try await DriveRoadMetadata.locate(fixes: $0) }) {
+        self.profile = profile; self.lookup = lookup
+    }
+
+    func update(_ fix: LocationFix, plannedRoad: DriveRoadSpan? = nil, now: Date = Date()) {
+        guard fix.isRecordable(now: now), fix.accuracy <= 35,
+              now.timeIntervalSince(fix.timestamp) >= -2, now.timeIntervalSince(fix.timestamp) <= 10 else {
+            suspend(); return
+        }
+        guard fix.timestamp > (fixes.last?.timestamp ?? .distantPast) else { return }
+        fixes.append(fix)
+        fixes = Array(fixes.filter { fix.timestamp.timeIntervalSince($0.timestamp) <= 20 }.suffix(8))
+        speed = fix.speed.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        usesPlannedLimit = plannedRoad?.limit != nil
+        if let known = plannedRoad?.limit {
+            generation = UUID(); task?.cancel(); task = nil
+            limit = known; previous = nil; reading = nil; currentReading = nil
+            status = "Posted speed limit from the selected route's downloaded road data."
+            // DriveNavigation records these samples; do not count them twice.
+            return
+        }
+        if let reading, reading.applies(to: fix) {
+            apply(reading, to: fix)
+            if (fix.speed ?? .infinity) < 1, now.timeIntervalSince(lastAttempt) < 30 { return }
+        }
+        else { limit = nil; currentReading = nil }
+        guard fixes.count >= 2 else { status = "Identifying your current road…"; return }
+        requestIfNeeded(now: now)
+    }
+
+    private func requestIfNeeded(now: Date) {
+        guard task == nil, now.timeIntervalSince(lastAttempt) >= 1, fixes.count >= 2 else { return }
+        lastAttempt = now
+        let samples = fixes, token = generation
+        task = Task {
+            do {
+                let value = try await lookup(samples)
+                try Task.checkCancellation()
+                guard generation == token, !usesPlannedLimit, let current = fixes.last else { return }
+                reading = value
+                if value.applies(to: current) { apply(value, to: current) }
+                else { limit = nil; currentReading = nil; previous = nil; status = "Updating the speed limit for your current road…" }
+            } catch {
+                guard !Task.isCancelled, generation == token else { return }
+                if reading?.applies(to: fixes.last ?? samples[samples.count - 1]) != true { limit = nil; currentReading = nil; previous = nil }
+                status = "Speed limit lookup: \(error.localizedDescription)"
+            }
+            guard generation == token else { return }
+            task = nil
+        }
+    }
+
+    private func apply(_ value: DriveRoadReading, to fix: LocationFix) {
+        limit = value.limit
+        currentReading = value
+        status = value.limit == nil ? "No posted speed limit is mapped for this road." : "Posted speed limit from the current downloaded road."
+        // A recently cached sign can remain visible during a lookup, but only
+        // a road match for this exact GPS sample may teach driving speeds.
+        guard value.timestamp == fix.timestamp else { return }
+        defer { previous = (fix, value) }
+        guard value.learnable, let limit = value.limit, let old = previous,
+              old.reading.learnable, old.reading.id == value.id, old.reading.kind == value.kind,
+              old.reading.limit == value.limit, fix.timestamp > old.fix.timestamp,
+              let speed = fix.speed, let oldSpeed = old.fix.speed, speed >= 2, oldSpeed >= 2,
+              fix.accuracy <= 20, old.fix.accuracy <= 20,
+              let accuracy = fix.speedAccuracy, let oldAccuracy = old.fix.speedAccuracy, accuracy >= 0, oldAccuracy >= 0,
+              accuracy <= 3, oldAccuracy <= 3,
+              fix.course.flatMap({ course in old.fix.course.map { DriveRoadReading.headingDifference(course, $0) <= 20 } }) == true
+        else { return }
+        profile.record(kind: value.kind, speed: (speed + oldSpeed) / 2, limit: limit,
+                       seconds: fix.timestamp.timeIntervalSince(old.fix.timestamp))
+    }
+
+    func checkSignal(now: Date = Date()) {
+        guard let last = fixes.last, now.timeIntervalSince(last.timestamp) > 10 else { return }
+        suspend()
+    }
+
+    func suspend() {
+        generation = UUID(); task?.cancel(); task = nil
+        fixes = []; reading = nil; previous = nil; lastAttempt = .distantPast; usesPlannedLimit = false
+        speed = nil; limit = nil; currentReading = nil; status = "Waiting for an accurate GPS reading."
+        profile.flush()
+    }
+}

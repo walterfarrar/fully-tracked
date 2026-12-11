@@ -33,11 +33,19 @@ final class OnDeviceRoutingTests: XCTestCase {
             let firstLeg = try XCTUnwrap((trip["legs"] as? [[String: Any]])?.first)
             let shape = try PrivacyRouting.decodePolyline(XCTUnwrap(firstLeg["shape"] as? String))
             // Exercise the pinned library's real trace_attributes API, not just
-            // synthetic JSON. Speed limits may legitimately be absent in OSM.
+            // synthetic JSON. This known fixture includes posted speed limits.
             let details = try await OnDeviceRouter.shared.route(payload: DriveRoadMetadata.payload(shape: shape), points: shape, attributes: true)
             let roadSpans = try DriveRoadMetadata.decode(details, expected: shape)
             XCTAssertFalse(roadSpans.isEmpty, "The installed graph must expose road classes and routing speeds for navigation")
             XCTAssertTrue(roadSpans.allSatisfy { $0.routerSpeed > 0 && $0.end > $0.start })
+            XCTAssertTrue(roadSpans.contains { $0.limit != nil }, "Known mapped limits must survive the real engine request and decoder")
+            let samples = Array(shape.prefix(8)).enumerated().map { index, point in
+                LocationFix(latitude: point.lat, longitude: point.lon, accuracy: 5, altitude: nil,
+                            timestamp: Date().addingTimeInterval(Double(index)))
+            }
+            let liveData = try await OnDeviceRouter.shared.route(payload: DriveRoadMetadata.livePayload(fixes: samples), points: Array(shape.prefix(8)), attributes: true)
+            let live = try DriveRoadMetadata.decodeLive(liveData, fix: samples[samples.count - 1])
+            XCTAssertNotNil(live.limit, "Free drive must retrieve posted limits without a planned route")
             let decoded = try XCTUnwrap(PrivacyRouting.decodeRoutes(response, options: DriveOptions()).first)
             XCTAssertFalse(decoded.maneuvers.isEmpty, "Native routes must include positioned maneuvers for live guidance")
             // Exercise the complete fallback planner against the bundled C++

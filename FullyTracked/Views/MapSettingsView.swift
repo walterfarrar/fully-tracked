@@ -3,6 +3,7 @@ import SwiftUI
 struct MapSettingsView: View {
     @ObservedObject var model: PrivacyMapModel
     @ObservedObject var guidance: DriveNavigation
+    @ObservedObject var roadMonitor: DriveRoadMonitor
     @Binding var driveMode: Bool
     var current: DrivePoint?
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
@@ -46,7 +47,9 @@ struct MapSettingsView: View {
                         .font(.footnote)
                 }
                 Section("Learned driving speeds") {
-                    Text("Arrival estimates learn your average difference from posted limits by road type while navigating. Only aggregate averages are saved on this phone.").font(.footnote)
+                    Text(roadMonitor.status).font(.footnote)
+                    if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }
+                    Text("Your speed and posted limits are read during route navigation and free drive. Accurate moving readings teach your average difference from the limit for each road type, and these averages adjust arrival estimates. Only aggregate averages are saved on this phone.").font(.footnote)
                     ForEach(DriveRoadKind.allCases, id: \.self) { kind in
                         HStack {
                             Text(kind.title)
@@ -65,7 +68,7 @@ struct MapSettingsView: View {
             }
             .navigationTitle("Map settings")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .onChange(of: roadMaps.activeID) { _, _ in model.invalidate(clearPoints: true) }
+            .onChange(of: roadMaps.activeID) { _, _ in model.invalidate(clearPoints: true); roadMonitor.suspend() }
         }
     }
 
