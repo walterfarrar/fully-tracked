@@ -5,14 +5,10 @@ struct DriveSpeedHUD: View {
     var limit: Double?
     var isSectionLimit = false
 
-    private var warning: DriveSpeedWarning { .level(speed: speed, limit: limit) }
+    private var overage: Double? { DriveSpeedWarning.overageMPH(speed: speed, limit: limit) }
     private var speedColor: Color {
-        switch warning {
-        case .normal: .white
-        case .yellow: .yellow
-        case .orange: .orange
-        case .red: .red
-        }
+        let rgb = DriveSpeedWarning.color(overageMPH: overage)
+        return Color(.sRGB, red: rgb.x, green: rgb.y, blue: rgb.z)
     }
     private func label(_ value: Double?) -> String {
         DriveSpeedWarning.milesPerHour(value).map { String(Int($0.rounded())) } ?? "—"
@@ -49,11 +45,10 @@ struct DriveSpeedHUD: View {
     }
 
     private var warningText: String {
-        switch warning {
-        case .normal: ""
-        case .yellow: "Over the speed limit."
-        case .orange: "More than five miles per hour over the limit."
-        case .red: "More than ten miles per hour over the limit."
-        }
+        guard let overage else { return "" }
+        if overage == 0 { return "At or below the speed limit." }
+        if overage < 1 { return "Less than one mile per hour over the limit." }
+        let amount = overage.formatted(.number.precision(.fractionLength(0...1)))
+        return "\(amount) \(amount == "1" ? "mile" : "miles") per hour over the limit."
     }
 }

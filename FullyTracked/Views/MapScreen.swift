@@ -266,7 +266,7 @@ private struct LiveCheckInMap: View {
                         .rotationEffect(.degrees(-90))
                     VStack(spacing: 2) {
                         if tracker.checkingIn { ProgressView().tint(Theme.ink) }
-                        else { Text(timer.remaining == 0 ? "Due" : "\(Int(ceil(timer.remaining / 60)))m").font(Theme.font(17, weight: .medium)) }
+                        else { Text(timer.countdown.text).font(Theme.font(17, weight: .medium)).monospacedDigit() }
                         Text("CHECK IN").font(Theme.font(8, weight: .medium))
                     }
                 }
@@ -274,7 +274,7 @@ private struct LiveCheckInMap: View {
                 .background(Theme.surface, in: Circle())
             }
             .disabled(tracker.checkingIn)
-            .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.remaining == 0 ? "Next check-in due" : "Next check-in in \(Int(ceil(timer.remaining / 60))) minutes"). Tap to check in now.")
+            .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.countdown.accessibility). Tap to check in now.")
         }
     }
 

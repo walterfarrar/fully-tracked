@@ -48,6 +48,16 @@ struct CheckInTimerState {
     let progress: Double
     let remaining: TimeInterval
 
+    var countdown: (text: String, accessibility: String) {
+        guard remaining > 0 else { return ("Due", "Next check-in due") }
+        if remaining <= 60 {
+            let seconds = Int(ceil(remaining))
+            return ("\(seconds)s", "Next check-in in \(seconds) \(seconds == 1 ? "second" : "seconds")")
+        }
+        let minutes = Int(ceil(remaining / 60))
+        return ("\(minutes)m", "Next check-in in \(minutes) minutes")
+    }
+
     init(anchor: Date?, intervalMinutes: Int, now: Date) {
         let interval = TimeInterval(max(1, intervalMinutes) * 60)
         let elapsed = anchor.map { max(0, now.timeIntervalSince($0)) } ?? interval

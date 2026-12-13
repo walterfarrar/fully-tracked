@@ -22,24 +22,47 @@ struct DriveRoadReading {
               age <= 5 || ((fix.speed ?? .infinity) < 1 && distance <= 5) else { return false }
         return (fix.speed ?? 0) < 2 || fix.course.map { Self.headingDifference($0, heading) <= 40 } != false
     }
+
+    /// Display only. A single highway GPS update can travel farther than the
+    /// 25 m match radius. Keep the sign while the next lookup is in flight
+    /// only if movement is consistent with continuing along this road.
+    func canDisplayDuringRefresh(to fix: LocationFix) -> Bool {
+        let age = fix.timestamp.timeIntervalSince(timestamp)
+        guard limit != nil, age > 0, age <= 2, let speed = fix.speed, speed.isFinite, speed >= 2,
+              let course = fix.course, Self.headingDifference(course, heading) <= 25 else { return false }
+        let position = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        let distance = LocalRouteRefinement.distance(point, position)
+        guard distance <= min(80, speed * age + 15) else { return false }
+        let dx = (position.lon - point.lon) * cos(point.lat * .pi / 180)
+        let bearing = atan2(dx, position.lat - point.lat) * 180 / .pi
+        return Self.headingDifference(bearing, heading) <= 25
+    }
 }
 
-enum DriveSpeedWarning: Equatable {
-    case normal, yellow, orange, red
+enum DriveSpeedWarning {
+    // Evenly spaced sRGB stops from the posted limit to 10 mph over.
+    private static let stops: [SIMD3<Double>] = [
+        SIMD3(0.15, 0.83, 0.32), SIMD3(1, 0.9, 0), SIMD3(1, 0.5, 0), SIMD3(1, 0.12, 0.12)
+    ]
 
     static func milesPerHour(_ metersPerSecond: Double?) -> Double? {
         metersPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 / 0.44704 : nil }
     }
 
-    static func level(speed: Double?, limit: Double?) -> Self {
-        guard let speed = milesPerHour(speed), let limit = milesPerHour(limit), limit > 0 else { return .normal }
+    static func overageMPH(speed: Double?, limit: Double?) -> Double? {
+        guard let speed = milesPerHour(speed), let limit = milesPerHour(limit), limit.rounded() > 0 else { return nil }
         // Compare to the same whole-mph sign the driver sees. OSM stores mph
         // signs as rounded km/h (e.g. 55 mph becomes 89 km/h).
         let delta = speed - limit.rounded()
-        if delta > 10 + 0.000001 { return .red }
-        if delta > 5 + 0.000001 { return .orange }
-        if delta > 0.000001 { return .yellow }
-        return .normal
+        return delta > 0.000001 ? delta : 0
+    }
+
+    static func color(overageMPH: Double?) -> SIMD3<Double> {
+        guard let overageMPH, overageMPH.isFinite else { return SIMD3(repeating: 1) }
+        let position = min(10, max(0, overageMPH)) / 10 * Double(stops.count - 1)
+        let index = min(Int(position), stops.count - 2)
+        let fraction = position - Double(index)
+        return stops[index] + (stops[index + 1] - stops[index]) * fraction
     }
 }
 
@@ -86,15 +109,15 @@ final class DriveRoadMonitor: ObservableObject {
         if let reading, reading.applies(to: fix) {
             apply(reading, to: fix)
             if (fix.speed ?? .infinity) < 1, now.timeIntervalSince(lastAttempt) < 30 { return }
+        } else if currentReading?.canDisplayDuringRefresh(to: fix) != true {
+            clearDisplay()
         }
-        else { limit = nil; currentReading = nil }
         guard fixes.count >= 2 else { status = "Identifying your current road…"; return }
         requestIfNeeded(now: now)
     }
 
     private func requestIfNeeded(now: Date) {
-        // Allow jitter in the nominal 1 Hz GPS stream. At highway speeds even
-        // one skipped update can move beyond the previous sign's 25 m radius.
+        // Allow jitter in the nominal 1 Hz GPS stream.
         guard task == nil, now.timeIntervalSince(lastAttempt) >= 0.75, fixes.count >= 2 else { return }
         lastAttempt = now
         let samples = fixes, token = generation
@@ -104,16 +127,26 @@ final class DriveRoadMonitor: ObservableObject {
                 try Task.checkCancellation()
                 guard generation == token, !usesPlannedLimit, let current = fixes.last else { return }
                 reading = value
-                if value.applies(to: current) { apply(value, to: current) }
-                else { limit = nil; currentReading = nil; previous = nil; status = "Updating the speed limit for your current road…" }
+                // Another fix may have arrived while the engine was busy.
+                if value.applies(to: current) || value.canDisplayDuringRefresh(to: current) { apply(value, to: current) }
+                else { clearDisplay(); previous = nil }
             } catch {
                 guard !Task.isCancelled, generation == token else { return }
-                if reading?.applies(to: fixes.last ?? samples[samples.count - 1]) != true { limit = nil; currentReading = nil; previous = nil }
+                if reading?.applies(to: fixes.last ?? samples[samples.count - 1]) != true { clearDisplay(); previous = nil }
                 status = "Speed limit lookup: \(error.localizedDescription)"
             }
             guard generation == token else { return }
             task = nil
+            if let latest = fixes.last, latest.timestamp > samples[samples.count - 1].timestamp {
+                requestIfNeeded(now: latest.timestamp)
+            }
         }
+    }
+
+    private func clearDisplay() {
+        limit = nil
+        currentReading = nil
+        status = "Updating the speed limit for your current road…"
     }
 
     private func apply(_ value: DriveRoadReading, to fix: LocationFix) {

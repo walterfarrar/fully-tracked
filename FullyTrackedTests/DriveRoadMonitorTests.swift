@@ -80,13 +80,101 @@ final class DriveRoadMonitorTests: XCTestCase {
         XCTAssertNil(monitor.speed)
     }
 
-    func testSpeedColorBoundariesUseMphAndUnknownLimitsNeverWarn() {
-        let limit = 55 * 0.44704
-        for (mph, expected) in [(54.0, DriveSpeedWarning.normal), (55, .normal), (55.1, .yellow), (60, .yellow),
-                                (60.1, .orange), (65, .orange), (65.1, .red)] {
-            XCTAssertEqual(DriveSpeedWarning.level(speed: mph * 0.44704, limit: limit), expected)
+    func testHighwayRefreshKeepsTheSignUntilReplacedOrUnavailable() async {
+        let speed = 62 * 0.44704
+        let monitor = DriveRoadMonitor(lookup: { samples in
+            let sample = samples[samples.count - 1]
+            let mph: Double? = samples.count <= 3 ? 55 : (samples.count == 4 ? 45 : nil)
+            var result = self.reading(sample, limit: mph.map { $0 * 0.44704 })
+            result.isSectionLimit = mph != nil
+            result.learnable = false
+            return result
+        })
+        monitor.update(fix(0, speed: speed), now: start)
+        for second in 1...4 {
+            let sample = fix(Double(second), speed: speed)
+            let matched = expectation(description: "Processed sample \(second)")
+            let observation = monitor.$currentReading.first { $0?.timestamp == sample.timestamp }
+                .sink { _ in matched.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            // The lookup task has not yet had a chance to run on the main actor.
+            if second > 1 {
+                XCTAssertEqual(monitor.limit, (second == 4 ? 45.0 : 55.0) * 0.44704)
+                XCTAssertTrue(monitor.currentReading?.isSectionLimit == true)
+            }
+            await fulfillment(of: [matched], timeout: 2)
+            observation.cancel()
         }
-        XCTAssertEqual(DriveSpeedWarning.level(speed: 35, limit: nil), .normal)
-        XCTAssertEqual(DriveSpeedWarning.level(speed: nil, limit: limit), .normal)
+        XCTAssertNil(monitor.limit)
+        XCTAssertFalse(monitor.status.contains("FHWA"))
+    }
+
+    func testLookupThatSpansTwoGPSUpdatesCatchesUpWithoutBlanking() async {
+        let gate = AsyncStream<Bool>.makeStream()
+        let began = expectation(description: "First lookup began")
+        let caughtUp = expectation(description: "Newest sample matched")
+        let monitor = DriveRoadMonitor(lookup: { samples in
+            if samples.count == 2 {
+                began.fulfill()
+                var iterator = gate.stream.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+            var value = self.reading(samples[samples.count - 1])
+            value.learnable = false
+            return value
+        })
+        let latest = start.addingTimeInterval(2)
+        let observation = monitor.$currentReading.first { $0?.timestamp == latest }
+            .sink { _ in caughtUp.fulfill() }
+        var displayed: [Double?] = []
+        let limits = monitor.$limit.sink { displayed.append($0) }
+        let speed = 62 * 0.44704
+        monitor.update(fix(0, speed: speed), now: start)
+        monitor.update(fix(1, speed: speed), now: start.addingTimeInterval(1))
+        await fulfillment(of: [began], timeout: 2)
+        monitor.update(fix(2, speed: speed), now: latest)
+        displayed.removeAll()
+        gate.continuation.yield(true)
+        gate.continuation.finish()
+        await fulfillment(of: [caughtUp], timeout: 2)
+        XCTAssertEqual(displayed, [10, 10])
+        observation.cancel()
+        limits.cancel()
+    }
+
+    func testDisplayGraceDoesNotRelaxRoadMatchingOrSurviveTurnsAndGaps() {
+        let speed = 62 * 0.44704
+        let sign = reading(fix(0, speed: speed))
+        var next = fix(1, speed: speed)
+        XCTAssertFalse(sign.applies(to: next))
+        XCTAssertTrue(sign.canDisplayDuringRefresh(to: next))
+        next.course = 180
+        XCTAssertFalse(sign.canDisplayDuringRefresh(to: next))
+        next.course = 90
+        next.longitude *= 3
+        XCTAssertFalse(sign.canDisplayDuringRefresh(to: next))
+        XCTAssertFalse(sign.canDisplayDuringRefresh(to: fix(2.1, speed: speed)))
+    }
+
+    func testSpeedColorInterpolatesThroughAllThreeRangesAndClamps() {
+        let limit = 55 * 0.44704
+        func color(_ mph: Double) -> SIMD3<Double> {
+            DriveSpeedWarning.color(overageMPH: DriveSpeedWarning.overageMPH(speed: mph * 0.44704, limit: limit))
+        }
+        let stops: [SIMD3<Double>] = [SIMD3(0.15, 0.83, 0.32), SIMD3(1, 0.9, 0), SIMD3(1, 0.5, 0), SIMD3(1, 0.12, 0.12)]
+        XCTAssertEqual(color(45), stops[0])
+        XCTAssertEqual(color(55), stops[0])
+        for i in 0..<3 {
+            let midpoint = color(55 + (Double(i) + 0.5) * 10 / 3)
+            let expected = (stops[i] + stops[i + 1]) / 2
+            for channel in 0..<3 {
+                XCTAssertEqual(midpoint[channel], expected[channel], accuracy: 0.000001)
+            }
+        }
+        XCTAssertEqual(color(65), stops[3])
+        XCTAssertEqual(color(80), stops[3])
+        XCTAssertEqual(DriveSpeedWarning.color(overageMPH: nil), SIMD3(repeating: 1))
+        XCTAssertNil(DriveSpeedWarning.overageMPH(speed: 35, limit: nil))
+        XCTAssertNil(DriveSpeedWarning.overageMPH(speed: nil, limit: limit))
     }
 }
