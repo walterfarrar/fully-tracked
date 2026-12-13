@@ -33,6 +33,9 @@ targets:
         excludes:
           - Info.plist
           - FullyTracked.entitlements
+          - Resources/alabama-hpms-2024.bin
+      - path: FullyTracked/Resources/alabama-hpms-2024.bin
+        buildPhase: resources
       - path: public/camera-directions.js
         buildPhase: resources
     settings:

@@ -31,27 +31,32 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(eitherSideOfZero.west, 0)
     }
 
-    func testLeavingTheCellDropsTheHourlyHold() {
-        let skippedAt = start.addingTimeInterval(1800)
+    func testLeavingTheCellDoesNotRestartTheInterval() {
+        let interval = 3
+        let checked = start.addingTimeInterval(180)
         XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
-            now: skippedAt.addingTimeInterval(60), intervalMinutes: 30,
-            lastCheckedAt: skippedAt, lastSavedAt: start
+            now: start.addingTimeInterval(120), intervalMinutes: interval,
+            lastCheckedAt: start, lastSavedAt: start
         ))
         XCTAssertTrue(LocationCheckInPolicy.isCheckDue(
-            now: skippedAt.addingTimeInterval(60), intervalMinutes: 30,
-            lastCheckedAt: skippedAt, lastSavedAt: start, leftPreviousCell: true
+            now: checked, intervalMinutes: interval,
+            lastCheckedAt: start, lastSavedAt: start
         ))
         XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
-            now: start.addingTimeInterval(600), intervalMinutes: 30,
-            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+            now: checked.addingTimeInterval(30), intervalMinutes: interval,
+            lastCheckedAt: checked, lastSavedAt: start
         ))
         XCTAssertTrue(LocationCheckInPolicy.isCheckDue(
-            now: start.addingTimeInterval(1800), intervalMinutes: 30,
-            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+            now: checked.addingTimeInterval(180), intervalMinutes: interval,
+            lastCheckedAt: checked, lastSavedAt: start
         ))
-        XCTAssertFalse(LocationCheckInPolicy.isCheckDue(
-            now: start.addingTimeInterval(3600), intervalMinutes: 90,
-            lastCheckedAt: start, lastSavedAt: start, leftPreviousCell: true
+        let other = LocationGridCell(latitude: 41.002, longitude: -87.0001)
+        let due = checked.addingTimeInterval(180)
+        XCTAssertTrue(LocationCheckInPolicy.shouldSave(
+            cell: other, previousCell: cell, lastSavedAt: start, now: due
+        ))
+        XCTAssertFalse(LocationCheckInPolicy.shouldSave(
+            cell: cell, previousCell: cell, lastSavedAt: start, now: due
         ))
     }
 
@@ -79,17 +84,17 @@ final class LocationCheckInPolicyTests: XCTestCase {
         ))
     }
 
-    func testDriveRingRespectsHourlyHoldAndResetsOnlyForSavedCheckIns() {
-        let same = CheckInTimerState(lastSavedAt: start, intervalMinutes: 30, sameCell: true, now: start.addingTimeInterval(1800))
-        XCTAssertEqual(same.progress, 0.5)
-        XCTAssertEqual(same.remaining, 1800)
-        let moving = CheckInTimerState(lastSavedAt: start, intervalMinutes: 30, sameCell: false, now: start.addingTimeInterval(1800))
-        XCTAssertEqual(moving.progress, 1)
-        XCTAssertEqual(moving.remaining, 0)
-        let reset = CheckInTimerState(lastSavedAt: start.addingTimeInterval(1800), intervalMinutes: 30, sameCell: false, now: start.addingTimeInterval(1800))
-        XCTAssertEqual(reset.progress, 0)
-        XCTAssertEqual(reset.remaining, 1800)
-        let first = CheckInTimerState(lastSavedAt: nil, intervalMinutes: 30, sameCell: true, now: start)
+    func testDriveRingFollowsTheCheckIntervalWithoutRestartingOnACellChange() {
+        let running = CheckInTimerState(anchor: start, intervalMinutes: 3, now: start.addingTimeInterval(60))
+        XCTAssertEqual(running.remaining, 120, accuracy: 0.001)
+        XCTAssertEqual(running.progress, 60 / 180, accuracy: 0.001)
+        let due = CheckInTimerState(anchor: start, intervalMinutes: 3, now: start.addingTimeInterval(180))
+        XCTAssertEqual(due.remaining, 0)
+        XCTAssertEqual(due.progress, 1)
+        let afterCheck = CheckInTimerState(anchor: start.addingTimeInterval(180), intervalMinutes: 3, now: start.addingTimeInterval(180))
+        XCTAssertEqual(afterCheck.remaining, 180)
+        XCTAssertEqual(afterCheck.progress, 0)
+        let first = CheckInTimerState(anchor: nil, intervalMinutes: 3, now: start)
         XCTAssertEqual(first.progress, 1)
         XCTAssertEqual(first.remaining, 0)
     }

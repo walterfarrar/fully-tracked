@@ -1983,8 +1983,7 @@ function msUntilDue() {
   const previous = latestLocationCheckIn();
   return LocationCheckIns.checkDelay(
     Date.now(), intervalMs(), checked == null ? NaN : Number(checked),
-    previous ? new Date(previous.savedAt).getTime() : NaN,
-    leftSavedCell(liveLatitude, liveLongitude)
+    previous ? new Date(previous.savedAt).getTime() : NaN
   );
 }
 

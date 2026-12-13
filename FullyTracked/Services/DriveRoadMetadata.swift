@@ -112,13 +112,18 @@ enum DriveRoadMetadata {
 
     static func locate(fixes: [LocationFix]) async throws -> DriveRoadReading {
         guard fixes.count >= 2 else { throw RoutingFailure("Waiting for another GPS reading to identify the road.") }
+        if UserDefaults.standard.string(forKey: OfflineRoadFiles.activeKey) == nil {
+            if let section = HighwaySpeedLimits.bundled?.reading(fixes: fixes) { return section }
+            throw RoutingFailure("No matching section. Download a region in Map settings → Road maps for more coverage.")
+        }
         let points = fixes.map { DrivePoint(lat: $0.latitude, lon: $0.longitude) }
         let data = try await OnDeviceRouter.shared.route(payload: livePayload(fixes: fixes), points: points, attributes: true)
-        return try decodeLive(data, fix: fixes[fixes.count - 1])
+        return try decodeLive(data, fixes: fixes)
     }
 
-    static func decodeLive(_ data: Data, fix: LocationFix) throws -> DriveRoadReading {
-        guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    static func decodeLive(_ data: Data, fixes: [LocationFix]) throws -> DriveRoadReading {
+        guard let fix = fixes.last,
+              let response = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let edges = response["edges"] as? [[String: Any]],
               let matched = (response["matched_points"] as? [[String: Any]])?.last,
               matched["type"] as? String == "matched",
@@ -143,10 +148,17 @@ enum DriveRoadMetadata {
         if let course = fix.course, (fix.speed ?? 0) >= 2,
            DriveRoadReading.headingDifference(course, match.heading) > 60 { throw RoutingFailure("Waiting for a road matching your direction of travel.") }
         let use = edge["use"] as? String ?? ""
-        return DriveRoadReading(point: point, timestamp: fix.timestamp, id: id.stringValue,
+        let reading = DriveRoadReading(point: point, timestamp: fix.timestamp, id: id.stringValue,
             kind: .classify(roadClass: roadClass, unpaved: edge["unpaved"] as? Bool ?? false, use: use),
             limit: postedLimit(edge["speed_limit"], units: response["units"] as? String ?? "kilometers"), heading: match.heading,
             learnable: !(edge["roundabout"] as? Bool ?? false) && !(edge["internal_intersection"] as? Bool ?? false)
                 && use != "ramp" && use != "turn_channel")
+        // Respect explicit "unlimited" and never borrow a through road's limit
+        // for ramps, service roads or intersections.
+        if use == "road", edge["speed_limit"] == nil || (edge["speed_limit"] as? NSNumber)?.doubleValue == 0,
+           let section = HighwaySpeedLimits.bundled?.reading(fixes: fixes, road: reading) {
+            return section
+        }
+        return reading
     }
 }

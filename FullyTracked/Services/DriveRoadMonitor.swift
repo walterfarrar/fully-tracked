@@ -9,6 +9,7 @@ struct DriveRoadReading {
     var limit: Double?
     var heading: Double
     var learnable = true
+    var isSectionLimit = false
 
     static func headingDifference(_ a: Double, _ b: Double) -> Double {
         abs((a - b + 540).truncatingRemainder(dividingBy: 360) - 180)
@@ -92,7 +93,9 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     private func requestIfNeeded(now: Date) {
-        guard task == nil, now.timeIntervalSince(lastAttempt) >= 1, fixes.count >= 2 else { return }
+        // Allow jitter in the nominal 1 Hz GPS stream. At highway speeds even
+        // one skipped update can move beyond the previous sign's 25 m radius.
+        guard task == nil, now.timeIntervalSince(lastAttempt) >= 0.75, fixes.count >= 2 else { return }
         lastAttempt = now
         let samples = fixes, token = generation
         task = Task {
@@ -116,7 +119,12 @@ final class DriveRoadMonitor: ObservableObject {
     private func apply(_ value: DriveRoadReading, to fix: LocationFix) {
         limit = value.limit
         currentReading = value
-        status = value.limit == nil ? "No posted speed limit is mapped for this road." : "Posted speed limit from the current downloaded road."
+        if value.isSectionLimit {
+            previous = nil
+            status = "FHWA 2024 daytime limit for this road section. Follow posted signs."
+            return
+        }
+        status = value.limit == nil ? "Speed limit unavailable in map data." : "Posted speed limit from the current downloaded road."
         // A recently cached sign can remain visible during a lookup, but only
         // a road match for this exact GPS sample may teach driving speeds.
         guard value.timestamp == fix.timestamp else { return }

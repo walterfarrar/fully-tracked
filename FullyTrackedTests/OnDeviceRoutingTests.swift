@@ -44,7 +44,7 @@ final class OnDeviceRoutingTests: XCTestCase {
                             timestamp: Date().addingTimeInterval(Double(index)))
             }
             let liveData = try await OnDeviceRouter.shared.route(payload: DriveRoadMetadata.livePayload(fixes: samples), points: Array(shape.prefix(8)), attributes: true)
-            let live = try DriveRoadMetadata.decodeLive(liveData, fix: samples[samples.count - 1])
+            let live = try DriveRoadMetadata.decodeLive(liveData, fixes: samples)
             XCTAssertNotNil(live.limit, "Free drive must retrieve posted limits without a planned route")
             let decoded = try XCTUnwrap(PrivacyRouting.decodeRoutes(response, options: DriveOptions()).first)
             XCTAssertFalse(decoded.maneuvers.isEmpty, "Native routes must include positioned maneuvers for live guidance")

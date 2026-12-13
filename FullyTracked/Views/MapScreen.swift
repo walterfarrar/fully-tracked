@@ -187,7 +187,8 @@ private struct LiveCheckInMap: View {
                 HStack(alignment: .top, spacing: 6) {
                     checkInRing
                     Spacer(minLength: 0)
-                    DriveSpeedHUD(speed: roadMonitor.speed, limit: roadMonitor.limit)
+                    DriveSpeedHUD(speed: roadMonitor.speed, limit: roadMonitor.limit,
+                                  isSectionLimit: roadMonitor.currentReading?.isSectionLimit == true)
                     Spacer(minLength: 0)
                     VStack(spacing: 4) {
                         settingsButton
@@ -255,14 +256,8 @@ private struct LiveCheckInMap: View {
     }
 
     private var checkInRing: some View {
-        let saved = entries.max { $0.savedAt < $1.savedAt }
-        let sameCell: Bool = {
-            guard let fix = liveLocation.fix, let lat = saved?.latitude, let lon = saved?.longitude else { return true }
-            return LocationGridCell(latitude: lat, longitude: lon) == LocationGridCell(latitude: fix.latitude, longitude: fix.longitude)
-        }()
-        return TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let timer = CheckInTimerState(lastSavedAt: saved?.savedAt, intervalMinutes: tracker.intervalMinutes,
-                sameCell: sameCell, now: timeline.date)
+        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+            let timer = CheckInTimerState(anchor: tracker.checkInCadenceAnchor, intervalMinutes: tracker.intervalMinutes, now: timeline.date)
             Button { tracker.checkInNow() } label: {
                 ZStack {
                     Circle().stroke(Theme.line, lineWidth: 5)

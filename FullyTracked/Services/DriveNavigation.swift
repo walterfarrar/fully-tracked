@@ -295,7 +295,7 @@ final class DriveNavigation: ObservableObject {
     }
 
     func acceptLiveRoadLimit(_ reading: DriveRoadReading) {
-        guard var route, !arrived, offRouteCount == 0, reading.timestamp == lastFixAt, let posted = reading.limit,
+        guard !reading.isSectionLimit, var route, !arrived, offRouteCount == 0, reading.timestamp == lastFixAt, let posted = reading.limit,
               let index = route.roads.firstIndex(where: { progress >= $0.start && progress < $0.end }),
               route.roads[index].roadID == reading.id, route.roads[index].kind == reading.kind,
               route.roads[index].limit == nil else { return }

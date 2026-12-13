@@ -56,13 +56,15 @@ test('grid boundaries use floor for negative coordinates and distinguish adjacen
   assert.notEqual(gridCell(0, -0.0001).key, gridCell(0, 0.0001).key);
 });
 
-test('leaving the saved cell drops the hourly hold and uses the interval', () => {
-  const skippedAt = start + 1800000;
-  assert.equal(checkDelay(skippedAt + 60000, 1800000, skippedAt, start, false), 1740000);
-  assert.equal(checkDelay(skippedAt + 60000, 1800000, skippedAt, start, true), 0);
-  assert.equal(checkDelay(start + 600000, 1800000, start, start, true), 1200000);
-  assert.equal(checkDelay(start + 1800000, 1800000, start, start, true), 0);
-  assert.equal(checkDelay(start + 3600000, 5400000, start, start, true), 1800000);
+test('leaving the saved cell does not restart the check interval', () => {
+  const interval = 3 * 60000;
+  const checked = start + interval;
+  assert.equal(checkDelay(start + 2 * 60000, interval, start, start), 60000);
+  assert.equal(checkDelay(checked, interval, start, start), 0);
+  assert.equal(checkDelay(checked + 30000, interval, checked, start), interval - 30000);
+  assert.equal(checkDelay(checked + interval, interval, checked, start), 0);
+  assert.equal(shouldSaveAutomatic({ ...point, latitude: 41.002 }, previous, checked + interval), true);
+  assert.equal(shouldSaveAutomatic(point, previous, checked + interval), false);
 });
 
 test('a skipped check advances cadence; hourly save still becomes eligible', () => {
@@ -93,20 +95,22 @@ function browser(storage = new Map(), now = start + 1800000) {
   return { sandbox, storage, elements };
 }
 
-test('a live fix outside the saved cell shortens the wait to the interval', () => {
+test('a live fix outside the saved cell does not restart the check interval', () => {
   const { sandbox } = browser();
   vm.runInContext(`
     allEntries = [${JSON.stringify({ type: 'location', ...previous })}];
     tracking = true;
+    localStorage.setItem(${JSON.stringify('fully-tracked-last-location-check')}, String(${start + 60000}));
     liveLatitude = 41.0002;
     liveLongitude = -87.0002;
   `, sandbox);
-  assert.equal(vm.runInContext('msUntilDue()', sandbox), 1800000);
+  const sameCell = vm.runInContext('msUntilDue()', sandbox);
   vm.runInContext(`
     liveLatitude = 41.002;
     liveLongitude = -87.0002;
   `, sandbox);
-  assert.equal(vm.runInContext('msUntilDue()', sandbox), 0);
+  assert.equal(vm.runInContext('msUntilDue()', sandbox), sameCell);
+  assert.ok(sameCell > 0);
 });
 
 test('browser skipped check does not save; reopening preserves the interval timer', async () => {

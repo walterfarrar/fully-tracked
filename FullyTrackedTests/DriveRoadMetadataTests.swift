@@ -5,7 +5,7 @@ final class DriveRoadMetadataTests: XCTestCase {
     func testActualLiveEngineResponseDecodesCurrentRoadLimit() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "posted-speed-limit-live", withExtension: "json"))
         let fix = LocationFix(latitude: 42.506296, longitude: 1.521583, accuracy: 5, altitude: nil, timestamp: Date())
-        let reading = try DriveRoadMetadata.decodeLive(Data(contentsOf: url), fix: fix)
+        let reading = try DriveRoadMetadata.decodeLive(Data(contentsOf: url), fixes: [fix])
         XCTAssertEqual(try XCTUnwrap(reading.limit), 31 * 0.44704, accuracy: 0.000001)
         XCTAssertEqual(reading.id, "49023049272")
         XCTAssertEqual(reading.kind, .highway)

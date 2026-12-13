@@ -3,6 +3,7 @@ import SwiftUI
 struct DriveSpeedHUD: View {
     var speed: Double?
     var limit: Double?
+    var isSectionLimit = false
 
     private var warning: DriveSpeedWarning { .level(speed: speed, limit: limit) }
     private var speedColor: Color {
@@ -21,9 +22,15 @@ struct DriveSpeedHUD: View {
         HStack(spacing: 6) {
             tile(title: "YOUR\nSPEED", value: label(speed), background: speedColor)
                 .accessibilityLabel("Your speed: \(label(speed)) miles per hour. \(warningText)")
-            tile(title: "SPEED\nLIMIT", value: label(limit), background: .white)
-                .accessibilityLabel(limit == nil ? "Posted speed limit unavailable" : "Speed limit: \(label(limit)) miles per hour")
+            tile(title: isSectionLimit ? "FHWA\nLIMIT" : "SPEED\nLIMIT", value: label(limit), background: .white)
+                .accessibilityLabel(limitLabel)
         }
+    }
+
+    private var limitLabel: String {
+        guard let limit else { return "Speed limit unavailable" }
+        let source = isSectionLimit ? "FHWA daytime section limit" : "Speed limit"
+        return "\(source): \(label(limit)) miles per hour"
     }
 
     private func tile(title: String, value: String, background: Color) -> some View {

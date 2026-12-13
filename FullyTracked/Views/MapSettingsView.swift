@@ -48,6 +48,7 @@ struct MapSettingsView: View {
                 }
                 Section("Learned driving speeds") {
                     Text(roadMonitor.status).font(.footnote)
+                    Text("FHWA LIMIT shows the daytime limit reported for a road section in the Federal Highway Administration’s 2024 Alabama data. Follow posted signs. These readings do not affect learned speeds.").font(.footnote)
                     if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }
                     Text("Your speed and posted limits are read during route navigation and free drive. Accurate moving readings teach your average difference from the limit for each road type, and these averages adjust arrival estimates. Only aggregate averages are saved on this phone.").font(.footnote)
                     ForEach(DriveRoadKind.allCases, id: \.self) { kind in
