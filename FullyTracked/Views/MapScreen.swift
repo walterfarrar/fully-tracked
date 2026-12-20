@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import MapKit
 import SwiftData
@@ -14,7 +15,8 @@ struct MapScreen: View {
                   let latitude = entry.latitude, let longitude = entry.longitude else { return false }
             return latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
         }
-        LiveCheckInMap(entries: points)
+        LiveCheckInMap(entries: points, grid: CheckInGrid(cells: HeatCell.make(from: points)),
+                       lastCheckInAt: points.lazy.map(\.occurredAt).max())
     }
 }
 
@@ -25,9 +27,14 @@ private struct LiveCheckInMap: View {
     @EnvironmentObject private var tracker: LocationTracker
     @ObservedObject private var liveLocation = LocationTracker.shared.liveMapLocation
     let entries: [JournalEntry]
+    let grid: CheckInGrid
+    let lastCheckInAt: Date?
     @State private var follow = true
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
-    @State private var latestRegion: MKCoordinateRegion?
+    @State private var viewport = CheckInMapViewport()
+    @State private var projectedCell: HeatCell?
+    @State private var signalTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+    @State private var cameraTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     @State private var appliedToken: UUID?
     @State private var cellToClear: HeatCell?
     @State private var clearError = ""
@@ -47,9 +54,7 @@ private struct LiveCheckInMap: View {
         return point.valid ? point : nil
     }
 
-    private var cells: [HeatCell] { HeatCell.make(from: entries) }
     private var checkInCount: Int { entries.count }
-    private var lastCheckInAt: Date? { entries.map(\.occurredAt).max() }
 
     private var countLabel: String {
         switch checkInCount {
@@ -91,6 +96,7 @@ private struct LiveCheckInMap: View {
             .onAppear(perform: appeared)
             .onDisappear {
                 guidance.stop(); cameraAlerts.stop(); roadMonitor.suspend(); privacy.monitorCameras = false
+                projectedCell = nil
                 navigation.driveMode = false; tracker.setMapVisible(false)
             }
             .onChange(of: navigation.driveMode) { _, enabled in
@@ -98,7 +104,10 @@ private struct LiveCheckInMap: View {
                 if enabled {
                     follow = true; privacy.nearby(currentDrivePoint); followLatestLocation()
                     updateRoadSpeed()
-                } else { cameraAlerts.stop(); roadMonitor.suspend(); stopNavigation(); follow = true; followLatestLocation() }
+                } else {
+                    projectedCell = nil
+                    cameraAlerts.stop(); roadMonitor.suspend(); stopNavigation(); follow = true; followLatestLocation()
+                }
                 updateDrivingLocation()
             }
             .onChange(of: cameraSounds) { _, enabled in if !enabled { cameraAlerts.mute() } }
@@ -123,14 +132,14 @@ private struct LiveCheckInMap: View {
                 if follow, navigation.screen == .map { followLatestLocation() }
             }
             .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
-            .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { now in
+            .onReceive(signalTimer) { now in
                 if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
                 if navigation.driveMode, scenePhase == .active { roadMonitor.checkSignal(now: now) }
             }
-            .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            .onReceive(cameraTimer) { _ in
                 guard scenePhase == .active, navigation.screen == .map else { return }
                 privacy.nearby(currentDrivePoint)
-                if let latestRegion { privacy.updateCameraAim(in: latestRegion) }
+                if let region = viewport.region { privacy.updateCameraAim(in: region) }
             }
             .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
             .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
@@ -173,8 +182,8 @@ private struct LiveCheckInMap: View {
     }
 
     private var mapCanvas: some View {
-        CheckInMapCanvas(camera: $camera, latestRegion: $latestRegion, follow: $follow,
-            cells: cells, privacy: privacy, navigationRoute: guidance.route,
+        CheckInMapCanvas(camera: $camera, viewport: viewport, follow: $follow,
+            grid: grid, projectedCell: projectedCell, privacy: privacy, navigationRoute: guidance.route,
             driveMode: navigation.driveMode, accessibilityLabel: mapAccessLabel) { cell in
                 clearError = ""; cellToClear = cell
             }
@@ -256,8 +265,12 @@ private struct LiveCheckInMap: View {
     }
 
     private var checkInRing: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { timeline in
-            let timer = CheckInTimerState(anchor: tracker.checkInCadenceAnchor, intervalMinutes: tracker.intervalMinutes, now: timeline.date)
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            // A new fix can arrive between ticks. Use the same instant for both
+            // the ring and projection, and only update the map on cell changes.
+            let now = Date()
+            let timer = CheckInTimerState(anchor: tracker.checkInCadenceAnchor, intervalMinutes: tracker.intervalMinutes, now: now)
+            let preview = projectedCheckIn(timer: timer, now: now)
             Button { tracker.checkInNow() } label: {
                 ZStack {
                     Circle().stroke(Theme.line, lineWidth: 5)
@@ -274,8 +287,15 @@ private struct LiveCheckInMap: View {
                 .background(Theme.surface, in: Circle())
             }
             .disabled(tracker.checkingIn)
+            .onChange(of: preview, initial: true) { _, cell in projectedCell = cell }
             .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.countdown.accessibility). Tap to check in now.")
         }
+    }
+
+    private func projectedCheckIn(timer: CheckInTimerState, now: Date) -> HeatCell? {
+        guard tracker.trackingEnabled, navigation.driveMode, scenePhase == .active,
+              let point = guidance.checkInProjection(fix: liveLocation.fix, timer: timer, now: now) else { return nil }
+        return HeatCell(latitude: point.lat, longitude: point.lon)
     }
 
     private var settingsButton: some View {
@@ -388,7 +408,7 @@ private struct LiveCheckInMap: View {
         if guidance.active { follow = true; followLatestLocation(); return }
         if follow {
             follow = false
-            if let latestRegion { camera = .region(latestRegion) }
+            if let region = viewport.region { camera = .region(region) }
         } else {
             follow = true
             followLatestLocation()
@@ -425,7 +445,7 @@ private struct LiveCheckInMap: View {
 
     private var clearTitle: String {
         guard let cell = cellToClear else { return "Clear this cell?" }
-        let count = entries.filter { belongs($0, to: cell) }.count
+        let count = grid.cells.first { $0.id == cell.id }?.count ?? 0
         if count == 1 { return "Clear 1 check-in in this cell?" }
         return "Clear \(count) check-ins in this cell?"
     }
@@ -539,16 +559,35 @@ private struct LiveCheckInMap: View {
     }
 }
 
-struct HeatCell: Identifiable {
+struct CheckInGrid {
+    let id = UUID()
+    let cells: [HeatCell]
+}
+
+struct HeatCell: Identifiable, Equatable {
     /// Half the save-policy cell on each side, so one policy cell is four map cells.
     static let degrees = LocationGridCell.degrees / 2
 
-    var id: String
-    var south: Double
-    var west: Double
-    var north: Double
-    var east: Double
-    var count: Int
+    struct ID: Hashable {
+        let row: Int
+        let column: Int
+
+        init(latitude: Double, longitude: Double) {
+            row = Int((latitude / HeatCell.degrees).rounded(.down))
+            column = Int((longitude / HeatCell.degrees).rounded(.down))
+        }
+    }
+
+    let id: ID
+    var south: Double { Double(id.row) * Self.degrees }
+    var west: Double { Double(id.column) * Self.degrees }
+    var north: Double { south + Self.degrees }
+    var east: Double { west + Self.degrees }
+    var count = 0
+
+    init(latitude: Double, longitude: Double) {
+        id = ID(latitude: latitude, longitude: longitude)
+    }
 
     var coordinates: [CLLocationCoordinate2D] {
         [
@@ -564,37 +603,17 @@ struct HeatCell: Identifiable {
 
     func contains(latitude: Double, longitude: Double) -> Bool {
         guard latitude >= -90, latitude <= 90, longitude >= -180, longitude <= 180 else { return false }
-        let size = Self.degrees
-        let row = Int((latitude / size).rounded(.down))
-        let column = Int((longitude / size).rounded(.down))
-        return id == "\(row),\(column)"
+        return id == ID(latitude: latitude, longitude: longitude)
     }
 
     static func make(from entries: [JournalEntry]) -> [HeatCell] {
-        var buckets: [String: HeatCell] = [:]
-        let size = degrees
+        var buckets: [ID: HeatCell] = [:]
         for entry in entries {
             guard let latitude = entry.latitude, let longitude = entry.longitude else { continue }
-            let row = Int((latitude / size).rounded(.down))
-            let column = Int((longitude / size).rounded(.down))
-            let south = Double(row) * size
-            let west = Double(column) * size
-            let key = "\(row),\(column)"
-            if var cell = buckets[key] {
-                cell.count += 1
-                buckets[key] = cell
-            } else {
-                buckets[key] = HeatCell(
-                    id: key,
-                    south: south,
-                    west: west,
-                    north: south + degrees,
-                    east: west + degrees,
-                    count: 1
-                )
-            }
+            let cell = HeatCell(latitude: latitude, longitude: longitude)
+            buckets[cell.id, default: cell].count += 1
         }
-        return buckets.values.sorted { $0.count > $1.count }
+        return Array(buckets.values)
     }
 
     private static func mix(count: Int) -> Double {

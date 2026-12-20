@@ -129,9 +129,8 @@ enum JournalMath {
 
     static func search(_ entries: [JournalEntry], query: String) -> [JournalEntry] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let sorted = sortedNewest(entries)
-        guard !needle.isEmpty else { return sorted }
-        return sorted.filter { blob($0).contains(needle) }
+        guard !needle.isEmpty else { return sortedNewest(entries) }
+        return sortedNewest(entries.filter { blob($0).contains(needle) })
     }
 
     static func summary(_ entry: JournalEntry) -> String {
@@ -282,9 +281,21 @@ enum JournalMath {
         let end = calendar.date(byAdding: .day, value: 1, to: days.last ?? start) ?? start
         let emptyMessage = "No \(emptyNoun(metric)) in the last \(count) days."
 
+        // Group only the selected interval. Each chart day can then look up
+        // its own entries instead of rescanning the entire journal.
+        func grouped(_ matches: (JournalEntry) -> Bool) -> [Date: [JournalEntry]] {
+            var rows: [Date: [JournalEntry]] = [:]
+            for entry in entries {
+                let date = entry.occurredAt
+                guard date >= start, date < end, matches(entry) else { continue }
+                rows[calendar.startOfDay(for: date), default: []].append(entry)
+            }
+            return rows
+        }
+
         switch metric {
         case .hydration:
-            let rows = entries.filter { $0.entryType == .hydration }
+            let rows = grouped { $0.entryType == .hydration }
             return counted(
                 metric: metric,
                 dayCount: count,
@@ -292,15 +303,14 @@ enum JournalMath {
                 domainStart: start,
                 domainEnd: end,
                 emptyMessage: emptyMessage,
-                hasAny: rows.contains { daySet(days, calendar: calendar).contains(calendar.startOfDay(for: $0.occurredAt)) },
+                hasAny: !rows.isEmpty,
                 value: { day in
-                    rows.filter { calendar.isDate($0.occurredAt, inSameDayAs: day) }
-                        .reduce(0) { $0 + milliliters($1) }
+                    (rows[day] ?? []).reduce(0) { $0 + milliliters($1) }
                 },
                 includeEmptyDays: true
             )
         case .meals:
-            let rows = entries.filter { $0.entryType == .meal }
+            let rows = grouped { $0.entryType == .meal }
             return counted(
                 metric: metric,
                 dayCount: count,
@@ -308,19 +318,16 @@ enum JournalMath {
                 domainStart: start,
                 domainEnd: end,
                 emptyMessage: emptyMessage,
-                hasAny: rows.contains { daySet(days, calendar: calendar).contains(calendar.startOfDay(for: $0.occurredAt)) },
-                value: { day in
-                    Double(rows.filter { calendar.isDate($0.occurredAt, inSameDayAs: day) }.count)
-                },
+                hasAny: !rows.isEmpty,
+                value: { day in Double(rows[day]?.count ?? 0) },
                 includeEmptyDays: true
             )
         case .coffee:
-            let rows = entries.filter { isCoffee($0) && daySet(days, calendar: calendar).contains(calendar.startOfDay(for: $0.occurredAt)) }
+            let rows = grouped(isCoffee)
             var points: [TrendPoint] = []
             for day in days {
-                let todays = rows.filter { calendar.isDate($0.occurredAt, inSameDayAs: day) }
                 var totals: [String: Double] = [:]
-                for row in todays {
+                for row in rows[day] ?? [] {
                     let label = strengthLabel(row.strength)
                     totals[label, default: 0] += milliliters(row)
                 }
@@ -340,6 +347,7 @@ enum JournalMath {
                 yDomain: nil
             )
         case .mood:
+            let rows = grouped { $0.entryType == .mood }
             return sparse(
                 metric: metric,
                 dayCount: count,
@@ -349,14 +357,13 @@ enum JournalMath {
                 emptyMessage: emptyMessage,
                 yDomain: 1...10
             ) { day in
-                let scores = entries.filter {
-                    $0.entryType == .mood && calendar.isDate($0.occurredAt, inSameDayAs: day)
-                }.compactMap(\.moodScore)
+                let scores = (rows[day] ?? []).compactMap(\.moodScore)
                 guard !scores.isEmpty else { return nil }
                 let total = scores.reduce(0, +)
                 return Double(total) / Double(scores.count)
             }
         case .sleep:
+            let rows = grouped { $0.entryType == .sleep }
             return sparse(
                 metric: metric,
                 dayCount: count,
@@ -366,13 +373,12 @@ enum JournalMath {
                 emptyMessage: emptyMessage,
                 yDomain: nil
             ) { day in
-                let hours = entries.filter {
-                    $0.entryType == .sleep && calendar.isDate($0.occurredAt, inSameDayAs: day)
-                }.compactMap(\.sleepHours)
+                let hours = (rows[day] ?? []).compactMap(\.sleepHours)
                 guard !hours.isEmpty else { return nil }
                 return hours.reduce(0, +)
             }
         case .steps:
+            let rows = grouped { $0.entryType == .steps && $0.source == "apple-health" }
             return sparse(
                 metric: metric,
                 dayCount: count,
@@ -382,16 +388,12 @@ enum JournalMath {
                 emptyMessage: emptyMessage,
                 yDomain: nil
             ) { day in
-                let rows = entries.filter {
-                    $0.entryType == .steps
-                        && $0.source == "apple-health"
-                        && calendar.isDate($0.occurredAt, inSameDayAs: day)
-                }
-                guard let latest = rows.max(by: { $0.savedAt < $1.savedAt }),
+                guard let latest = rows[day]?.max(by: { $0.savedAt < $1.savedAt }),
                       let count = latest.stepCount else { return nil }
                 return Double(count)
             }
         case .temperature:
+            let rows = grouped { $0.entryType == .location }
             return sparse(
                 metric: metric,
                 dayCount: count,
@@ -401,17 +403,13 @@ enum JournalMath {
                 emptyMessage: emptyMessage,
                 yDomain: nil
             ) { day in
-                let readings = entries.filter {
-                    $0.entryType == .location
-                        && calendar.isDate($0.occurredAt, inSameDayAs: day)
-                        && $0.temperatureCelsius != nil
-                }.compactMap(\.temperatureCelsius)
+                let readings = (rows[day] ?? []).compactMap(\.temperatureCelsius)
                 guard !readings.isEmpty else { return nil }
                 let average = readings.reduce(0, +) / Double(readings.count)
                 return fahrenheit(celsius: average)
             }
         case .activeMinutes:
-            let rows = entries.filter { entry in
+            let rows = grouped { entry in
                 guard entry.entryType == .activity else { return false }
                 switch entry.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 case "walking", "running", "cycling":
@@ -427,15 +425,14 @@ enum JournalMath {
                 domainStart: start,
                 domainEnd: end,
                 emptyMessage: emptyMessage,
-                hasAny: rows.contains { daySet(days, calendar: calendar).contains(calendar.startOfDay(for: $0.occurredAt)) },
+                hasAny: !rows.isEmpty,
                 value: { day in
-                    rows.filter { calendar.isDate($0.occurredAt, inSameDayAs: day) }
-                        .reduce(0) { $0 + ($1.durationMinutes ?? 0) }
+                    (rows[day] ?? []).reduce(0) { $0 + ($1.durationMinutes ?? 0) }
                 },
                 includeEmptyDays: true
             )
         case .placesVisited:
-            let rows = entries.filter { entry in
+            let rows = grouped { entry in
                 let checkIn = entry.isLocationCheckIn
                 let legacyArrival = entry.entryType == .visit
                     && entry.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "arrival"
@@ -449,9 +446,9 @@ enum JournalMath {
                 domainStart: start,
                 domainEnd: end,
                 emptyMessage: emptyMessage,
-                hasAny: rows.contains { daySet(days, calendar: calendar).contains(calendar.startOfDay(for: $0.occurredAt)) },
+                hasAny: !rows.isEmpty,
                 value: { day in
-                    let names = rows.filter { calendar.isDate($0.occurredAt, inSameDayAs: day) }.compactMap { entry -> String? in
+                    let names = (rows[day] ?? []).compactMap { entry -> String? in
                         trimmed(entry.placeName)?.lowercased()
                     }
                     return Double(Set(names).count)
@@ -585,10 +582,6 @@ enum JournalMath {
         return (0..<count).compactMap { offset in
             calendar.date(byAdding: .day, value: -(count - 1 - offset), to: today)
         }
-    }
-
-    private static func daySet(_ days: [Date], calendar: Calendar) -> Set<Date> {
-        Set(days.map { calendar.startOfDay(for: $0) })
     }
 
     private static func emptyNoun(_ metric: TrendMetric) -> String {

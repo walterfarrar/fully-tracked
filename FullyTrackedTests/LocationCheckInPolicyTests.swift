@@ -1,4 +1,5 @@
 import Foundation
+import MapKit
 import XCTest
 @testable import FullyTracked
 
@@ -112,6 +113,23 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(first.remaining, 0)
     }
 
+    func testMapWindowKeepsNearbyQuartersAndWrapsAtDateLine() {
+        let nearby = HeatCell(latitude: -0.0001, longitude: -179.999)
+        let distant = HeatCell(latitude: 1, longitude: 170)
+        let grid = CheckInGrid(cells: [nearby, distant])
+        var region = MKCoordinateRegion(center: .init(latitude: 0, longitude: 179.999),
+                                        span: .init(latitudeDelta: 0.01, longitudeDelta: 0.01))
+        let window = CheckInCellWindow(region: region, grid: grid)
+        XCTAssertEqual(window.cells, [nearby])
+        region.center.longitude = -179.999
+        XCTAssertTrue(window.covers(region))
+        region.center.latitude = 0.007
+        XCTAssertFalse(window.covers(region))
+        region.center.latitude = 0
+        region.span.latitudeDelta = 0.001
+        XCTAssertFalse(window.covers(region))
+    }
+
     @MainActor
     func testMapDrawsOccupiedQuartersOfEachSaveCell() {
         XCTAssertEqual(HeatCell.degrees * 2, LocationGridCell.degrees, accuracy: 1e-12)
@@ -144,6 +162,9 @@ final class LocationCheckInPolicyTests: XCTestCase {
         let northwestCell = cells.first { $0.contains(latitude: northwest.latitude!, longitude: northwest.longitude!) }
         let southeastCell = cells.first { $0.contains(latitude: southeast.latitude!, longitude: southeast.longitude!) }
         XCTAssertNotNil(northwestCell)
+        let preview = HeatCell(latitude: northwest.latitude!, longitude: northwest.longitude!)
+        XCTAssertEqual(northwestCell?.id, preview.id)
+        XCTAssertEqual(preview.count, 0)
         XCTAssertNotNil(southeastCell)
         XCTAssertNotEqual(northwestCell?.id, southeastCell?.id)
         XCTAssertTrue(northwestCell?.contains(latitude: sameQuarter.latitude!, longitude: sameQuarter.longitude!) == true)

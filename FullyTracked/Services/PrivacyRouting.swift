@@ -12,7 +12,7 @@ struct DrivePoint: Hashable, Sendable {
     var valid: Bool { lat.isFinite && lon.isFinite && abs(lat) <= 90 && abs(lon) <= 180 }
 }
 
-struct MappedCamera: Identifiable, Sendable {
+struct MappedCamera: Identifiable, Sendable, Equatable {
     var id: String
     var point: DrivePoint
     var brand: String
@@ -82,7 +82,7 @@ private actor CameraSnapshots {
 
 struct DriveRoute: Identifiable {
     let id = UUID()
-    var shape: [DrivePoint]
+    let shape: [DrivePoint]
     var legs: [[DrivePoint]]
     var instructions: [String]
     var miles: Double
@@ -513,6 +513,7 @@ final class PrivacyMapModel: ObservableObject {
     private var nearbyRetryAfter = Date.distantPast
     private var nearbyCenter: DrivePoint?
     private var nearbyCameras: [MappedCamera] = []
+    private var nearbySelection: (origin: CLLocation, margin: Double)?
     private var nearbyRadius = 0
     private var nearbySource = "OpenStreetMap / Overpass"
     private let planRoute: ([DrivePoint], DriveOptions) async throws -> RoutePlan
@@ -586,14 +587,17 @@ final class PrivacyMapModel: ObservableObject {
     func updateCameraAim(in region: MKCoordinateRegion, refresh: Bool = false) {
         cameraAimRegion = region
         guard (showCameras && showCameraAim) || monitorCameras else {
-            cameraAimTask?.cancel(); cameraAimCones = []; cameraAimKey = ""
+            cameraAimTask?.cancel(); cameraAimKey = ""
+            if !cameraAimCones.isEmpty { cameraAimCones = [] }
             return
         }
         // At wider zoom these small geographic cones are not legible. Fetch
         // direction details only for a bounded, street-level view.
         guard region.span.latitudeDelta <= 0.2, region.span.longitudeDelta <= 0.3 else {
-            cameraAimTask?.cancel(); cameraAimCones = []; cameraAimKey = ""
-            cameraAimStatus = "Zoom in to see mapped camera aim."
+            cameraAimTask?.cancel(); cameraAimKey = ""
+            if !cameraAimCones.isEmpty { cameraAimCones = [] }
+            let message = "Zoom in to see mapped camera aim."
+            if cameraAimStatus != message { cameraAimStatus = message }
             return
         }
         let key = CameraAimTiles.coverageKey(in: region)
@@ -621,25 +625,43 @@ final class PrivacyMapModel: ObservableObject {
         }
     }
 
+    private func selectNearby(from origin: CLLocation, radius: Double) {
+        // Until we've moved as far as the closest camera to the radius
+        // boundary, no camera can have entered or left the selection.
+        if let nearbySelection, origin.distance(from: nearbySelection.origin) < nearbySelection.margin { return }
+        var margin = Double.infinity
+        let selected = nearbyCameras.filter { camera in
+            let distance = origin.distance(from: CLLocation(latitude: camera.point.lat, longitude: camera.point.lon))
+            margin = min(margin, abs(distance - radius))
+            return distance <= radius
+        }
+        nearbySelection = (origin, margin)
+        if cameras != selected { cameras = selected }
+        let status = "\(selected.count) mapped ALPR cameras within \(nearbyRadius) miles · \(nearbySource)"
+        if cameraStatus != status { cameraStatus = status }
+    }
+
     func nearby(_ point: DrivePoint?, force: Bool = false, now: Date = Date()) {
         if force, let cameraAimRegion { updateCameraAim(in: cameraAimRegion, refresh: true) }
         guard showCameras || monitorCameras else {
-            cameraTask?.cancel(); cameraToken = UUID(); cameraLoading = false
-            cameras = []; cameraStatus = "Cameras hidden"; return
+            if cameraLoading { cameraTask?.cancel(); cameraToken = UUID(); cameraLoading = false }
+            nearbySelection = nil
+            if !cameras.isEmpty { cameras = [] }
+            if cameraStatus != "Cameras hidden" { cameraStatus = "Cameras hidden" }
+            return
         }
         guard let point else { cameraStatus = "Allow location to find nearby cameras."; return }
         guard force || !cameraLoading else { return }
         guard force || now >= nearbyRetryAfter else { return }
-        let key = "\((point.lat * 1000).rounded()),\((point.lon * 1000).rounded()),\(radiusMiles)"
         let requestedRadius = radiusMiles
         let radius = Double(requestedRadius) * PrivacyRouting.metersPerMile
         let origin = CLLocation(latitude: point.lat, longitude: point.lon)
         if !force, let nearbyCenter, nearbyRadius == radiusMiles, now.timeIntervalSince(nearbyAt) < 600,
            origin.distance(from: CLLocation(latitude: nearbyCenter.lat, longitude: nearbyCenter.lon)) < radius * 0.2 {
-            cameras = nearbyCameras.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
-            cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(nearbySource)"
+            selectNearby(from: origin, radius: radius)
             return
         }
+        let key = "\((point.lat * 1000).rounded()),\((point.lon * 1000).rounded()),\(radiusMiles)"
         guard force || key != nearbyKey || now.timeIntervalSince(nearbyAt) >= 600 else { return }
         nearbyKey = key
         cameraTask?.cancel()
@@ -653,9 +675,13 @@ final class PrivacyMapModel: ObservableObject {
                 try Task.checkCancellation()
                 nearbyCameras = result.points; nearbyCenter = point; nearbyRadius = requestedRadius; nearbyAt = now; nearbySource = result.source
                 nearbyRetryAfter = .distantPast
-                cameras = result.points.filter { origin.distance(from: CLLocation(latitude: $0.point.lat, longitude: $0.point.lon)) <= radius }
-                cameraStatus = "\(cameras.count) mapped ALPR cameras within \(radiusMiles) miles · \(result.source)"
-                if let cameraAimRegion { updateCameraAim(in: cameraAimRegion, refresh: true) }
+                nearbySelection = nil
+                selectNearby(from: origin, radius: radius)
+                if let cameraAimRegion {
+                    // Reapply directions to the new index using cached tiles.
+                    cameraAimKey = ""
+                    updateCameraAim(in: cameraAimRegion, refresh: force)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 nearbyKey = ""; nearbyRetryAfter = now.addingTimeInterval(30)
@@ -822,6 +848,7 @@ final class PrivacyMapModel: ObservableObject {
         let matching = result.routes.filter { PrivacyRouting.reachesAnchors($0, points: requestedPoints) }
         guard !matching.isEmpty else { throw RoutingFailure(PrivacyRouting.anchorFailure) }
         if showCameras && options.avoidCameras {
+            nearbySelection = nil
             cameraTask?.cancel(); cameras = result.cameras
             cameraStatus = "\(cameras.count) mapped cameras in the route search area · \(result.source)"
         }
@@ -859,6 +886,7 @@ final class PrivacyMapModel: ObservableObject {
         routeChoiceErrors = errors
         guard !choices.isEmpty else { throw RoutingFailure(errors[.minimum] ?? "No route is available with the downloaded roads.") }
         if showCameras || monitorCameras {
+            nearbySelection = nil
             cameras = Array(loaded.values)
         }
         routes = choices

@@ -11,10 +11,6 @@ struct GraphsView: View {
     @State private var healthMetric: HealthChartMetric = .steps
     @State private var showingHealth = false
 
-    private var series: TrendSeries {
-        JournalMath.series(entries, metric: metric, dayCount: dayCount)
-    }
-
     private var healthDays: [Date] {
         HealthDay.starts(count: dayCount)
     }
@@ -106,6 +102,7 @@ struct GraphsView: View {
 
     @ViewBuilder
     private var journalBody: some View {
+        let series = JournalMath.series(entries, metric: metric, dayCount: dayCount)
         if series.empty {
             Text(series.emptyMessage)
                 .font(Theme.font(17))
@@ -115,39 +112,44 @@ struct GraphsView: View {
             Text(summaryText(series))
                 .font(Theme.font(15))
                 .foregroundStyle(Theme.muted)
-            journalChart
+            journalChart(series)
         }
     }
 
     @ViewBuilder
     private var healthBody: some View {
         if healthMetric == .sleep {
-            if sleepPoints.isEmpty {
+            let rows = sleepRows
+            let points = sleepPoints(rows)
+            if points.isEmpty {
                 Text("No sleep from Apple Health in the last \(healthDays.count) days.")
                     .font(Theme.font(17))
                     .foregroundStyle(Theme.muted)
                     .padding(.top, 8)
             } else {
-                Text(sleepSummary)
+                Text(sleepSummary(rows))
                     .font(Theme.font(15))
                     .foregroundStyle(Theme.muted)
-                sleepChart
+                sleepChart(points)
             }
-        } else if healthPoints.isEmpty {
-            Text("No \(healthMetric.title.lowercased()) from Apple Health in the last \(healthDays.count) days.")
-                .font(Theme.font(17))
-                .foregroundStyle(Theme.muted)
-                .padding(.top, 8)
         } else {
-            Text(healthSummary)
-                .font(Theme.font(15))
-                .foregroundStyle(Theme.muted)
-            quantityChart
+            let points = healthPoints
+            if points.isEmpty {
+                Text("No \(healthMetric.title.lowercased()) from Apple Health in the last \(healthDays.count) days.")
+                    .font(Theme.font(17))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.top, 8)
+            } else {
+                Text(healthSummary(points))
+                    .font(Theme.font(15))
+                    .foregroundStyle(Theme.muted)
+                quantityChart(points)
+            }
         }
     }
 
     @ViewBuilder
-    private var journalChart: some View {
+    private func journalChart(_ series: TrendSeries) -> some View {
         if series.kind == .stacked {
             Chart(series.points) { point in
                 BarMark(
@@ -172,7 +174,7 @@ struct GraphsView: View {
         }
     }
 
-    private var quantityChart: some View {
+    private func quantityChart(_ healthPoints: [HealthDayValue]) -> some View {
         Chart(healthPoints) { point in
             BarMark(
                 x: .value("Day", point.day, unit: .day),
@@ -190,21 +192,22 @@ struct GraphsView: View {
         ))
     }
 
-    private var sleepChart: some View {
-        Chart(sleepPoints) { point in
+    private func sleepChart(_ sleepPoints: [HealthDayValue]) -> some View {
+        let legend = sleepLegend(sleepPoints)
+        return Chart(sleepPoints) { point in
             BarMark(
                 x: .value("Day", point.day, unit: .day),
                 y: .value("Hours", point.value)
             )
             .foregroundStyle(by: .value("Stage", point.series))
         }
-        .chartForegroundStyleScale(domain: sleepLegend, range: sleepColors)
+        .chartForegroundStyleScale(domain: legend, range: sleepColors(legend))
         .chartLegend(.visible)
         .modifier(GraphFrame(
             domainStart: healthDomainStart,
             domainEnd: healthDomainEnd,
             dayCount: healthDays.count,
-            yDomain: barDomain(sleepDayTotals),
+            yDomain: barDomain(sleepDayTotals(sleepPoints)),
             accessibilityLabel: "Sleep chart"
         ))
     }
@@ -213,8 +216,9 @@ struct GraphsView: View {
         guard let raw = healthMetric.typeRaw, let type = HealthCatalog.byRaw[raw] else { return [] }
         let allowed = Set(healthDays)
         return rollups.compactMap { rollup in
+            guard rollup.typeRaw == raw else { return nil }
             let day = HealthDay.start(of: rollup.day)
-            guard rollup.typeRaw == raw, allowed.contains(day) else { return nil }
+            guard allowed.contains(day) else { return nil }
             guard let value = HealthCatalog.value(rollup, aggregate: type.aggregate), value.isFinite else { return nil }
             return HealthDayValue(day: day, value: value, series: healthMetric.title)
         }
@@ -224,11 +228,11 @@ struct GraphsView: View {
     private var sleepRows: [HealthDailyRollup] {
         let allowed = Set(healthDays)
         return rollups.filter { rollup in
-            allowed.contains(HealthDay.start(of: rollup.day)) && rollup.typeRaw.hasPrefix("sleepAnalysis")
+            rollup.typeRaw.hasPrefix("sleepAnalysis") && allowed.contains(HealthDay.start(of: rollup.day))
         }
     }
 
-    private var sleepPoints: [HealthDayValue] {
+    private func sleepPoints(_ sleepRows: [HealthDailyRollup]) -> [HealthDayValue] {
         let present = Set(sleepRows.map(\.typeRaw))
         let keys = HealthSleep.chartKeys(present: present)
         return sleepRows.compactMap { rollup in
@@ -242,27 +246,27 @@ struct GraphsView: View {
         .sorted { $0.series < $1.series }
     }
 
-    private var sleepLegend: [String] {
+    private func sleepLegend(_ sleepPoints: [HealthDayValue]) -> [String] {
         let order = ["Awake", "Asleep", "Core", "Deep", "REM", "In bed"]
         let present = Set(sleepPoints.map(\.series))
         return order.filter { present.contains($0) }
     }
 
-    private var sleepColors: [Color] {
+    private func sleepColors(_ sleepLegend: [String]) -> [Color] {
         let palette = GraphPalette.colors
         return sleepLegend.enumerated().map { index, _ in
             palette[index % palette.count]
         }
     }
 
-    private var sleepDayTotals: [Double] {
+    private func sleepDayTotals(_ sleepPoints: [HealthDayValue]) -> [Double] {
         let grouped = Dictionary(grouping: sleepPoints, by: \.day)
         return grouped.values.map { points in
             points.reduce(0) { $0 + $1.value }
         }
     }
 
-    private var sleepSummary: String {
+    private func sleepSummary(_ sleepRows: [HealthDailyRollup]) -> String {
         let keys = Set(HealthSleep.summaryKeys(present: Set(sleepRows.map(\.typeRaw))))
         let total = sleepRows.reduce(0.0) { partial, rollup in
             guard keys.contains(rollup.typeRaw) else { return partial }
@@ -271,7 +275,7 @@ struct GraphsView: View {
         return String(format: "%.1f hours", locale: Locale(identifier: "en_US_POSIX"), total)
     }
 
-    private var healthSummary: String {
+    private func healthSummary(_ healthPoints: [HealthDayValue]) -> String {
         let values = healthPoints.map(\.value).filter(\.isFinite)
         guard !values.isEmpty else { return "" }
         let total = values.reduce(0, +)
@@ -291,7 +295,7 @@ struct GraphsView: View {
             let latest = healthPoints.max { $0.day < $1.day }?.value ?? values[values.count - 1]
             return String(format: "Latest %.1f kg", locale: Locale(identifier: "en_US_POSIX"), latest)
         case .sleep:
-            return sleepSummary
+            return sleepSummary(sleepRows)
         }
     }
 

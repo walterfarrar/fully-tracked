@@ -2,19 +2,80 @@ import CoreLocation
 import MapKit
 import SwiftUI
 
+/// Gesture handlers need the exact camera, but recording a frame of an animated
+/// pan should not invalidate the map or its parent view.
+@MainActor
+final class CheckInMapViewport {
+    var region: MKCoordinateRegion?
+    var camera: MapCamera?
+    private var pendingAimUpdate = false
+
+    func record(_ frame: MapCameraUpdateContext, privacy: PrivacyMapModel) {
+        region = frame.region
+        camera = frame.camera
+        // Coalesce frames without waiting for a continuously moving map to stop.
+        guard !pendingAimUpdate else { return }
+        pendingAimUpdate = true
+        Task { [weak self, weak privacy] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self else { return }
+            pendingAimUpdate = false
+            if let region { privacy?.updateCameraAim(in: region) }
+        }
+    }
+}
+
+/// Keep a margin around the screen so following the car usually reuses the
+/// same polygons. Rebuild when the visible region leaves it or zooms far in.
+struct CheckInCellWindow {
+    let region: MKCoordinateRegion
+    let cells: [HeatCell]
+
+    init(region: MKCoordinateRegion, grid: CheckInGrid) {
+        self.region = region
+        cells = grid.cells.filter { cell in
+            let dx = abs(cell.west + HeatCell.degrees / 2 - region.center.longitude)
+            return min(dx, 360 - dx) <= region.span.longitudeDelta + HeatCell.degrees / 2
+                && cell.north >= region.center.latitude - region.span.latitudeDelta
+                && cell.south <= region.center.latitude + region.span.latitudeDelta
+        }
+    }
+
+    func covers(_ visible: MKCoordinateRegion) -> Bool {
+        let dx = abs(visible.center.longitude - region.center.longitude)
+        let dy = abs(visible.center.latitude - region.center.latitude)
+        return min(dx, 360 - dx) + visible.span.longitudeDelta / 2 <= region.span.longitudeDelta
+            && dy + visible.span.latitudeDelta / 2 <= region.span.latitudeDelta
+            && visible.span.longitudeDelta * 2 >= region.span.longitudeDelta
+            && visible.span.latitudeDelta * 2 >= region.span.latitudeDelta
+    }
+
+    func contains(_ point: DrivePoint) -> Bool {
+        let dx = abs(point.lon - region.center.longitude)
+        return min(dx, 360 - dx) <= region.span.longitudeDelta
+            && abs(point.lat - region.center.latitude) <= region.span.latitudeDelta
+    }
+}
+
 /// Keep each overlay in its own MapContent expression so Swift can type-check
 /// the map without also inferring the screen's controls and sheet content.
 struct CheckInMapCanvas: View {
     @Binding var camera: MapCameraPosition
-    @Binding var latestRegion: MKCoordinateRegion?
+    let viewport: CheckInMapViewport
     @Binding var follow: Bool
-    var cells: [HeatCell]
+    let grid: CheckInGrid
+    var projectedCell: HeatCell?
     @ObservedObject var privacy: PrivacyMapModel
     var navigationRoute: DriveRoute? = nil
     var driveMode = false
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
-    @State private var latestCamera: MapCamera?
+    @State private var window: CheckInCellWindow?
+    @State private var routeLine: MKPolyline?
+
+    private var displayedRoute: DriveRoute? {
+        privacy.dragPreviewRoute ?? navigationRoute ?? privacy.activeRoute
+    }
 
     var body: some View {
         MapReader { proxy in
@@ -25,17 +86,26 @@ struct CheckInMapCanvas: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .frame(minHeight: 280)
         .accessibilityLabel(accessibilityLabel)
+        .onChange(of: displayedRoute?.id, initial: true) { _, _ in
+            // GPS, speed and ETA updates don't change the route geometry.
+            routeLine = displayedRoute.map { route in
+                let coordinates = route.shape.map(\.coordinate)
+                return MKPolyline(coordinates: coordinates, count: coordinates.count)
+            }
+        }
     }
 
     private func mapCanvas(proxy: MapProxy) -> some View {
         Map(position: $camera, interactionModes: privacy.isDraggingRoute ? [] : .all) {
             UserAnnotation()
-            CheckInCellContent(cells: cells)
+            CheckInCellContent(cells: window?.cells ?? [])
             if privacy.showCameras {
-                CameraAimContent(cones: privacy.cameraAimCones)
-                CameraMarkerContent(cameras: privacy.cameras)
+                if privacy.showCameraAim { CameraAimContent(cones: privacy.cameraAimCones) }
+                if let window {
+                    CameraMarkerContent(cameras: privacy.cameras.filter { window.contains($0.point) })
+                }
             }
-            DriveRouteContent(route: navigationRoute ?? privacy.activeRoute, preview: privacy.dragPreviewRoute, points: navigationRoute == nil ? privacy.points : [],
+            DriveRouteContent(route: navigationRoute ?? privacy.activeRoute, line: routeLine, points: navigationRoute == nil ? privacy.points : [],
                 begin: beginRouteDrag, end: privacy.endRouteDrag,
                 remove: privacy.removeViaPoint, previewMove: { handle, translation in
                     guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
@@ -43,13 +113,22 @@ struct CheckInMapCanvas: View {
                 }) { handle, translation in
                     move(handle, by: translation, proxy: proxy)
                 }
+            if driveMode, let projectedCell {
+                MapPolygon(coordinates: projectedCell.coordinates)
+                    .foregroundStyle(.clear)
+                    .stroke(.orange, lineWidth: 4)
+            }
         }
         .coordinateSpace(name: "privacyRouteMap")
         .mapStyle(.standard(elevation: .realistic))
         .onMapCameraChange(frequency: .continuous) {
-            latestRegion = $0.region
-            latestCamera = $0.camera
-            privacy.updateCameraAim(in: $0.region)
+            viewport.record($0, privacy: privacy)
+            if window?.covers($0.region) != true {
+                window = CheckInCellWindow(region: $0.region, grid: grid)
+            }
+        }
+        .onChange(of: grid.id) { _, _ in
+            if let region = viewport.region { window = CheckInCellWindow(region: region, grid: grid) }
         }
         .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
         .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
@@ -65,13 +144,13 @@ struct CheckInMapCanvas: View {
     }
 
     private func refreshCameraAim() {
-        if let latestRegion { privacy.updateCameraAim(in: latestRegion) }
+        if let region = viewport.region { privacy.updateCameraAim(in: region) }
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
         guard !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
               let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
-              let cell = cells.first(where: {
+              let cell = window?.cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
               }) else { return }
         selectCell(cell)
@@ -79,7 +158,7 @@ struct CheckInMapCanvas: View {
 
     private func beginRouteDrag() {
         follow = false
-        if let latestCamera { camera = .camera(latestCamera) }
+        if let latestCamera = viewport.camera { camera = .camera(latestCamera) }
         privacy.beginRouteDrag()
     }
 
@@ -95,9 +174,9 @@ struct CheckInMapCanvas: View {
     }
 
     private func stopFollowing() {
-        guard !privacy.isDraggingRoute, follow, let latestRegion else { return }
+        guard !privacy.isDraggingRoute, follow, let latestRegion = viewport.region else { return }
         follow = false
-        if let latestCamera { camera = .camera(latestCamera) }
+        if let latestCamera = viewport.camera { camera = .camera(latestCamera) }
         else { camera = .region(latestRegion) }
     }
 }
@@ -152,7 +231,7 @@ private struct CameraMapSymbol: View {
 
 private struct DriveRouteContent: MapContent {
     var route: DriveRoute?
-    var preview: DriveRoute?
+    var line: MKPolyline?
     var points: [DrivePoint]
     var begin: () -> Void
     var end: () -> Void
@@ -162,8 +241,8 @@ private struct DriveRouteContent: MapContent {
 
     @MapContentBuilder
     var body: some MapContent {
-        if let displayed = preview ?? route {
-            MapPolyline(coordinates: displayed.shape.map(\.coordinate))
+        if let line {
+            MapPolyline(line)
                 .stroke(.blue, lineWidth: 5)
         }
         if !points.isEmpty {

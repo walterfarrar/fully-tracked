@@ -11,7 +11,13 @@ struct CameraAvoidanceZone {
     private let origin: DrivePoint
     private let longitudeScale: Double
     private let polygons: [[XY]]
-    let rings: [[[Double]]]
+    // Alerts and route intersection checks only need the local polygons.
+    // Build coordinate arrays only for rendering and router requests.
+    var rings: [[[Double]]] {
+        polygons.map { polygon in polygon.map {
+            [origin.lon + $0.x / longitudeScale, origin.lat + $0.y / 111_320]
+        } }
+    }
 
     init(camera: MappedCamera) {
         origin = camera.point
@@ -34,10 +40,6 @@ struct CameraAvoidanceZone {
             return polygon
         }
         self.polygons = polygons
-        let lonScale = longitudeScale
-        rings = polygons.map { polygon in polygon.map {
-            [camera.point.lon + $0.x / lonScale, camera.point.lat + $0.y / 111_320]
-        } }
     }
 
     func intersects(_ a: DrivePoint, _ b: DrivePoint) -> Bool {
@@ -55,7 +57,7 @@ struct CameraAvoidanceZone {
         let a = XY(x: (start.lon - origin.lon) * longitudeScale, y: (start.lat - origin.lat) * 111_320)
         let b = XY(x: (end.lon - origin.lon) * longitudeScale, y: (end.lat - origin.lat) * 111_320)
         for polygon in polygons {
-            let edges = Array(zip(polygon, polygon.dropFirst()))
+            let edges = zip(polygon, polygon.dropFirst())
             let area = edges.reduce(0.0) { $0 + $1.0.x * $1.1.y - $1.1.x * $1.0.y }
             let orientation = area >= 0 ? 1.0 : -1.0
             var low = 0.0, high = 1.0

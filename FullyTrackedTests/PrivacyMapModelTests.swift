@@ -70,6 +70,29 @@ final class PrivacyMapModelTests: XCTestCase {
         observation.cancel()
     }
 
+    func testCachedCameraSelectionOnlyPublishesWhenCrossingRadius() async {
+        let now = Date()
+        let origin = DrivePoint(lat: 0, lon: 0)
+        let camera = MappedCamera(id: "edge", point: DrivePoint(lat: 0, lon: 0.0288), brand: "", operatorName: "")
+        let model = PrivacyMapModel(loadCameras: { _, _ in CameraLoad(points: [camera]) })
+        model.radiusMiles = 2
+        let ready = expectation(description: "Initial camera selection")
+        let initial = model.$cameras.filter { !$0.isEmpty }.prefix(1).sink { _ in ready.fulfill() }
+        model.nearby(origin, now: now)
+        await fulfillment(of: [ready], timeout: 2)
+        var updates = 0
+        let observation = model.$cameras.dropFirst().sink { _ in updates += 1 }
+        model.nearby(DrivePoint(lat: 0, lon: 0.00001), now: now.addingTimeInterval(1))
+        XCTAssertEqual(updates, 0)
+        model.nearby(DrivePoint(lat: 0, lon: -0.001), now: now.addingTimeInterval(2))
+        XCTAssertTrue(model.cameras.isEmpty)
+        XCTAssertEqual(updates, 1)
+        model.nearby(origin, now: now.addingTimeInterval(3))
+        XCTAssertEqual(model.cameras, [camera])
+        initial.cancel()
+        observation.cancel()
+    }
+
     func testFailedCameraRefreshRetainsExistingMarkersAndThrottlesRetries() async {
         let point = DrivePoint(lat: 41, lon: -87), now = Date()
         let camera = MappedCamera(id: "one", point: point, brand: "Flock", operatorName: "")

@@ -42,6 +42,17 @@ final class DriveCameraAlertsTests: XCTestCase {
         XCTAssertEqual(events.first?.kind, .exposure)
     }
 
+    func testNewCameraDirectionsReplaceCachedFootprintWithoutRepeatingWarning() {
+        var detector = DriveCameraEncounterDetector()
+        let approach = fix(east: -150, north: -40)
+        XCTAssertEqual(detector.update(approach, cameras: [camera()], now: now).first?.kind, .approaching)
+        let behind = fix(east: -10, north: -40, after: 10)
+        XCTAssertTrue(detector.update(behind, cameras: [camera(directions: [0])], now: now.addingTimeInterval(10)).isEmpty)
+        let inside = fix(east: 0, north: -40, after: 11)
+        let event = detector.update(inside, cameras: [camera(directions: [180])], now: now.addingTimeInterval(11))
+        XCTAssertEqual(event.first?.kind, .exposure)
+    }
+
     func testNavigationWarnsAboutCameraAfterAnUpcomingTurn() {
         var detector = DriveCameraEncounterDetector()
         var mapped = camera()

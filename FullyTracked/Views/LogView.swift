@@ -19,7 +19,7 @@ struct LogView: View {
         return JournalMath.search(typed, query: query)
     }
 
-    private var groups: [DayGroup] {
+    private func groups(for filtered: [JournalEntry]) -> [DayGroup] {
         let calendar = Calendar.current
         let grouped = Dictionary(grouping: filtered) { calendar.startOfDay(for: $0.occurredAt) }
         return grouped.keys.sorted(by: >).map { day in
@@ -28,6 +28,7 @@ struct LogView: View {
     }
 
     var body: some View {
+        let results = filtered
         VStack(alignment: .leading, spacing: 12) {
             Text("Log")
                 .font(Theme.font(28, weight: .medium))
@@ -45,8 +46,8 @@ struct LogView: View {
                     .font(Theme.font(18, weight: .medium))
                     .foregroundStyle(Theme.ink)
                 Spacer()
-                if !filtered.isEmpty {
-                    Text(countText)
+                if !results.isEmpty {
+                    Text(countText(results.count))
                         .font(Theme.font(12))
                         .tracking(1)
                         .textCase(.uppercase)
@@ -61,7 +62,7 @@ struct LogView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
-            if filtered.isEmpty {
+            if results.isEmpty {
                 Text(emptyText)
                     .font(Theme.font(16))
                     .foregroundStyle(Theme.muted)
@@ -69,7 +70,7 @@ struct LogView: View {
                 Spacer(minLength: 0)
             } else {
                 List {
-                    ForEach(groups) { group in
+                    ForEach(groups(for: results)) { group in
                         Section {
                             ForEach(group.entries, id: \.id) { entry in
                                 row(entry)
@@ -112,12 +113,12 @@ struct LogView: View {
         [.location, .visit, .activity, .meal, .hydration, .bathroom, .mood, .lifeEvent, .dose, .sleep, .steps]
     }
 
-    private var countText: String {
+    private func countText(_ count: Int) -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return filtered.count == 1 ? "1 entry" : "\(filtered.count) entries"
+            return count == 1 ? "1 entry" : "\(count) entries"
         }
-        return filtered.count == 1 ? "1 match" : "\(filtered.count) matches"
+        return count == 1 ? "1 match" : "\(count) matches"
     }
 
     private var emptyText: String {

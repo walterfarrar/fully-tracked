@@ -85,14 +85,14 @@ final class DriveSpeedProfile: ObservableObject {
         return max(2, min(70, limit + (averages[span.kind.rawValue]?.delta ?? 0)))
     }
 
-    func estimatedSeconds(for route: DriveRoute, after progress: Double = 0) -> Double {
-        let total = DriveGeometry.distances(route.shape).last ?? 0
+    func estimatedSeconds(for route: DriveRoute, after progress: Double = 0, totalMeters: Double? = nil) -> Double {
+        let total = totalMeters ?? DriveGeometry.distances(route.shape).last ?? 0
         guard total > 0 else { return route.seconds }
         let remaining = max(0, total - progress)
         var seconds = route.seconds * remaining / total
         for span in route.roads {
             let length = max(0, span.end - max(span.start, progress))
-            guard span.routerSpeed > 0 else { continue }
+            guard length > 0, span.routerSpeed > 0, span.limit != nil else { continue }
             seconds += length / expectedSpeed(for: span) - length / span.routerSpeed
         }
         // Preserve the engine's modeled turn/delay time while replacing only
@@ -112,6 +112,7 @@ enum DriveGeometry {
     static func distances(_ shape: [DrivePoint]) -> [Double] {
         guard !shape.isEmpty else { return [] }
         var result = [0.0]
+        result.reserveCapacity(shape.count)
         for (a, b) in zip(shape, shape.dropFirst()) { result.append(result.last! + LocalRouteRefinement.distance(a, b)) }
         return result
     }
@@ -123,14 +124,27 @@ enum DriveGeometry {
         var segment: Int
     }
 
+    /// First segment whose end reaches the requested cumulative distance.
+    static func segment(at meters: Double, distances: [Double]) -> Int {
+        var low = 0, high = max(0, distances.count - 2)
+        while low < high {
+            let mid = low + (high - low) / 2
+            if distances[mid + 1] < meters { low = mid + 1 }
+            else { high = mid }
+        }
+        return low
+    }
+
     static func match(_ point: DrivePoint, shape: [DrivePoint], distances: [Double],
                       near progress: Double?, forward: Double = 500, course: Double? = nil) -> Match? {
         guard shape.count >= 2, distances.count == shape.count else { return nil }
         let scale = max(0.01, cos(point.lat * .pi / 180))
         var best: Match?
         var bestScore = Double.infinity
-        for i in 0..<(shape.count - 1) {
-            if let progress, (distances[i + 1] < progress - 40 || distances[i] > progress + forward) { continue }
+        let first = progress.map { segment(at: $0 - 40, distances: distances) } ?? 0
+        for i in first..<(shape.count - 1) {
+            if let progress, distances[i] > progress + forward { break }
+            if let progress, distances[i + 1] < progress - 40 { continue }
             let a = shape[i], b = shape[i + 1]
             let ax = (a.lon - point.lon) * scale * 111_320, ay = (a.lat - point.lat) * 111_320
             let dx = (b.lon - a.lon) * scale * 111_320, dy = (b.lat - a.lat) * 111_320
@@ -222,7 +236,7 @@ final class DriveNavigation: ObservableObject {
             return (points[index + 1], offset)
         }
         remainingMeters = distances.last ?? 0
-        remainingSeconds = profile.estimatedSeconds(for: value)
+        remainingSeconds = profile.estimatedSeconds(for: value, totalMeters: distances.last)
         let next = value.maneuvers.first { $0.distance > 8 }
         instruction = next?.instruction ?? "Continue to your destination"
         turnMeters = next?.distance ?? remainingMeters
@@ -268,7 +282,7 @@ final class DriveNavigation: ObservableObject {
         limit = spanIndex.flatMap { route.roads[$0].limit }
         if match.separation <= 15 { learn(fix, spanIndex: spanIndex, route: route) }
         else { previous = nil }
-        remainingSeconds = profile.estimatedSeconds(for: route, after: progress)
+        remainingSeconds = profile.estimatedSeconds(for: route, after: progress, totalMeters: distances.last)
         if remainingMeters <= 35, let end = route.shape.last, LocalRouteRefinement.distance(point, end) <= 35 {
             arrived = true; remainingMeters = 0; remainingSeconds = 0; instruction = "You have arrived"; status = ""
             profile.flush(); if voiceEnabled { voice.say(instruction) }; return
@@ -303,7 +317,38 @@ final class DriveNavigation: ObservableObject {
         // Do not spread a nearby road's sign across another road or the trip.
         route.roads[index].limit = posted
         self.route = route; limit = posted
-        remainingSeconds = profile.estimatedSeconds(for: route, after: progress)
+        remainingSeconds = profile.estimatedSeconds(for: route, after: progress, totalMeters: distances.last)
+    }
+
+    /// Project from the time of the fix so a delayed sample doesn't pull the
+    /// estimate backwards between GPS updates. Never advance guidance or save it.
+    func checkInProjection(fix: LocationFix?, timer: CheckInTimerState, now: Date) -> DrivePoint? {
+        guard timer.remaining > 0, timer.remaining <= 30, let fix, usable(fix, now: now),
+              let speed = fix.speed, speed.isFinite, speed >= 0 else { return nil }
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        let meters = speed * max(0, timer.remaining + now.timeIntervalSince(fix.timestamp))
+        guard meters > 0 else { return point }
+        if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0,
+           distances.count >= 2, let total = distances.last {
+            let target = progress + meters
+            if target >= total { return route.shape.last }
+            let i = DriveGeometry.segment(at: target, distances: distances)
+            let length = distances[i + 1] - distances[i]
+            if length > 0 {
+                return CameraAvoidanceZone.interpolate(route.shape[i], route.shape[i + 1],
+                    at: (target - distances[i]) / length)
+            }
+        }
+        guard let course = fix.course, course.isFinite, (0..<360).contains(course) else { return nil }
+        let radians = course * .pi / 180
+        let latitude = point.lat + cos(radians) * meters / 111_320
+        let scale = cos((point.lat + latitude) * .pi / 360)
+        guard abs(latitude) <= 90, scale > 0.000001 else { return nil }
+        var longitude = point.lon + sin(radians) * meters / (111_320 * scale)
+        if longitude > 180 { longitude -= 360 }
+        if longitude < -180 { longitude += 360 }
+        let projected = DrivePoint(lat: latitude, lon: longitude)
+        return projected.valid ? projected : nil
     }
 
     /// Follow bends and upcoming turns for camera warnings, using only the next
@@ -312,7 +357,8 @@ final class DriveNavigation: ObservableObject {
         guard let route, !arrived, !rerouting, offRouteCount == 0, meters > 0 else { return [] }
         var path: [DrivePoint] = []
         let end = progress + meters
-        for i in 0..<max(0, route.shape.count - 1) {
+        let first = DriveGeometry.segment(at: progress, distances: distances)
+        for i in first..<max(0, route.shape.count - 1) {
             let startDistance = distances[i], endDistance = distances[i + 1]
             guard endDistance > progress, endDistance > startDistance else { continue }
             if startDistance >= end { break }

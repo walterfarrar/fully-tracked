@@ -55,6 +55,18 @@ final class CameraAimTests: XCTestCase {
         XCTAssertTrue(model.showCameras)
     }
 
+    func testHeadingMatchesAcrossLatitudeBandsStillUseExactDistance() {
+        let camera = MappedCamera(id: "one", point: DrivePoint(lat: -0.000001, lon: 10), brand: "", operatorName: "")
+        let aims = [
+            CameraAim(id: "a", lat: 0.000001, lon: 10, directions: [360, 90]),
+            CameraAim(id: "b", lat: -0.00002, lon: 10, directions: [90, 180]),
+            CameraAim(id: "c", lat: 0.00008, lon: 10, directions: [270]),
+            CameraAim(id: "d", lat: 0.001, lon: 10, directions: [45])
+        ]
+        let result = CameraAimTiles.applying(aims: aims, to: [camera])
+        XCTAssertEqual(result.first?.directions, [0, 90, 180])
+    }
+
     func testContinuousGPSWithinSameDetailTilesReusesCoverageKey() {
         let span = MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
         let original = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 32.36, longitude: -86.3), span: span)

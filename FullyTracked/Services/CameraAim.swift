@@ -115,17 +115,28 @@ actor CameraAimTiles {
     }
 
     nonisolated static func applying(aims: [CameraAim], to cameras: [MappedCamera]) -> [MappedCamera] {
-        cameras.map { camera in
+        guard !aims.isEmpty, !cameras.isEmpty else { return cameras }
+        // A 0.0001° latitude band is over 11 m tall. Every possible 5 m
+        // match is in the same band or one of its immediate neighbors.
+        let bands = Dictionary(grouping: aims) { floor($0.lat * 10_000) }
+        return cameras.map { camera in
             guard camera.directions.isEmpty else { return camera }
             // The compact index and quantized vector tiles have different IDs.
             // Within 5 m, retain every heading rather than choosing just one
             // of two co-located cameras aimed in different directions.
             let origin = CLLocation(latitude: camera.point.lat, longitude: camera.point.lon)
-            let directions = aims.filter {
-                origin.distance(from: CLLocation(latitude: $0.lat, longitude: $0.lon)) <= 5
-            }.flatMap(\.directions).filter { $0.isFinite && $0 >= 0 && $0 <= 360 }
+            let band = floor(camera.point.lat * 10_000)
+            var directions = Set<Double>()
+            for key in [band - 1, band, band + 1] {
+                for aim in bands[key] ?? [] {
+                    guard origin.distance(from: CLLocation(latitude: aim.lat, longitude: aim.lon)) <= 5 else { continue }
+                    for heading in aim.directions where heading >= 0 && heading <= 360 {
+                        directions.insert(heading == 360 ? 0 : heading)
+                    }
+                }
+            }
             var camera = camera
-            camera.directions = Array(Set(directions.map { $0 == 360 ? 0 : $0 })).sorted()
+            camera.directions = directions.sorted()
             return camera
         }
     }

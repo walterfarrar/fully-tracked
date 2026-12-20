@@ -188,6 +188,79 @@ final class DriveNavigationTests: XCTestCase {
         }
     }
 
+    func testCheckInProjectionUsesCadenceWindowAndFixTime() throws {
+        let navigation = DriveNavigation(profile: profile)
+        let anchor = Date()
+        let reading = fix(0, at: anchor.addingTimeInterval(28), speed: 10)
+        func projection(at elapsed: Double, using sample: LocationFix) -> DrivePoint? {
+            let now = anchor.addingTimeInterval(elapsed)
+            let timer = CheckInTimerState(anchor: anchor, intervalMinutes: 1, now: now)
+            return navigation.checkInProjection(fix: sample, timer: timer, now: now)
+        }
+        XCTAssertNil(projection(at: 29.99, using: reading))
+        let predicted = try XCTUnwrap(projection(at: 30, using: reading))
+        XCTAssertEqual(predicted.lon, point(320).lon, accuracy: 1e-9)
+        XCTAssertEqual(predicted.lat, 0, accuracy: 1e-9)
+        XCTAssertEqual(projection(at: 32, using: reading), predicted)
+        XCTAssertNil(projection(at: 39, using: reading), "Stale GPS")
+        let final = fix(100, at: anchor.addingTimeInterval(59), speed: 10)
+        XCTAssertNotNil(projection(at: 59.9, using: final))
+        XCTAssertNil(projection(at: 60, using: final))
+        XCTAssertNil(projection(at: 61, using: final))
+    }
+
+    func testCheckInProjectionRequiresReliableMotionUnlessStopped() {
+        let navigation = DriveNavigation(profile: profile), now = Date()
+        let timer = CheckInTimerState(anchor: now.addingTimeInterval(-40), intervalMinutes: 1, now: now)
+        var sample = fix(-100, at: now)
+        sample.course = nil
+        XCTAssertNil(navigation.checkInProjection(fix: sample, timer: timer, now: now))
+        sample.speed = 0
+        XCTAssertEqual(navigation.checkInProjection(fix: sample, timer: timer, now: now), point(-100))
+        sample.course = 90
+        let invalidSpeeds: [Double?] = [nil, -1, Double.nan, Double.infinity]
+        for speed in invalidSpeeds {
+            sample.speed = speed
+            XCTAssertNil(navigation.checkInProjection(fix: sample, timer: timer, now: now))
+        }
+        sample.speed = 10
+        sample.accuracy = 100
+        XCTAssertNil(navigation.checkInProjection(fix: sample, timer: timer, now: now))
+    }
+
+    func testCheckInProjectionFollowsTurnsAndFallsBackToCourseOffRoute() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        let shape = [point(0), point(200), point(200, north: 300)]
+        let route = DriveRoute(shape: shape, legs: [shape], instructions: [], miles: 0.31, seconds: 60, roadWarning: false)
+        let current = fix(100, at: now, speed: 20)
+        XCTAssertTrue(navigation.start(route: route, points: shape, options: DriveOptions(), fix: current, now: now))
+        let timer = CheckInTimerState(anchor: now.addingTimeInterval(-45), intervalMinutes: 1, now: now)
+        let prediction = try XCTUnwrap(navigation.checkInProjection(fix: current, timer: timer, now: now))
+        XCTAssertEqual(prediction.lon, point(200).lon, accuracy: 1e-9)
+        XCTAssertEqual(prediction.lat, point(200, north: 200).lat, accuracy: 1e-9)
+        XCTAssertEqual(navigation.progress, 100, accuracy: 0.01)
+        let longer = CheckInTimerState(anchor: now.addingTimeInterval(-30), intervalMinutes: 1, now: now)
+        let end = try XCTUnwrap(navigation.checkInProjection(fix: current, timer: longer, now: now))
+        XCTAssertEqual(end.lat, shape[2].lat, accuracy: 1e-9)
+        let later = now.addingTimeInterval(1)
+        let offRoute = fix(100, at: later, north: -100, speed: 10)
+        navigation.update(offRoute, now: later)
+        let fallback = try XCTUnwrap(navigation.checkInProjection(fix: offRoute, timer: timer, now: later))
+        XCTAssertEqual(fallback.lon, point(250).lon, accuracy: 1e-9)
+        navigation.stop()
+    }
+
+    func testRouteWindowIncludesExactBoundaryAndSkipsDuplicatePoints() throws {
+        let shape = [point(0), point(100), point(100), point(200), point(300)]
+        let distances: [Double] = [0, 100, 100, 200, 300]
+        XCTAssertEqual(DriveGeometry.segment(at: 100, distances: distances), 0)
+        XCTAssertEqual(DriveGeometry.segment(at: 101, distances: distances), 2)
+        let match = try XCTUnwrap(DriveGeometry.match(point(100), shape: shape, distances: distances, near: 140))
+        XCTAssertEqual(match.segment, 0)
+        XCTAssertEqual(match.progress, 100, accuracy: 0.01)
+    }
+
     func testCameraLookAheadClipsThePathAndDisablesItOffRoute() {
         let now = Date()
         let navigation = DriveNavigation(profile: profile)
