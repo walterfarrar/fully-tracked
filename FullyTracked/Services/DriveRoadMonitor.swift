@@ -10,6 +10,7 @@ struct DriveRoadReading {
     var heading: Double
     var learnable = true
     var isSectionLimit = false
+    var sectionRoute: UInt16? = nil
 
     static func headingDifference(_ a: Double, _ b: Double) -> Double {
         abs((a - b + 540).truncatingRemainder(dividingBy: 360) - 180)
@@ -73,6 +74,7 @@ final class DriveRoadMonitor: ObservableObject {
     @Published private(set) var speed: Double?
     @Published private(set) var limit: Double?
     @Published private(set) var currentReading: DriveRoadReading?
+    @Published private(set) var roadAhead: DriveRoadAhead?
     @Published private(set) var status = "Waiting for an accurate GPS reading."
     private let profile: DriveSpeedProfile
     private let lookup: ([LocationFix]) async throws -> DriveRoadReading
@@ -83,6 +85,9 @@ final class DriveRoadMonitor: ObservableObject {
     private var generation = UUID()
     private var lastAttempt = Date.distantPast
     private var usesPlannedLimit = false
+    private var previewDeadline: Date?
+    private var previewTask: Task<Void, Never>?
+    private var lastPreviewAttempt = Date.distantPast
 
     init(profile: DriveSpeedProfile = .shared,
          lookup: @escaping ([LocationFix]) async throws -> DriveRoadReading = { try await DriveRoadMetadata.locate(fixes: $0) }) {
@@ -152,6 +157,7 @@ final class DriveRoadMonitor: ObservableObject {
     private func apply(_ value: DriveRoadReading, to fix: LocationFix) {
         limit = value.limit
         currentReading = value
+        if value.timestamp == fix.timestamp { refreshPreview(road: value, fix: fix) }
         if value.isSectionLimit {
             previous = nil
             status = "FHWA 2024 daytime limit for this road section. Follow posted signs."
@@ -175,12 +181,50 @@ final class DriveRoadMonitor: ObservableObject {
                        seconds: fix.timestamp.timeIntervalSince(old.fix.timestamp))
     }
 
+    func setPreviewDeadline(_ deadline: Date?) {
+        guard previewDeadline != deadline else { return }
+        previewDeadline = deadline
+        previewTask?.cancel()
+        previewTask = nil
+        lastPreviewAttempt = .distantPast
+        if roadAhead != nil { roadAhead = nil }
+        if let currentReading, let fix = fixes.last, currentReading.applies(to: fix) {
+            refreshPreview(road: currentReading, fix: fix)
+        }
+    }
+
+    private func refreshPreview(road: DriveRoadReading, fix: LocationFix) {
+        if let roadAhead, !roadAhead.matches(road) { self.roadAhead = nil }
+        guard let previewDeadline, let speed = fix.speed, (2...70).contains(speed),
+              fix.accuracy <= 20, fix.course != nil else { return }
+        let meters = speed * previewDeadline.timeIntervalSince(fix.timestamp)
+        guard meters > 0 else { return }
+        if let roadAhead {
+            if roadAhead.project(fix, meters: meters) != nil { return }
+            self.roadAhead = nil
+        }
+        guard previewTask == nil, fix.timestamp.timeIntervalSince(lastPreviewAttempt) >= 4 else { return }
+        lastPreviewAttempt = fix.timestamp
+        previewTask = Task {
+            let result = try? await DriveRoadAhead.load(road: road, meters: meters)
+            guard !Task.isCancelled else { return }
+            previewTask = nil
+            guard let result, let latest = fixes.last, let speed = latest.speed,
+                  let currentReading, result.matches(currentReading),
+                  result.project(latest, meters: speed * previewDeadline.timeIntervalSince(latest.timestamp)) != nil
+            else { return }
+            roadAhead = result
+        }
+    }
+
     func checkSignal(now: Date = Date()) {
         guard let last = fixes.last, now.timeIntervalSince(last.timestamp) > 10 else { return }
         suspend()
     }
 
     func suspend() {
+        previewTask?.cancel(); previewTask = nil; lastPreviewAttempt = .distantPast
+        if roadAhead != nil { roadAhead = nil }
         generation = UUID(); task?.cancel(); task = nil
         fixes = []; reading = nil; previous = nil; lastAttempt = .distantPast; usesPlannedLimit = false
         speed = nil; limit = nil; currentReading = nil; status = "Waiting for an accurate GPS reading."

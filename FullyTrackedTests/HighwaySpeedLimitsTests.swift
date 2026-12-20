@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import FullyTracked
 
@@ -34,6 +35,63 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         XCTAssertTrue(result.isSectionLimit)
         XCTAssertFalse(result.learnable)
         XCTAssertEqual(try lookup(limit: 0).limit, standalone.limit)
+    }
+
+    func testFreeDriveFollowsBundledTroyRoadThroughBendWithoutDownloadedGraph() throws {
+        let index = try XCTUnwrap(HighwaySpeedLimits.bundled)
+        let road = try XCTUnwrap(index.reading(fixes: fixes))
+        let path = try XCTUnwrap(index.continuation(road: road, route: XCTUnwrap(road.sectionRoute)))
+        XCTAssertTrue(path.matches(road))
+        let fix = try XCTUnwrap(fixes.last)
+        let projected = try XCTUnwrap(path.project(fix, meters: 14 * 30))
+        let expected = DrivePoint(lat: 31.804495, lon: -85.973440)
+        XCTAssertLessThan(LocalRouteRefinement.distance(projected, expected), 2)
+        let straight = try XCTUnwrap(DriveGeometry.advance(road.point, heading: road.heading, meters: 420))
+        XCTAssertGreaterThan(LocalRouteRefinement.distance(projected, straight), 100)
+    }
+
+    @MainActor
+    func testRoadMonitorLoadsOnlyInsidePreviewWindowAndClearsOnReset() async throws {
+        let index = try XCTUnwrap(HighwaySpeedLimits.bundled)
+        let samples = fixes
+        let last = try XCTUnwrap(samples.last)
+        let reading = try XCTUnwrap(index.reading(fixes: samples))
+        let monitor = DriveRoadMonitor(lookup: { _ in reading })
+        let matched = expectation(description: "Road identified")
+        let match = monitor.$currentReading.compactMap { $0 }.prefix(1).sink { _ in matched.fulfill() }
+        monitor.update(samples[0], now: samples[0].timestamp)
+        monitor.update(last, now: last.timestamp)
+        await fulfillment(of: [matched], timeout: 2)
+        XCTAssertNil(monitor.roadAhead)
+        let ready = expectation(description: "Road geometry loaded")
+        let preview = monitor.$roadAhead.compactMap { $0 }.prefix(1).sink { _ in ready.fulfill() }
+        monitor.setPreviewDeadline(last.timestamp.addingTimeInterval(30))
+        await fulfillment(of: [ready], timeout: 2)
+        XCTAssertNotNil(monitor.roadAhead?.project(last, meters: 420))
+        monitor.setPreviewDeadline(nil)
+        XCTAssertNil(monitor.roadAhead)
+        XCTAssertEqual(monitor.limit, reading.limit)
+        match.cancel()
+        preview.cancel()
+    }
+
+    func testBundledRoadCanRunBackwardsButStopsAtFork() throws {
+        var data = Data("HPM1".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(4))
+        for (x, y, u, v) in [(2000, 1000, 1000, 1000), (2000, 1000, 3000, 1000),
+                             (3000, 1000, 4000, 1200), (3000, 1000, 4000, 800)] {
+            append(UInt32(18000))
+            append(Int16(x)); append(Int16(y)); append(Int16(u)); append(Int16(v))
+            append(UInt16(1)); append(UInt8(3)); append(UInt8(30))
+        }
+        let index = try XCTUnwrap(HighwaySpeedLimits(data: data))
+        let road = DriveRoadReading(point: DrivePoint(lat: 0.001, lon: 0.0015), timestamp: Date(),
+            id: "hpms-1", kind: .local, limit: nil, heading: 90, isSectionLimit: true, sectionRoute: 1)
+        let path = try XCTUnwrap(index.continuation(road: road, route: 1))
+        XCTAssertEqual(path.shape.map(\.lon), [0.001, 0.002, 0.003])
     }
 
     func testExplicitLimitsAndUnsuitableRoadsAreNeverReplaced() throws {

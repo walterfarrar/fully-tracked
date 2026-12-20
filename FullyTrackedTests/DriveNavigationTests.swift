@@ -228,6 +228,43 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertNil(navigation.checkInProjection(fix: sample, timer: timer, now: now))
     }
 
+    func testFreeDriveUsesMatchingRoadAtCurrentSpeedAndDiscardsWrongDirection() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        let timer = CheckInTimerState(anchor: now.addingTimeInterval(-40), intervalMinutes: 1, now: now)
+        let shape = [point(0), point(100), point(100, north: 300)]
+        let ahead = DriveRoadAhead(shape: shape, roadIDs: ["1"])
+        var current = fix(10, at: now, speed: 10)
+        func estimate() throws -> DrivePoint {
+            try XCTUnwrap(navigation.checkInProjection(fix: current, timer: timer, now: now, roadAhead: ahead))
+        }
+        XCTAssertLessThan(LocalRouteRefinement.distance(try estimate(), point(100, north: 110)), 0.1)
+        current.speed = 15
+        XCTAssertLessThan(LocalRouteRefinement.distance(try estimate(), point(100, north: 210)), 0.1)
+        current.course = 270
+        XCTAssertLessThan(LocalRouteRefinement.distance(try estimate(), point(-290)), 0.1)
+        current = fix(10, at: now, north: -60, speed: 10)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try estimate(), point(210, north: -60)), 0.1)
+        XCTAssertFalse(navigation.active)
+    }
+
+    func testDownloadedRoadKeepsOnlyTheMatchedRoadBeforeASideStreet() throws {
+        let shape = [point(0), point(100), point(200, north: 40), point(300, north: 90), point(300, north: 250)]
+        let edges: [[String: Any]] = (0..<4).map { index in
+            ["id": index + 1, "way_id": index < 2 ? 11 : 12 + index, "use": "road",
+             "names": [index == 3 ? "Side Street" : "Main Street"],
+             "begin_shape_index": index, "end_shape_index": index + 1]
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["shape": encode(shape), "edges": edges])
+        var road = DriveRoadReading(point: point(0), timestamp: Date(), id: "1", kind: .local, limit: nil, heading: 90)
+        let ahead = try XCTUnwrap(DriveRoadAhead.continuation(data, road: road))
+        XCTAssertEqual(ahead.roadIDs, ["1", "2", "3"])
+        XCTAssertEqual(ahead.shape.count, 4)
+        XCTAssertNil(ahead.project(fix(0, at: Date()), meters: 350))
+        road.id = "99"
+        XCTAssertFalse(ahead.matches(road))
+        XCTAssertNil(try DriveRoadAhead.continuation(data, road: road))
+    }
+
     func testCheckInProjectionFollowsTurnsAndFallsBackToCourseOffRoute() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         navigation.voiceEnabled = false

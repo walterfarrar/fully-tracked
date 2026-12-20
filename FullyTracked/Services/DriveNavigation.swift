@@ -109,6 +109,19 @@ final class DriveSpeedProfile: ObservableObject {
 }
 
 enum DriveGeometry {
+    static func advance(_ point: DrivePoint, heading: Double, meters: Double) -> DrivePoint? {
+        guard heading.isFinite, (0..<360).contains(heading), meters.isFinite else { return nil }
+        let radians = heading * .pi / 180
+        let latitude = point.lat + cos(radians) * meters / 111_320
+        let scale = cos((point.lat + latitude) * .pi / 360)
+        guard abs(latitude) <= 90, scale > 0.000001 else { return nil }
+        var longitude = point.lon + sin(radians) * meters / (111_320 * scale)
+        if longitude > 180 { longitude -= 360 }
+        if longitude < -180 { longitude += 360 }
+        let projected = DrivePoint(lat: latitude, lon: longitude)
+        return projected.valid ? projected : nil
+    }
+
     static func distances(_ shape: [DrivePoint]) -> [Double] {
         guard !shape.isEmpty else { return [] }
         var result = [0.0]
@@ -322,7 +335,8 @@ final class DriveNavigation: ObservableObject {
 
     /// Project from the time of the fix so a delayed sample doesn't pull the
     /// estimate backwards between GPS updates. Never advance guidance or save it.
-    func checkInProjection(fix: LocationFix?, timer: CheckInTimerState, now: Date) -> DrivePoint? {
+    func checkInProjection(fix: LocationFix?, timer: CheckInTimerState, now: Date,
+                           roadAhead: DriveRoadAhead? = nil) -> DrivePoint? {
         guard timer.remaining > 0, timer.remaining <= 30, let fix, usable(fix, now: now),
               let speed = fix.speed, speed.isFinite, speed >= 0 else { return nil }
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
@@ -339,16 +353,9 @@ final class DriveNavigation: ObservableObject {
                     at: (target - distances[i]) / length)
             }
         }
-        guard let course = fix.course, course.isFinite, (0..<360).contains(course) else { return nil }
-        let radians = course * .pi / 180
-        let latitude = point.lat + cos(radians) * meters / 111_320
-        let scale = cos((point.lat + latitude) * .pi / 360)
-        guard abs(latitude) <= 90, scale > 0.000001 else { return nil }
-        var longitude = point.lon + sin(radians) * meters / (111_320 * scale)
-        if longitude > 180 { longitude -= 360 }
-        if longitude < -180 { longitude += 360 }
-        let projected = DrivePoint(lat: latitude, lon: longitude)
-        return projected.valid ? projected : nil
+        if !active, let predicted = roadAhead?.project(fix, meters: meters) { return predicted }
+        guard let course = fix.course else { return nil }
+        return DriveGeometry.advance(point, heading: course, meters: meters)
     }
 
     /// Follow bends and upcoming turns for camera warnings, using only the next

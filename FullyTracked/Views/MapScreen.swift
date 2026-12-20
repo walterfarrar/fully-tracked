@@ -269,8 +269,13 @@ private struct LiveCheckInMap: View {
             // A new fix can arrive between ticks. Use the same instant for both
             // the ring and projection, and only update the map on cell changes.
             let now = Date()
-            let timer = CheckInTimerState(anchor: tracker.checkInCadenceAnchor, intervalMinutes: tracker.intervalMinutes, now: now)
+            let anchor = tracker.checkInCadenceAnchor
+            let interval = tracker.intervalMinutes
+            let timer = CheckInTimerState(anchor: anchor, intervalMinutes: interval, now: now)
             let preview = projectedCheckIn(timer: timer, now: now)
+            let lookAhead = tracker.trackingEnabled && scenePhase == .active && !guidance.active
+                && timer.remaining > 0 && timer.remaining <= 30
+            let deadline = lookAhead ? anchor?.addingTimeInterval(Double(interval * 60)) : nil
             Button { tracker.checkInNow() } label: {
                 ZStack {
                     Circle().stroke(Theme.line, lineWidth: 5)
@@ -287,6 +292,8 @@ private struct LiveCheckInMap: View {
                 .background(Theme.surface, in: Circle())
             }
             .disabled(tracker.checkingIn)
+            .onChange(of: deadline, initial: true) { _, date in roadMonitor.setPreviewDeadline(date) }
+            .onDisappear { roadMonitor.setPreviewDeadline(nil) }
             .onChange(of: preview, initial: true) { _, cell in projectedCell = cell }
             .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.countdown.accessibility). Tap to check in now.")
         }
@@ -294,7 +301,8 @@ private struct LiveCheckInMap: View {
 
     private func projectedCheckIn(timer: CheckInTimerState, now: Date) -> HeatCell? {
         guard tracker.trackingEnabled, navigation.driveMode, scenePhase == .active,
-              let point = guidance.checkInProjection(fix: liveLocation.fix, timer: timer, now: now) else { return nil }
+              let point = guidance.checkInProjection(fix: liveLocation.fix, timer: timer, now: now,
+                                                     roadAhead: roadMonitor.roadAhead) else { return nil }
         return HeatCell(latitude: point.lat, longitude: point.lon)
     }
 

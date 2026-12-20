@@ -46,60 +46,99 @@ struct HighwaySpeedLimits {
             guard road.limit == nil, road.learnable, road.applies(to: fix),
                   match(road.point, heading: road.heading, kind: road.kind) == section else { return nil }
         }
-        return DriveRoadReading(point: point, timestamp: fix.timestamp, id: "hpms-\(section.route)",
+        return DriveRoadReading(point: point, timestamp: fix.timestamp, id: road?.id ?? "hpms-\(section.route)",
             kind: road?.kind ?? .local, limit: Double(section.mph) * 0.44704, heading: course,
-            learnable: false, isSectionLimit: true)
+            learnable: false, isSectionLimit: true, sectionRoute: section.route)
     }
 
     private func match(_ point: DrivePoint, heading: Double, kind: DriveRoadKind?) -> Section? {
-        // See routing/build_speed_limits.py. Binary-search the three nearby
-        // rows of 0.01° cells, then project onto the candidate line segments.
-        let row = Int(floor(point.lat * 100)), col = Int(floor(point.lon * 100)) + 18000
         let scale = cos(point.lat * .pi / 180)
         var result: Section?
-        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Section? in
+        let unambiguous = visit(near: point, radius: 1) { a, b, system, candidate in
+            switch kind {
+            case .service, .dirt: return true
+            case .neighborhood where system < 5, .local where system < 3,
+                 .interstate where system > 3, .highway where system > 5: return true
+            default: break
+            }
+            let ax = (a.lon - point.lon) * scale, ay = a.lat - point.lat
+            let dx = (b.lon - a.lon) * scale, dy = b.lat - a.lat
+            let length2 = dx * dx + dy * dy
+            guard length2 > 0 else { return true }
+            let t = min(1, max(0, -(ax * dx + ay * dy) / length2))
+            let distance = hypot(ax + t * dx, ay + t * dy) * 111_320
+            guard distance <= (kind == nil ? 8 : 12) else { return true }
+            let angle = DriveRoadReading.headingDifference(heading, atan2(dx, dy) * 180 / .pi)
+            guard min(angle, 180 - angle) <= 25 else { return true }
+            if let result, result != candidate { return false }
+            result = candidate
+            return true
+        }
+        return unambiguous ? result : nil
+    }
+
+    /// Follow connected geometry in either inventory direction. A speed-zone
+    /// boundary is fine, but never jump a gap or guess which branch to take.
+    func continuation(road: DriveRoadReading, route: UInt16) -> DriveRoadAhead? {
+        var neighbors: [DrivePoint: Set<DrivePoint>] = [:]
+        var start: (from: DrivePoint, to: DrivePoint, separation: Double)?
+        _ = visit(near: road.point, radius: 3, route: route) { a, b, _, _ in
+            neighbors[a, default: []].insert(b)
+            neighbors[b, default: []].insert(a)
+            let shape = [a, b]
+            guard let match = DriveGeometry.match(road.point, shape: shape,
+                distances: DriveGeometry.distances(shape), near: nil),
+                match.separation <= 12, match.separation < (start?.separation ?? .infinity) else { return true }
+            let angle = DriveRoadReading.headingDifference(road.heading, match.heading)
+            if angle <= 25 { start = (a, b, match.separation) }
+            else if angle >= 155 { start = (b, a, match.separation) }
+            return true
+        }
+        guard let start else { return nil }
+        var shape = [start.from, start.to]
+        var seen: Set<DrivePoint> = [start.from, start.to]
+        while let last = shape.last, let adjacent = neighbors[last], adjacent.count == 2,
+              let next = adjacent.first(where: { !seen.contains($0) }), shape.count < 500 {
+            seen.insert(next)
+            shape.append(next)
+        }
+        return DriveRoadAhead(shape: shape, roadIDs: ["hpms-\(route)"])
+    }
+
+    /// Binary search the rows of the bundled 0.01-degree grid. Return false
+    /// when the caller stops early (e.g. conflicting nearby speed sections).
+    private func visit(near point: DrivePoint, radius: Int, route: UInt16? = nil,
+                       body: (DrivePoint, DrivePoint, UInt8, Section) -> Bool) -> Bool {
+        let row = Int(floor(point.lat * 100)), col = Int(floor(point.lon * 100)) + 18000
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
             func key(_ index: Int) -> Int {
                 Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 8 + index * 16, as: UInt32.self)))
             }
-            for r in (row - 1)...(row + 1) {
+            for r in (row - radius)...(row + radius) {
                 let center = r * 65536 + col
                 var i = 0, high = count
                 while i < high {
                     let mid = (i + high) / 2
-                    if key(mid) < center - 1 { i = mid + 1 } else { high = mid }
+                    if key(mid) < center - radius { i = mid + 1 } else { high = mid }
                 }
-                while i < count, key(i) <= center + 1 {
+                while i < count, key(i) <= center + radius {
                     let cell = key(i), offset = 8 + i * 16
                     i += 1
                     let system = bytes[offset + 14], mph = Int(bytes[offset + 15])
                     guard (1...7).contains(system), (5...85).contains(mph) else { continue }
-                    switch kind {
-                    case .service, .dirt: continue
-                    case .neighborhood where system < 5, .local where system < 3,
-                         .interstate where system > 3, .highway where system > 5: continue
-                    default: break
-                    }
+                    let id = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 12, as: UInt16.self))
+                    if let route, route != id { continue }
                     func delta(_ field: Int) -> Double {
                         Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + field, as: Int16.self)))
                     }
-                    let x = Double(cell % 65536 - 18000) * 10000 - point.lon * 1e6
-                    let y = Double(r) * 10000 - point.lat * 1e6
-                    let ax = (x + delta(4)) * scale, ay = y + delta(6)
-                    let dx = (delta(8) - delta(4)) * scale, dy = delta(10) - delta(6)
-                    let length2 = dx * dx + dy * dy
-                    guard length2 > 0 else { continue }
-                    let t = min(1, max(0, -(ax * dx + ay * dy) / length2))
-                    let distance = hypot(ax + t * dx, ay + t * dy) * 0.11132
-                    guard distance <= (kind == nil ? 8 : 12) else { continue }
-                    let angle = DriveRoadReading.headingDifference(heading, atan2(dx, dy) * 180 / .pi)
-                    guard min(angle, 180 - angle) <= 25 else { continue }
-                    let route = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 12, as: UInt16.self))
-                    let candidate = Section(route: route, mph: mph)
-                    if let result, result != candidate { return nil }
-                    result = candidate
+                    let x = Double(cell % 65536 - 18000) * 10000
+                    let y = Double(r) * 10000
+                    let a = DrivePoint(lat: (y + delta(6)) / 1e6, lon: (x + delta(4)) / 1e6)
+                    let b = DrivePoint(lat: (y + delta(10)) / 1e6, lon: (x + delta(8)) / 1e6)
+                    if !body(a, b, system, Section(route: id, mph: mph)) { return false }
                 }
             }
-            return result
+            return true
         }
     }
 }
