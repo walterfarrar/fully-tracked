@@ -85,7 +85,7 @@ final class DriveRoadMonitor: ObservableObject {
     private var generation = UUID()
     private var lastAttempt = Date.distantPast
     private var usesPlannedLimit = false
-    private var previewDeadline: Date?
+    private var lookAheadSeconds: TimeInterval?
     private var previewTask: Task<Void, Never>?
     private var lastPreviewAttempt = Date.distantPast
 
@@ -182,12 +182,17 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     func setPreviewDeadline(_ deadline: Date?) {
-        guard previewDeadline != deadline else { return }
-        previewDeadline = deadline
+        setLookAheadSeconds(deadline.map { max(0, $0.timeIntervalSinceNow) })
+    }
+
+    func setLookAheadSeconds(_ seconds: TimeInterval?) {
+        let value = seconds.flatMap { $0 > 0 ? $0 : nil }
+        guard lookAheadSeconds != value else { return }
+        lookAheadSeconds = value
         previewTask?.cancel()
         previewTask = nil
         lastPreviewAttempt = .distantPast
-        if roadAhead != nil { roadAhead = nil }
+        if value == nil, roadAhead != nil { roadAhead = nil }
         if let currentReading, let fix = fixes.last, currentReading.applies(to: fix) {
             refreshPreview(road: currentReading, fix: fix)
         }
@@ -195,9 +200,9 @@ final class DriveRoadMonitor: ObservableObject {
 
     private func refreshPreview(road: DriveRoadReading, fix: LocationFix) {
         if let roadAhead, !roadAhead.matches(road) { self.roadAhead = nil }
-        guard let previewDeadline, let speed = fix.speed, (2...70).contains(speed),
+        guard let lookAheadSeconds, let speed = fix.speed, (2...70).contains(speed),
               fix.accuracy <= 20, fix.course != nil else { return }
-        let meters = speed * previewDeadline.timeIntervalSince(fix.timestamp)
+        let meters = speed * lookAheadSeconds
         guard meters > 0 else { return }
         if let roadAhead {
             if roadAhead.project(fix, meters: meters) != nil { return }
@@ -210,8 +215,8 @@ final class DriveRoadMonitor: ObservableObject {
             guard !Task.isCancelled else { return }
             previewTask = nil
             guard let result, let latest = fixes.last, let speed = latest.speed,
-                  let currentReading, result.matches(currentReading),
-                  result.project(latest, meters: speed * previewDeadline.timeIntervalSince(latest.timestamp)) != nil
+                  let currentReading, let lookAheadSeconds, result.matches(currentReading),
+                  result.project(latest, meters: speed * lookAheadSeconds) != nil
             else { return }
             roadAhead = result
         }

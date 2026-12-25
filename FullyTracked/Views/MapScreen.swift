@@ -107,10 +107,13 @@ private struct LiveCheckInMap: View {
             .onChange(of: navigation.driveMode) { _, enabled in
                 privacy.monitorCameras = enabled
                 if enabled {
-                    follow = true; privacy.nearby(currentDrivePoint); followLatestLocation()
+                    follow = true; privacy.nearby(currentDrivePoint)
+                    roadMonitor.setLookAheadSeconds(DriveFollowCamera.lookAheadSeconds)
+                    followLatestLocation()
                     updateRoadSpeed()
                 } else {
                     projectedCell = nil
+                    roadMonitor.setLookAheadSeconds(nil)
                     cameraAlerts.stop(); roadMonitor.suspend(); stopNavigation(); follow = true; followLatestLocation()
                 }
                 updateDrivingLocation()
@@ -125,6 +128,9 @@ private struct LiveCheckInMap: View {
                 if phase != .active { guidance.suspend(); cameraAlerts.suspend(); roadMonitor.suspend() }
                 if phase == .active, navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if phase == .active, navigation.screen == .map, follow {
+                    if navigation.driveMode, !guidance.active {
+                        roadMonitor.setLookAheadSeconds(DriveFollowCamera.lookAheadSeconds)
+                    }
                     followLatestLocation()
                     tracker.refreshMapLocation()
                 }
@@ -155,6 +161,9 @@ private struct LiveCheckInMap: View {
             .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
             .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
                 if let reading = roadMonitor.currentReading { guidance.acceptLiveRoadLimit(reading) }
+            }
+            .onReceive(roadMonitor.$roadAhead) { _ in
+                if follow, navigation.driveMode, navigation.screen == .map { followLatestLocation() }
             }
     }
 
@@ -284,9 +293,6 @@ private struct LiveCheckInMap: View {
             let interval = tracker.intervalMinutes
             let timer = CheckInTimerState(anchor: anchor, intervalMinutes: interval, now: now)
             let preview = projectedCheckIn(timer: timer, now: now)
-            let lookAhead = tracker.trackingEnabled && scenePhase == .active && !guidance.active
-                && timer.remaining > 0 && timer.remaining <= CheckInTimerState.previewWindow
-            let deadline = lookAhead ? anchor?.addingTimeInterval(Double(interval * 60)) : nil
             Button { tracker.checkInNow() } label: {
                 ZStack {
                     Circle().stroke(Theme.line, lineWidth: 5)
@@ -303,8 +309,6 @@ private struct LiveCheckInMap: View {
                 .background(Theme.surface, in: Circle())
             }
             .disabled(tracker.checkingIn)
-            .onChange(of: deadline, initial: true) { _, date in roadMonitor.setPreviewDeadline(date) }
-            .onDisappear { roadMonitor.setPreviewDeadline(nil) }
             .onChange(of: preview, initial: true) { _, cell in projectedCell = cell }
             .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.countdown.accessibility). Tap to check in now.")
         }
@@ -439,6 +443,9 @@ private struct LiveCheckInMap: View {
         privacy.monitorCameras = navigation.driveMode
         privacy.nearby(currentDrivePoint)
         tracker.setMapVisible(true)
+        if navigation.driveMode, !guidance.active {
+            roadMonitor.setLookAheadSeconds(DriveFollowCamera.lookAheadSeconds)
+        }
         updateDrivingLocation()
         applyFocusIfNeeded()
         if follow {
@@ -493,11 +500,12 @@ private struct LiveCheckInMap: View {
     private func followLatestLocation() {
         if navigation.driveMode || guidance.active, let fix = liveLocation.fix,
            DrivePoint(lat: fix.latitude, lon: fix.longitude).valid {
+            let now = Date()
+            let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
             let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
-            let distance = DriveFollowCamera.distance(speed: fix.speed)
-            let lookAt = DriveFollowCamera.lookAt(
-                from: DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: heading, distance: distance)
-            let target = DriveFollowPose(point: lookAt, heading: heading, distance: distance, pitch: DriveFollowCamera.pitch)
+            let ahead = guidance.projectedPoint(fix: fix, now: now, seconds: DriveFollowCamera.lookAheadSeconds,
+                                                roadAhead: roadMonitor.roadAhead)
+            let target = DriveFollowCamera.pose(user: user, ahead: ahead, fallbackHeading: heading, speed: fix.speed)
             followTarget = target
             if followPose == nil {
                 if let current = viewport.camera {

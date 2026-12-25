@@ -178,22 +178,68 @@ enum DriveGeometry {
     }
 }
 
-/// Drive-mode follow camera. The look-at point sits ahead of the driver so
-/// the person appears lower on screen, and the pitch looks farther down the road.
+/// Drive-mode follow camera. The look-at point and zoom keep the cell about
+/// 60 seconds ahead near the top of the screen, including around corners.
 enum DriveFollowCamera {
     static let pitch = 64.0
+    static let lookAheadSeconds: TimeInterval = 60
+    static let lookAtFraction = 0.34
     static let lookAheadFraction = 0.22
-    static let blendSeconds = 0.28
+    static let blendSeconds = 0.55
+    static let minDistance = 480.0
+    static let maxDistance = 3000.0
+    static let distancePerMeter = 1.28
+    static let stoppedSpan = 90.0
 
-    static func distance(speed: Double?) -> Double {
-        min(1800, max(650, 650 + max(0, speed ?? 0) * 25))
+    static func distance(forSpan span: Double) -> Double {
+        min(maxDistance, max(minDistance, max(stoppedSpan, span) * distancePerMeter))
     }
 
     static func lookAt(from point: DrivePoint, heading: Double, distance: Double) -> DrivePoint {
         guard point.valid, heading.isFinite, distance.isFinite else { return point }
-        let course = (heading.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
+        let course = normalizedHeading(heading)
         let meters = max(0, distance) * lookAheadFraction
         return DriveGeometry.advance(point, heading: course, meters: meters) ?? point
+    }
+
+    static func pose(user: DrivePoint, ahead: DrivePoint?, fallbackHeading: Double, speed: Double?) -> DriveFollowPose {
+        let fallback = normalizedHeading(fallbackHeading)
+        var heading = fallback
+        var span = max(stoppedSpan, max(0, speed ?? 0) * lookAheadSeconds)
+        var target: DrivePoint?
+        if let ahead, ahead.valid {
+            let measured = LocalRouteRefinement.distance(user, ahead)
+            if measured >= 12 {
+                heading = bearing(from: user, to: ahead)
+                span = max(stoppedSpan, measured)
+                target = ahead
+            }
+        }
+        let distance = distance(forSpan: span)
+        let lookAt: DrivePoint
+        if let target {
+            lookAt = interpolate(user, target, lookAtFraction)
+        } else {
+            lookAt = Self.lookAt(from: user, heading: heading, distance: distance)
+        }
+        return DriveFollowPose(point: lookAt, heading: heading, distance: distance, pitch: pitch)
+    }
+
+    static func bearing(from: DrivePoint, to: DrivePoint) -> Double {
+        let scale = cos((from.lat + to.lat) * .pi / 360)
+        let dx = (to.lon - from.lon) * scale
+        let dy = to.lat - from.lat
+        return normalizedHeading(atan2(dx, dy) * 180 / .pi)
+    }
+
+    static func interpolate(_ a: DrivePoint, _ b: DrivePoint, _ fraction: Double) -> DrivePoint {
+        let t = min(1, max(0, fraction))
+        return DrivePoint(lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t)
+    }
+
+    static func normalizedHeading(_ heading: Double) -> Double {
+        guard heading.isFinite else { return 0 }
+        return (heading.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
     }
 
     static func headingDelta(from: Double, to: Double) -> Double {
@@ -202,7 +248,7 @@ enum DriveFollowCamera {
 
     static func blendHeading(from: Double, to: Double, fraction: Double) -> Double {
         let t = min(1, max(0, fraction))
-        return (from + headingDelta(from: from, to: to) * t + 360).truncatingRemainder(dividingBy: 360)
+        return normalizedHeading(from + headingDelta(from: from, to: to) * t)
     }
 
     static func blend(_ current: DriveFollowPose, toward target: DriveFollowPose, elapsed: TimeInterval) -> DriveFollowPose {
@@ -393,10 +439,18 @@ final class DriveNavigation: ObservableObject {
     /// estimate backwards between GPS updates. Never advance guidance or save it.
     func checkInProjection(fix: LocationFix?, timer: CheckInTimerState, now: Date,
                            roadAhead: DriveRoadAhead? = nil) -> DrivePoint? {
-        guard timer.remaining > 0, timer.remaining <= CheckInTimerState.previewWindow, let fix, usable(fix, now: now),
+        guard timer.remaining > 0, timer.remaining <= CheckInTimerState.previewWindow else { return nil }
+        return projectedPoint(fix: fix, now: now, seconds: timer.remaining, roadAhead: roadAhead)
+    }
+
+    /// Same path logic as the check-in preview, for a fixed look-ahead such as
+    /// the drive camera's 60-second point.
+    func projectedPoint(fix: LocationFix?, now: Date, seconds: TimeInterval,
+                        roadAhead: DriveRoadAhead? = nil) -> DrivePoint? {
+        guard seconds > 0, let fix, usable(fix, now: now),
               let speed = fix.speed, speed.isFinite, speed >= 0 else { return nil }
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
-        let meters = speed * max(0, timer.remaining + now.timeIntervalSince(fix.timestamp))
+        let meters = speed * max(0, seconds + now.timeIntervalSince(fix.timestamp))
         guard meters > 0 else { return point }
         if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0,
            distances.count >= 2, let total = distances.last {

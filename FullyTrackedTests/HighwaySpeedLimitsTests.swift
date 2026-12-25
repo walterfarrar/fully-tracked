@@ -51,7 +51,7 @@ final class HighwaySpeedLimitsTests: XCTestCase {
     }
 
     @MainActor
-    func testRoadMonitorLoadsOnlyInsidePreviewWindowAndClearsOnReset() async throws {
+    func testRoadMonitorLoadsLookAheadAndClearsOnReset() async throws {
         let index = try XCTUnwrap(HighwaySpeedLimits.bundled)
         let samples = fixes
         let last = try XCTUnwrap(samples.last)
@@ -65,10 +65,10 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         XCTAssertNil(monitor.roadAhead)
         let ready = expectation(description: "Road geometry loaded")
         let preview = monitor.$roadAhead.compactMap { $0 }.prefix(1).sink { _ in ready.fulfill() }
-        monitor.setPreviewDeadline(last.timestamp.addingTimeInterval(30))
+        monitor.setLookAheadSeconds(30)
         await fulfillment(of: [ready], timeout: 2)
         XCTAssertNotNil(monitor.roadAhead?.project(last, meters: 420))
-        monitor.setPreviewDeadline(nil)
+        monitor.setLookAheadSeconds(nil)
         XCTAssertNil(monitor.roadAhead)
         XCTAssertEqual(monitor.limit, reading.limit)
         match.cancel()

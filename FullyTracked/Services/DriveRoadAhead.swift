@@ -40,7 +40,7 @@ struct DriveRoadAhead {
            path.project(from: road.point, course: road.heading, meters: meters) != nil { return path }
         guard !road.id.hasPrefix("hpms-"), road.learnable || road.isSectionLimit,
               let end = DriveGeometry.advance(road.point, heading: road.heading,
-                  meters: min(2_000, meters * 1.2 + 50)) else { return nil }
+                  meters: min(2_800, meters * 1.2 + 50)) else { return nil }
 
         // Live map matching ends at the last fix. Probe ahead locally, then
         // verify the directed edges so a turn toward the probe can't become
@@ -58,7 +58,7 @@ struct DriveRoadAhead {
               let legs = trip["legs"] as? [[String: Any]], legs.count == 1,
               let encoded = legs[0]["shape"] as? String else { return nil }
         let shape = try PrivacyRouting.decodePolyline(encoded)
-        guard (2...500).contains(shape.count), (DriveGeometry.distances(shape).last ?? 0) < 3_000 else { return nil }
+        guard (2...500).contains(shape.count), (DriveGeometry.distances(shape).last ?? 0) < 4_000 else { return nil }
         var payload = DriveRoadMetadata.payload(shape: shape)
         payload["filters"] = ["action": "include", "attributes": ["shape", "edge.id", "edge.way_id",
             "edge.names", "edge.use", "edge.roundabout", "edge.begin_shape_index", "edge.end_shape_index"]]
