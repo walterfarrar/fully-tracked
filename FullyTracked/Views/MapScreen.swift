@@ -274,7 +274,7 @@ private struct LiveCheckInMap: View {
             let timer = CheckInTimerState(anchor: anchor, intervalMinutes: interval, now: now)
             let preview = projectedCheckIn(timer: timer, now: now)
             let lookAhead = tracker.trackingEnabled && scenePhase == .active && !guidance.active
-                && timer.remaining > 0 && timer.remaining <= 30
+                && timer.remaining > 0 && timer.remaining <= CheckInTimerState.previewWindow
             let deadline = lookAhead ? anchor?.addingTimeInterval(Double(interval * 60)) : nil
             Button { tracker.checkInNow() } label: {
                 ZStack {
@@ -482,9 +482,13 @@ private struct LiveCheckInMap: View {
     private func followLatestLocation() {
         if navigation.driveMode || guidance.active, let fix = liveLocation.fix,
            DrivePoint(lat: fix.latitude, lon: fix.longitude).valid {
+            let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
+            let distance = DriveFollowCamera.distance(speed: fix.speed)
+            let lookAt = DriveFollowCamera.lookAt(
+                from: DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: heading, distance: distance)
             withAnimation(.linear(duration: 0.8)) {
-                camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
-                    distance: min(1800, max(650, 650 + (fix.speed ?? 0) * 25)), heading: guidance.active && !guidance.arrived ? guidance.heading : driveHeading, pitch: 55))
+                camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: lookAt.lat, longitude: lookAt.lon),
+                    distance: distance, heading: heading, pitch: DriveFollowCamera.pitch))
             }
             return
         }

@@ -45,6 +45,9 @@ enum LocationCheckInPolicy {
 /// The ring follows the check cadence. Reaching full means a check is due.
 /// A same-cell check may still skip the save.
 struct CheckInTimerState {
+    /// Drive outlines the predicted check-in cell during this final window.
+    static let previewWindow: TimeInterval = 60
+
     let progress: Double
     let remaining: TimeInterval
 

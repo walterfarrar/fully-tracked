@@ -191,22 +191,22 @@ final class DriveNavigationTests: XCTestCase {
     func testCheckInProjectionUsesCadenceWindowAndFixTime() throws {
         let navigation = DriveNavigation(profile: profile)
         let anchor = Date()
-        let reading = fix(0, at: anchor.addingTimeInterval(28), speed: 10)
+        let reading = fix(0, at: anchor.addingTimeInterval(58), speed: 10)
         func projection(at elapsed: Double, using sample: LocationFix) -> DrivePoint? {
             let now = anchor.addingTimeInterval(elapsed)
-            let timer = CheckInTimerState(anchor: anchor, intervalMinutes: 1, now: now)
+            let timer = CheckInTimerState(anchor: anchor, intervalMinutes: 2, now: now)
             return navigation.checkInProjection(fix: sample, timer: timer, now: now)
         }
-        XCTAssertNil(projection(at: 29.99, using: reading))
-        let predicted = try XCTUnwrap(projection(at: 30, using: reading))
-        XCTAssertEqual(predicted.lon, point(320).lon, accuracy: 1e-9)
+        XCTAssertNil(projection(at: 59.99, using: reading))
+        let predicted = try XCTUnwrap(projection(at: 60, using: reading))
+        XCTAssertEqual(predicted.lon, point(620).lon, accuracy: 1e-9)
         XCTAssertEqual(predicted.lat, 0, accuracy: 1e-9)
-        XCTAssertEqual(projection(at: 32, using: reading), predicted)
-        XCTAssertNil(projection(at: 39, using: reading), "Stale GPS")
-        let final = fix(100, at: anchor.addingTimeInterval(59), speed: 10)
-        XCTAssertNotNil(projection(at: 59.9, using: final))
-        XCTAssertNil(projection(at: 60, using: final))
-        XCTAssertNil(projection(at: 61, using: final))
+        XCTAssertEqual(projection(at: 62, using: reading), predicted)
+        XCTAssertNil(projection(at: 69, using: reading), "Stale GPS")
+        let final = fix(100, at: anchor.addingTimeInterval(119), speed: 10)
+        XCTAssertNotNil(projection(at: 119.9, using: final))
+        XCTAssertNil(projection(at: 120, using: final))
+        XCTAssertNil(projection(at: 121, using: final))
     }
 
     func testCheckInProjectionRequiresReliableMotionUnlessStopped() {
@@ -286,6 +286,26 @@ final class DriveNavigationTests: XCTestCase {
         let fallback = try XCTUnwrap(navigation.checkInProjection(fix: offRoute, timer: timer, now: later))
         XCTAssertEqual(fallback.lon, point(250).lon, accuracy: 1e-9)
         navigation.stop()
+    }
+
+    func testDriveFollowCameraLooksAheadAndKeepsTheDriverOnScreen() throws {
+        let origin = point(0)
+        let close = DriveFollowCamera.distance(speed: 0)
+        let far = DriveFollowCamera.distance(speed: 40)
+        XCTAssertEqual(close, 650)
+        XCTAssertEqual(far, 1650)
+        XCTAssertGreaterThan(DriveFollowCamera.pitch, 55)
+        let east = DriveFollowCamera.lookAt(from: origin, heading: 90, distance: close)
+        XCTAssertEqual(east.lat, origin.lat, accuracy: 1e-9)
+        XCTAssertEqual(LocalRouteRefinement.distance(origin, east), close * DriveFollowCamera.lookAheadFraction, accuracy: 0.5)
+        XCTAssertGreaterThan(east.lon, origin.lon)
+        let north = DriveFollowCamera.lookAt(from: origin, heading: 0, distance: far)
+        XCTAssertEqual(north.lon, origin.lon, accuracy: 1e-9)
+        XCTAssertGreaterThan(north.lat, origin.lat)
+        XCTAssertGreaterThan(LocalRouteRefinement.distance(origin, north), LocalRouteRefinement.distance(origin, east))
+        let wrapped = DriveFollowCamera.lookAt(from: origin, heading: 450, distance: close)
+        XCTAssertEqual(wrapped.lon, east.lon, accuracy: 1e-9)
+        XCTAssertEqual(DriveFollowCamera.lookAt(from: origin, heading: .nan, distance: close), origin)
     }
 
     func testRouteWindowIncludesExactBoundaryAndSkipsDuplicatePoints() throws {

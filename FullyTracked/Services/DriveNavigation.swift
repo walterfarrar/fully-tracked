@@ -178,6 +178,24 @@ enum DriveGeometry {
     }
 }
 
+/// Drive-mode follow camera. The look-at point sits ahead of the driver so
+/// the person appears lower on screen, and the pitch looks farther down the road.
+enum DriveFollowCamera {
+    static let pitch = 64.0
+    static let lookAheadFraction = 0.30
+
+    static func distance(speed: Double?) -> Double {
+        min(1800, max(650, 650 + max(0, speed ?? 0) * 25))
+    }
+
+    static func lookAt(from point: DrivePoint, heading: Double, distance: Double) -> DrivePoint {
+        guard point.valid, heading.isFinite, distance.isFinite else { return point }
+        let course = (heading.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
+        let meters = max(0, distance) * lookAheadFraction
+        return DriveGeometry.advance(point, heading: course, meters: meters) ?? point
+    }
+}
+
 /// Foreground guidance state, independent of journal/check-in persistence.
 @MainActor
 final class DriveNavigation: ObservableObject {
@@ -337,7 +355,7 @@ final class DriveNavigation: ObservableObject {
     /// estimate backwards between GPS updates. Never advance guidance or save it.
     func checkInProjection(fix: LocationFix?, timer: CheckInTimerState, now: Date,
                            roadAhead: DriveRoadAhead? = nil) -> DrivePoint? {
-        guard timer.remaining > 0, timer.remaining <= 30, let fix, usable(fix, now: now),
+        guard timer.remaining > 0, timer.remaining <= CheckInTimerState.previewWindow, let fix, usable(fix, now: now),
               let speed = fix.speed, speed.isFinite, speed >= 0 else { return nil }
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let meters = speed * max(0, timer.remaining + now.timeIntervalSince(fix.timestamp))
