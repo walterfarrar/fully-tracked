@@ -35,6 +35,10 @@ private struct LiveCheckInMap: View {
     @State private var projectedCell: HeatCell?
     @State private var signalTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var cameraTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
+    @State private var followTimer = Timer.publish(every: 1.0 / 30.0, on: .main, in: .common).autoconnect()
+    @State private var followPose: DriveFollowPose?
+    @State private var followTarget: DriveFollowPose?
+    @State private var lastFollowTick: Date?
     @State private var appliedToken: UUID?
     @State private var cellToClear: HeatCell?
     @State private var clearError = ""
@@ -97,6 +101,7 @@ private struct LiveCheckInMap: View {
             .onDisappear {
                 guidance.stop(); cameraAlerts.stop(); roadMonitor.suspend(); privacy.monitorCameras = false
                 projectedCell = nil
+                followPose = nil; followTarget = nil; lastFollowTick = nil
                 navigation.driveMode = false; tracker.setMapVisible(false)
             }
             .onChange(of: navigation.driveMode) { _, enabled in
@@ -111,6 +116,9 @@ private struct LiveCheckInMap: View {
                 updateDrivingLocation()
             }
             .onChange(of: cameraSounds) { _, enabled in if !enabled { cameraAlerts.mute() } }
+            .onChange(of: follow) { _, enabled in
+                if !enabled { followPose = nil; lastFollowTick = nil }
+            }
             .onChange(of: scenePhase) { _, phase in
                 tracker.setMapVisible(phase == .active && navigation.screen == .map)
                 updateDrivingLocation()
@@ -140,6 +148,9 @@ private struct LiveCheckInMap: View {
                 guard scenePhase == .active, navigation.screen == .map else { return }
                 privacy.nearby(currentDrivePoint)
                 if let region = viewport.region { privacy.updateCameraAim(in: region) }
+            }
+            .onReceive(followTimer) { now in
+                stepFollowCamera(now: now)
             }
             .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
             .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
@@ -486,12 +497,22 @@ private struct LiveCheckInMap: View {
             let distance = DriveFollowCamera.distance(speed: fix.speed)
             let lookAt = DriveFollowCamera.lookAt(
                 from: DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: heading, distance: distance)
-            withAnimation(.linear(duration: 0.8)) {
-                camera = .camera(MapCamera(centerCoordinate: CLLocationCoordinate2D(latitude: lookAt.lat, longitude: lookAt.lon),
-                    distance: distance, heading: heading, pitch: DriveFollowCamera.pitch))
+            let target = DriveFollowPose(point: lookAt, heading: heading, distance: distance, pitch: DriveFollowCamera.pitch)
+            followTarget = target
+            if followPose == nil {
+                if let current = viewport.camera {
+                    followPose = DriveFollowPose(
+                        point: DrivePoint(lat: current.centerCoordinate.latitude, lon: current.centerCoordinate.longitude),
+                        heading: current.heading, distance: current.distance, pitch: current.pitch)
+                } else {
+                    followPose = target
+                    applyFollowPose(target)
+                }
             }
+            if lastFollowTick == nil { lastFollowTick = Date() }
             return
         }
+        followPose = nil; followTarget = nil; lastFollowTick = nil
         let fallback: MapCameraPosition
         if let fix = liveLocation.fix,
            fix.latitude >= -90, fix.latitude <= 90,
@@ -504,6 +525,24 @@ private struct LiveCheckInMap: View {
             fallback = .automatic
         }
         camera = .userLocation(fallback: fallback)
+    }
+
+    private func stepFollowCamera(now: Date) {
+        guard follow, scenePhase == .active, navigation.screen == .map,
+              navigation.driveMode || guidance.active,
+              var pose = followPose, let target = followTarget else { return }
+        let elapsed = lastFollowTick.map { now.timeIntervalSince($0) } ?? (1.0 / 30.0)
+        lastFollowTick = now
+        pose = DriveFollowCamera.blend(pose, toward: target, elapsed: min(0.12, max(0, elapsed)))
+        guard pose != followPose else { return }
+        followPose = pose
+        applyFollowPose(pose)
+    }
+
+    private func applyFollowPose(_ pose: DriveFollowPose) {
+        camera = .camera(MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: pose.point.lat, longitude: pose.point.lon),
+            distance: pose.distance, heading: pose.heading, pitch: pose.pitch))
     }
 
     private var navigationBanner: some View {

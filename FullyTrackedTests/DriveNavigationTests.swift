@@ -306,6 +306,16 @@ final class DriveNavigationTests: XCTestCase {
         let wrapped = DriveFollowCamera.lookAt(from: origin, heading: 450, distance: close)
         XCTAssertEqual(wrapped.lon, east.lon, accuracy: 1e-9)
         XCTAssertEqual(DriveFollowCamera.lookAt(from: origin, heading: .nan, distance: close), origin)
+        XCTAssertLessThan(DriveFollowCamera.lookAheadFraction, 0.30)
+        let start = DriveFollowPose(point: origin, heading: 350, distance: close, pitch: 55)
+        let end = DriveFollowPose(point: east, heading: 10, distance: far, pitch: DriveFollowCamera.pitch)
+        let mid = DriveFollowCamera.blend(start, toward: end, elapsed: 0.14)
+        XCTAssertGreaterThan(mid.point.lon, start.point.lon)
+        XCTAssertLessThan(mid.point.lon, end.point.lon)
+        XCTAssertGreaterThan(mid.heading, 350)
+        XCTAssertLessThan(DriveFollowCamera.headingDelta(from: mid.heading, to: 10), 20)
+        XCTAssertEqual(DriveFollowCamera.blend(start, toward: end, elapsed: 2), end)
+        XCTAssertEqual(DriveFollowCamera.blendHeading(from: 350, to: 10, fraction: 0.5), 0, accuracy: 0.001)
     }
 
     func testRouteWindowIncludesExactBoundaryAndSkipsDuplicatePoints() throws {

@@ -182,7 +182,8 @@ enum DriveGeometry {
 /// the person appears lower on screen, and the pitch looks farther down the road.
 enum DriveFollowCamera {
     static let pitch = 64.0
-    static let lookAheadFraction = 0.30
+    static let lookAheadFraction = 0.22
+    static let blendSeconds = 0.28
 
     static func distance(speed: Double?) -> Double {
         min(1800, max(650, 650 + max(0, speed ?? 0) * 25))
@@ -193,6 +194,43 @@ enum DriveFollowCamera {
         let course = (heading.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
         let meters = max(0, distance) * lookAheadFraction
         return DriveGeometry.advance(point, heading: course, meters: meters) ?? point
+    }
+
+    static func headingDelta(from: Double, to: Double) -> Double {
+        (to - from + 540).truncatingRemainder(dividingBy: 360) - 180
+    }
+
+    static func blendHeading(from: Double, to: Double, fraction: Double) -> Double {
+        let t = min(1, max(0, fraction))
+        return (from + headingDelta(from: from, to: to) * t + 360).truncatingRemainder(dividingBy: 360)
+    }
+
+    static func blend(_ current: DriveFollowPose, toward target: DriveFollowPose, elapsed: TimeInterval) -> DriveFollowPose {
+        let fraction = 1 - exp(-max(0, elapsed) / blendSeconds)
+        if fraction >= 0.995 || current.isNear(target) { return target }
+        return DriveFollowPose(
+            point: DrivePoint(
+                lat: current.point.lat + (target.point.lat - current.point.lat) * fraction,
+                lon: current.point.lon + (target.point.lon - current.point.lon) * fraction
+            ),
+            heading: blendHeading(from: current.heading, to: target.heading, fraction: fraction),
+            distance: current.distance + (target.distance - current.distance) * fraction,
+            pitch: current.pitch + (target.pitch - current.pitch) * fraction
+        )
+    }
+}
+
+struct DriveFollowPose: Equatable {
+    var point: DrivePoint
+    var heading: Double
+    var distance: Double
+    var pitch: Double
+
+    func isNear(_ other: DriveFollowPose) -> Bool {
+        LocalRouteRefinement.distance(point, other.point) < 0.4
+            && abs(DriveFollowCamera.headingDelta(from: heading, to: other.heading)) < 0.2
+            && abs(distance - other.distance) < 1
+            && abs(pitch - other.pitch) < 0.2
     }
 }
 
