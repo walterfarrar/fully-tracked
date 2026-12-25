@@ -215,7 +215,7 @@ final class DriveRoadMonitor: ObservableObject {
             guard !Task.isCancelled else { return }
             previewTask = nil
             guard let result, let latest = fixes.last, let speed = latest.speed,
-                  let currentReading, let lookAheadSeconds, result.matches(currentReading),
+                  let currentReading, result.matches(currentReading),
                   result.project(latest, meters: speed * lookAheadSeconds) != nil
             else { return }
             roadAhead = result
