@@ -80,7 +80,7 @@ The read happens once each time that iOS app opens, then about every 30 minutes 
 
 ## Map
 
-The iPhone map uses MapLibre Native with OpenFreeMap vector tiles. Its light map style draws saved check-in colors beneath roads, labels and buildings. Building heights come from the tile data and are visible when the map is tilted in Drive. The browser preview uses Leaflet with OpenStreetMap tiles. The map centers on the current location even before the first saved check-in.
+The iPhone map uses MapLibre Native with OpenFreeMap vector tiles. Its dark background and outlined roads keep streets visible over saved check-in colors. Follow Me, saved locations and Drive use a tilted view to show 3D buildings up close where tile coverage allows. Drag vertically with two fingers to adjust the tilt. Route overviews open flat. The browser preview uses Leaflet with OpenStreetMap tiles. The map centers on the current location even before the first saved check-in.
 
 Zoom out to see saved check-ins by U.S. county, then by state. Each layer scales to the highest check-in count in your history, up to **8,794 per county** or **55,293 per state**. The legend shows the current maximum. A plus sign means the scale has reached its limit. Panning keeps colors consistent, and logarithmic shading keeps infrequent visits visible. Every saved check-in contributes to both totals. Zoom back in to see and clear individual cells. Drive mode keeps the cell view.
 

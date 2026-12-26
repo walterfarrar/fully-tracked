@@ -1,7 +1,7 @@
 {
   "version": 8,
   "name": "Fully Tracked",
-  "light": {"anchor": "map", "position": [1.5, 210, 38], "color": "#fff4df", "intensity": 0.4},
+  "light": {"anchor": "map", "position": [1.5, 220, 56], "color": "#ffefd9", "intensity": 0.64},
   "sources": {
     "openmaptiles": {"type": "vector", "url": "https://tiles.openfreemap.org/planet"},
     "check-ins": {
@@ -17,7 +17,7 @@
   },
   "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
   "layers": [
-    {"id": "land", "type": "background", "paint": {"background-color": "#f3eee4"}},
+    {"id": "land", "type": "background", "paint": {"background-color": "#191d23"}},
     {
       "id": "residential",
       "type": "fill",
@@ -25,7 +25,7 @@
       "source-layer": "landuse",
       "minzoom": 9,
       "filter": ["in", ["get", "class"], ["literal", ["residential", "commercial", "industrial"]]],
-      "paint": {"fill-color": ["match", ["get", "class"], "industrial", "#eae4df", "#eee8de"]}
+      "paint": {"fill-color": ["match", ["get", "class"], "industrial", "#2b2932", "#23262c"]}
     },
     {
       "id": "green-space",
@@ -34,7 +34,7 @@
       "source-layer": "landcover",
       "filter": ["in", ["get", "class"], ["literal", ["wood", "grass", "farmland"]]],
       "paint": {
-        "fill-color": ["match", ["get", "class"], "wood", "#cfdac6", "farmland", "#e8e6d0", "#dbe3cc"],
+        "fill-color": ["match", ["get", "class"], "wood", "#16332f", "farmland", "#29302a", "#223932"],
         "fill-opacity": 0.76
       }
     },
@@ -44,14 +44,14 @@
       "source": "openmaptiles",
       "source-layer": "park",
       "minzoom": 6,
-      "paint": {"fill-color": "#dae5cb", "fill-opacity": 0.72}
+      "paint": {"fill-color": "#21453b", "fill-opacity": 0.72}
     },
     {
       "id": "water",
       "type": "fill",
       "source": "openmaptiles",
       "source-layer": "water",
-      "paint": {"fill-color": "#accbd0"}
+      "paint": {"fill-color": "#103855"}
     },
     {
       "id": "streams",
@@ -60,7 +60,7 @@
       "source-layer": "waterway",
       "minzoom": 8,
       "paint": {
-        "line-color": "#accbd0",
+        "line-color": "#103855",
         "line-width": ["interpolate", ["linear"], ["zoom"], 9, 0.6, 17, 2]
       }
     },
@@ -98,7 +98,7 @@
       "source": "openmaptiles",
       "source-layer": "building",
       "minzoom": 13,
-      "paint": {"fill-color": "#d9d2c7", "fill-outline-color": "#c6beb1"}
+      "paint": {"fill-color": "#373e4b", "fill-outline-color": "#495363"}
     },
     {
       "id": "runways",
@@ -108,7 +108,7 @@
       "minzoom": 11,
       "filter": ["in", ["get", "class"], ["literal", ["runway", "taxiway"]]],
       "paint": {
-        "line-color": "#bdbbb8",
+        "line-color": "#767d88",
         "line-width": ["interpolate", ["linear"], ["zoom"], 11, 1, 17, 10]
       }
     },
@@ -121,9 +121,22 @@
       "filter": ["in", ["get", "class"], ["literal", ["path", "pedestrian"]]],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#a5a69a",
+        "line-color": "#8c9997",
         "line-width": ["interpolate", ["linear"], ["zoom"], 14, 0.6, 18, 2],
         "line-dasharray": [2, 2]
+      }
+    },
+    {
+      "id": "service-roads",
+      "type": "line",
+      "source": "openmaptiles",
+      "source-layer": "transportation",
+      "minzoom": 14,
+      "filter": ["in", ["get", "class"], ["literal", ["service", "track"]]],
+      "layout": {"line-cap": "round", "line-join": "round"},
+      "paint": {
+        "line-color": "#72808e",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 14, 0.9, 16, 2, 19, 8]
       }
     },
     {
@@ -135,12 +148,12 @@
       "filter": [
         "in",
         ["get", "class"],
-        ["literal", ["minor", "service", "track", "living_street", "residential", "unclassified"]]
+        ["literal", ["minor", "living_street", "residential", "unclassified"]]
       ],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#c3bbae",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1, 15, 3.3, 19, 14]
+        "line-color": "#0f141c",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1.8, 15, 5, 19, 17]
       }
     },
     {
@@ -152,12 +165,12 @@
       "filter": [
         "in",
         ["get", "class"],
-        ["literal", ["minor", "service", "track", "living_street", "residential", "unclassified"]]
+        ["literal", ["minor", "living_street", "residential", "unclassified"]]
       ],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#fffcf6",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.5, 15, 2.3, 19, 12.5]
+        "line-color": "#939faa",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.9, 15, 3, 19, 13.5]
       }
     },
     {
@@ -169,8 +182,8 @@
       "filter": ["in", ["get", "class"], ["literal", ["trunk", "primary", "secondary", "tertiary"]]],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#bcb3a6",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 6, 0.6, 12, 2.1, 16, 7.3, 19, 20]
+        "line-color": "#10141a",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 6, 0.75, 12, 3, 14, 5.4, 16, 9, 19, 22]
       }
     },
     {
@@ -182,8 +195,8 @@
       "filter": ["in", ["get", "class"], ["literal", ["trunk", "primary", "secondary", "tertiary"]]],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#fffcf2",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 6, 0.25, 12, 1.3, 16, 5.7, 19, 17.5]
+        "line-color": "#c8c2b9",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 6, 0.4, 12, 1.55, 14, 3.4, 16, 6.5, 19, 18]
       }
     },
     {
@@ -195,8 +208,8 @@
       "filter": ["in", ["get", "class"], ["literal", ["motorway"]]],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#b6a382",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 4, 0.6, 9, 1.6, 14, 5.4, 18, 13.6]
+        "line-color": "#30231c",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 4, 0.8, 9, 2.5, 14, 6.8, 18, 16]
       }
     },
     {
@@ -208,8 +221,8 @@
       "filter": ["in", ["get", "class"], ["literal", ["motorway"]]],
       "layout": {"line-cap": "round", "line-join": "round"},
       "paint": {
-        "line-color": "#f9e5bf",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 4, 0.2, 9, 0.85, 14, 3.9, 18, 11.8]
+        "line-color": "#efb869",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 4, 0.4, 9, 1.25, 14, 4.6, 18, 12.5]
       }
     },
     {
@@ -220,7 +233,7 @@
       "minzoom": 11,
       "filter": ["in", ["get", "class"], ["literal", ["rail"]]],
       "paint": {
-        "line-color": "#96938f",
+        "line-color": "#796e78",
         "line-width": ["interpolate", ["linear"], ["zoom"], 11, 0.6, 17, 1.5],
         "line-dasharray": [4, 2]
       }
@@ -236,7 +249,7 @@
         ["!=", ["get", "maritime"], 1]
       ],
       "paint": {
-        "line-color": "#8d898a",
+        "line-color": "#838697",
         "line-width": ["interpolate", ["linear"], ["zoom"], 2, 0.55, 9, 1.15],
         "line-dasharray": [4, 2]
       }
@@ -246,10 +259,10 @@
       "type": "fill-extrusion",
       "source": "openmaptiles",
       "source-layer": "building",
-      "minzoom": 14.5,
+      "minzoom": 14,
       "filter": ["!=", ["get", "hide_3d"], true],
       "paint": {
-        "fill-extrusion-color": "#d7cdbf",
+        "fill-extrusion-color": "#515f77",
         "fill-extrusion-height": ["max", ["number", ["get", "render_height"], 5], 0],
         "fill-extrusion-base": [
           "min",
@@ -276,21 +289,21 @@
       "type": "line",
       "source": "route",
       "layout": {"line-cap": "round", "line-join": "round"},
-      "paint": {"line-color": "#fbfdff", "line-width": 9}
+      "paint": {"line-color": "#092858", "line-width": 9}
     },
     {
       "id": "route",
       "type": "line",
       "source": "route",
       "layout": {"line-cap": "round", "line-join": "round"},
-      "paint": {"line-color": "#1665cf", "line-width": 5.5}
+      "paint": {"line-color": "#51b4ff", "line-width": 5.5}
     },
     {
       "id": "predicted-cell",
       "type": "line",
       "source": "predicted-cell",
       "layout": {"line-cap": "round", "line-join": "round"},
-      "paint": {"line-color": "#ed8a17", "line-width": 4}
+      "paint": {"line-color": "#ff9c39", "line-width": 4}
     },
     {
       "id": "water-names",
@@ -304,7 +317,7 @@
         "text-font": ["Noto Sans Regular"],
         "text-size": 11
       },
-      "paint": {"text-color": "#456a72", "text-halo-color": "#d5e6e5", "text-halo-width": 1.4}
+      "paint": {"text-color": "#8dcce8", "text-halo-color": "#09283e", "text-halo-width": 1.6}
     },
     {
       "id": "street-names",
@@ -316,9 +329,10 @@
         "text-field": ["coalesce", ["get", "name:en"], ["get", "name"], ""],
         "text-font": ["Noto Sans Regular"],
         "symbol-placement": "line",
-        "text-size": ["interpolate", ["linear"], ["zoom"], 13, 10, 17, 13]
+        "text-pitch-alignment": "viewport",
+        "text-size": ["interpolate", ["linear"], ["zoom"], 13, 11, 17, 13]
       },
-      "paint": {"text-color": "#343d40", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#f5f2eb", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     },
     {
       "id": "neighborhoods",
@@ -333,7 +347,7 @@
         "text-size": 11,
         "text-letter-spacing": 0.03
       },
-      "paint": {"text-color": "#536064", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#c3cbd5", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     },
     {
       "id": "towns",
@@ -348,7 +362,7 @@
         "text-size": ["interpolate", ["linear"], ["zoom"], 8, 10, 15, 15],
         "text-max-width": 9
       },
-      "paint": {"text-color": "#343d40", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#f5f2eb", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     },
     {
       "id": "cities",
@@ -363,7 +377,7 @@
         "text-size": ["interpolate", ["linear"], ["zoom"], 4, 11, 12, 17],
         "text-max-width": 9
       },
-      "paint": {"text-color": "#343d40", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#f5f2eb", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     },
     {
       "id": "states",
@@ -379,7 +393,7 @@
         "text-transform": "uppercase",
         "text-letter-spacing": 0.08
       },
-      "paint": {"text-color": "#536064", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#c3cbd5", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     },
     {
       "id": "countries",
@@ -395,7 +409,7 @@
         "text-size": ["interpolate", ["linear"], ["zoom"], 1, 10, 5, 15],
         "text-max-width": 10
       },
-      "paint": {"text-color": "#536064", "text-halo-color": "#faf7f0", "text-halo-width": 1.4}
+      "paint": {"text-color": "#c3cbd5", "text-halo-color": "#12161e", "text-halo-width": 1.6}
     }
   ]
 }

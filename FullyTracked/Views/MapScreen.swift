@@ -492,6 +492,12 @@ private struct LiveCheckInMap: View {
         }
     }
 
+    // A straight-down region fit hides the sides of nearby buildings.
+    // Keep route overviews separate so the entire route still fits.
+    private func showNeighborhood(at center: CLLocationCoordinate2D) {
+        camera.position = .camera(MapCamera(centerCoordinate: center, distance: 800, heading: 0, pitch: 44))
+    }
+
     private func followLatestLocation() {
         if navigation.driveMode || guidance.active {
             if let fix = liveLocation.fix { followDrive(fix, road: roadMonitor.roadAhead) }
@@ -501,10 +507,7 @@ private struct LiveCheckInMap: View {
         if let fix = liveLocation.fix,
            fix.latitude >= -90, fix.latitude <= 90,
            fix.longitude >= -180, fix.longitude <= 180 {
-            camera.position = .region(MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
-                span: MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
-            ))
+            showNeighborhood(at: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude))
         } else {
             camera.position = .automatic
         }
@@ -585,12 +588,7 @@ private struct LiveCheckInMap: View {
         appliedToken = focus.token
         camera.stop()
         follow = false
-        camera.position = .region(
-            MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude),
-                span: MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
-            )
-        )
+        showNeighborhood(at: CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude))
     }
 }
 
