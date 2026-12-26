@@ -21,7 +21,7 @@ final class CheckInMapViewport {
             try? await Task.sleep(for: .milliseconds(250))
             guard let self else { return }
             pendingAimUpdate = false
-            if let region { privacy?.updateCameraAim(in: region) }
+            if let region = self.region { privacy?.updateCameraAim(in: region) }
         }
     }
 }

@@ -455,6 +455,8 @@ private final class MapPin: MLNPointAnnotation {
         self.coordinate = coordinate
     }
 
+    required init?(coder: NSCoder) { return nil }
+
     func move(to coordinate: CLLocationCoordinate2D) {
         if self.coordinate.latitude != coordinate.latitude || self.coordinate.longitude != coordinate.longitude {
             self.coordinate = coordinate
