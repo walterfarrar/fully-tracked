@@ -46,6 +46,8 @@ private struct LiveCheckInMap: View {
     @StateObject private var cameraAlerts = DriveCameraAlerts()
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
     @State private var driveHeading = 0.0
+    @State private var driveMapTop: CGFloat = 0
+    @State private var destinationTop: CGFloat?
     @ObservedObject private var speedProfile = DriveSpeedProfile.shared
 
     private var currentDrivePoint: DrivePoint? {
@@ -201,6 +203,7 @@ private struct LiveCheckInMap: View {
         CheckInMapCanvas(camera: camera, viewport: viewport, follow: $follow,
             grid: grid, projectedCell: projectedCell, privacy: privacy, navigationRoute: guidance.route,
             driveMode: navigation.driveMode,
+            driveBarTop: destinationTop.map { $0 - driveMapTop },
             location: liveLocation.fix?.isRecordable() == true ? currentDrivePoint : nil,
             accessibilityLabel: mapAccessLabel) { cell in
                 clearError = ""; cellToClear = cell
@@ -209,7 +212,12 @@ private struct LiveCheckInMap: View {
 
     private var driveLayout: some View {
         ZStack {
-            mapCanvas.ignoresSafeArea()
+            // The map extends under the safe areas, while the controls do not.
+            mapCanvas
+                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named("drive")).minY }) {
+                    driveMapTop = $0
+                }
+                .ignoresSafeArea()
             VStack(spacing: 12) {
                 HStack(alignment: .top, spacing: 6) {
                     checkInRing
@@ -248,11 +256,15 @@ private struct LiveCheckInMap: View {
                     }
                 }
                 driveDestinationBar
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named("drive")).minY }) {
+                        destinationTop = $0
+                    }
                 MapDataCredit()
             }
             .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
             .foregroundStyle(Theme.ink)
         }
+        .coordinateSpace(name: "drive")
     }
 
     private var driveDestinationBar: some View {

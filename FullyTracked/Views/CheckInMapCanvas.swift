@@ -76,6 +76,7 @@ struct CheckInMapCanvas: View {
     @ObservedObject var privacy: PrivacyMapModel
     var navigationRoute: DriveRoute? = nil
     var driveMode = false
+    var driveBarTop: CGFloat?
     var location: DrivePoint?
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
@@ -150,6 +151,7 @@ struct CheckInMapCanvas: View {
             position: camera.position,
             positionRevision: camera.positionRevision,
             location: camera.driver ?? location,
+            driveBarTop: driveMode && follow ? driveBarTop : nil,
             level: level,
             window: window,
             heat: layer,

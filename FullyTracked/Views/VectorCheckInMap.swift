@@ -3,6 +3,21 @@ import MapKit
 import MapLibre
 import SwiftUI
 
+/// Place the geographic center in the open space beside Recenter. MapLibre
+/// centers between the padded edges, so a 1pt shift takes 2pt of padding.
+struct DriveCameraAnchor {
+    let point: DrivePoint
+    let padding: UIEdgeInsets
+
+    init?(location: DrivePoint?, barTop: CGFloat?, mapHeight: CGFloat) {
+        guard let location, location.valid, let barTop, barTop > 0, mapHeight > 0 else { return nil }
+        point = location
+        let y = min(mapHeight * 0.8, max(barTop / 2, barTop - 36))
+        let offset = 2 * y - mapHeight
+        padding = UIEdgeInsets(top: max(0, offset), left: 0, bottom: max(0, -offset), right: 0)
+    }
+}
+
 /// Bridges the SwiftUI map screen to the native renderer. The bundled style
 /// controls layer order and the app populates its local GeoJSON sources.
 @MainActor
@@ -10,6 +25,7 @@ struct VectorCheckInMap: UIViewRepresentable {
     let position: MapCameraPosition
     let positionRevision: Int
     let location: DrivePoint?
+    let driveBarTop: CGFloat?
     let level: HeatLevel
     let window: CheckInCellWindow?
     let heat: RegionalHeat.Layer?
@@ -85,6 +101,7 @@ struct VectorCheckInMap: UIViewRepresentable {
     final class Coordinator: NSObject, @preconcurrency MLNMapViewDelegate, UIGestureRecognizerDelegate {
         var input: VectorCheckInMap
         private var positionRevision: Int?
+        private var drivePadding: UIEdgeInsets?
         private var viewportPending = false
         private var style: MLNStyle?
         private var layerKey: HeatKey?
@@ -95,6 +112,7 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var cameraWindowID: UUID?
         private var previousHandles: [DriveRouteHandle] = []
         private var locationPin: MapPin?
+        private weak var positionPuck: PositionPuck?
         private var cameraPins: [String: MapPin] = [:]
         private var routePins: [String: MapPin] = [:]
         private weak var handlePan: UIPanGestureRecognizer?
@@ -114,12 +132,20 @@ struct VectorCheckInMap: UIViewRepresentable {
         init(_ input: VectorCheckInMap) { self.input = input }
 
         func updateCamera(on map: MLNMapView) {
-            guard !map.bounds.isEmpty, positionRevision != input.positionRevision, drag == nil else { return }
+            guard !map.bounds.isEmpty, drag == nil else { return }
+            let anchor = DriveCameraAnchor(location: input.location, barTop: input.driveBarTop,
+                                           mapHeight: map.bounds.height)
+            // Reframe a stationary driver when the destination panel changes.
+            // Releasing follow must leave the user's gesture in control.
+            let reframe = anchor != nil && anchor?.padding != drivePadding
+            drivePadding = anchor?.padding
+            guard positionRevision != input.positionRevision || reframe else { return }
             positionRevision = input.positionRevision
             if let pose = input.position.camera {
-                let target = MLNMapCamera(lookingAtCenter: pose.centerCoordinate,
+                let target = MLNMapCamera(lookingAtCenter: anchor?.point.coordinate ?? pose.centerCoordinate,
                                           acrossDistance: pose.distance, pitch: CGFloat(pose.pitch), heading: pose.heading)
-                map.setCamera(target, animated: false)
+                map.setCamera(target, withDuration: 0, animationTimingFunction: nil,
+                              edgePadding: anchor?.padding ?? .zero, completionHandler: nil)
             } else if let region = input.position.region {
                 fit(region, on: map)
             } else if let rect = input.position.rect, !rect.isNull {
@@ -180,6 +206,7 @@ struct VectorCheckInMap: UIViewRepresentable {
                     span: MKCoordinateSpan(latitudeDelta: bounds.ne.latitude - bounds.sw.latitude,
                                            longitudeDelta: min(360, longitudeSpan)))
                 let camera = map.camera
+                self.positionPuck?.setPitch(camera.pitch)
                 self.input.viewport(region, MapCamera(centerCoordinate: camera.centerCoordinate,
                     distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)))
             }
@@ -358,7 +385,12 @@ struct VectorCheckInMap: UIViewRepresentable {
 
         func mapView(_ mapView: MLNMapView, viewFor annotation: MLNAnnotation) -> MLNAnnotationView? {
             guard let pin = annotation as? MapPin else { return nil }
-            return MapBadgeView(pin: pin) { [weak self] index in self?.input.removeVia(index) }
+            let view = MapBadgeView(pin: pin) { [weak self] index in self?.input.removeVia(index) }
+            if let puck = view.puck {
+                positionPuck = puck
+                puck.setPitch(mapView.camera.pitch)
+            }
+            return view
         }
 
         func installGestures(on map: MLNMapView) {
@@ -466,6 +498,7 @@ private final class MapPin: MLNPointAnnotation {
 
 private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDelegate {
     private let remove: (() -> Void)?
+    private(set) var puck: PositionPuck?
 
     init(pin: MapPin, removeVia: @escaping (Int) -> Void) {
         if case .handle(let handle) = pin.kind, let index = handle.removableIndex {
@@ -477,9 +510,14 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
         let size: CGFloat
         switch pin.kind {
         case .location:
-            size = 19
-            backgroundColor = UIColor(red: 0.12, green: 0.44, blue: 0.90, alpha: 1)
+            let marker = PositionPuck(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
+            frame.size = marker.bounds.size
+            addSubview(marker)
+            puck = marker
+            layer.zPosition = 1
             accessibilityLabel = "Current position"
+            isAccessibilityElement = true
+            return
         case .camera(let camera):
             size = 25
             backgroundColor = UIColor(red: 0.76, green: 0.33, blue: 0.06, alpha: 1)
@@ -503,7 +541,7 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
         frame.size = CGSize(width: size, height: size)
         layer.cornerRadius = size / 2
         layer.borderColor = UIColor.white.cgColor
-        layer.borderWidth = pin.isLocation ? 3 : 2
+        layer.borderWidth = 2
         layer.shadowOpacity = 0.24
         layer.shadowRadius = 2.5
         layer.shadowOffset = CGSize(width: 0, height: 1)
@@ -528,9 +566,59 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
     }
 }
 
-private extension MapPin {
-    var isLocation: Bool {
-        if case .location = kind { return true }
-        return false
+/// The base stays centered on the fix. Tilting reveals the side of the puck
+/// without changing its screen width or moving the annotation.
+private final class PositionPuck: UIView {
+    private let face = CAGradientLayer()
+    private let side = CAGradientLayer()
+    private let silhouette = CAShapeLayer()
+    private var lastPitch: CGFloat?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        layer.shadowOpacity = 0.55
+        layer.shadowRadius = 2.5
+        layer.shadowOffset = CGSize(width: 0, height: 2)
+
+        side.frame = bounds
+        silhouette.frame = bounds
+        side.startPoint = CGPoint(x: 0, y: 0.5)
+        side.endPoint = CGPoint(x: 1, y: 0.5)
+        let navy = UIColor(red: 0.03, green: 0.19, blue: 0.48, alpha: 1).cgColor
+        side.colors = [navy, UIColor(red: 0.12, green: 0.47, blue: 0.92, alpha: 1).cgColor, navy]
+        side.mask = silhouette
+        layer.addSublayer(side)
+
+        face.frame = bounds.insetBy(dx: 2, dy: 2)
+        face.cornerRadius = face.bounds.width / 2
+        face.masksToBounds = true
+        face.borderWidth = 3
+        face.borderColor = UIColor.white.cgColor
+        face.colors = [UIColor(red: 0.34, green: 0.77, blue: 1, alpha: 1).cgColor,
+                       UIColor(red: 0.01, green: 0.31, blue: 0.98, alpha: 1).cgColor]
+        layer.addSublayer(face)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    func setPitch(_ pitch: CGFloat) {
+        let degrees = min(60, max(0, pitch)).rounded()
+        guard degrees != lastPitch else { return }
+        lastPitch = degrees
+        let angle = degrees * .pi / 180
+        let rise = 6 * sin(angle)
+        let radius = face.bounds.width / 2
+        let base = CGRect(x: bounds.midX - radius, y: bounds.midY - radius * cos(angle),
+                          width: 2 * radius, height: 2 * radius * cos(angle))
+        let wall = UIBezierPath(ovalIn: base)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.shadowPath = wall.cgPath
+        wall.append(UIBezierPath(rect: CGRect(x: base.minX, y: base.midY - rise, width: base.width, height: rise)))
+        silhouette.path = wall.cgPath
+        face.position = CGPoint(x: base.midX, y: base.midY - rise)
+        face.setAffineTransform(CGAffineTransform(scaleX: 1, y: cos(angle)))
+        CATransaction.commit()
     }
 }

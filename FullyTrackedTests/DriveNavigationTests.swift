@@ -322,6 +322,44 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertEqual(DriveFollowCamera.blendHeading(from: 350, to: 10, fraction: 0.5), 0, accuracy: 0.001)
     }
 
+    func testDriveAnchorKeepsTheDotAboveTheMeasuredDestinationPanel() throws {
+        let driver = point(20)
+        let layouts: [(CGFloat, CGFloat)] = [(844, 660), (844, 533), (667, 346), (932, 738)]
+        for (height, top) in layouts {
+            let anchor = try XCTUnwrap(DriveCameraAnchor(location: driver, barTop: top, mapHeight: height))
+            let insets = anchor.padding
+            let y = (height + insets.top - insets.bottom) / 2
+            XCTAssertEqual(top - y, 36, accuracy: 0.01)
+            XCTAssertEqual(anchor.point, driver)
+            XCTAssertEqual(insets.left, insets.right)
+        }
+        XCTAssertNil(DriveCameraAnchor(location: driver, barTop: nil, mapHeight: 844))
+        XCTAssertNil(DriveCameraAnchor(location: nil, barTop: 600, mapHeight: 844))
+    }
+
+    func testFollowMotionEasesIntoACornerAcrossNorthAtBothFrameRates() {
+        let start = DriveFollowPose(point: point(0), heading: 350, distance: 800, pitch: 60)
+        var target = start
+        target.heading = 80
+        for rate in [30, 60] {
+            var motion = DriveFollowMotion(start: start, now: 0)
+            motion.update(target: target, fix: fix(0, at: Date(), speed: 0), age: 0, now: 0)
+            var running = true
+            for frame in 1...(rate * 5) {
+                let previous = motion.pose.heading
+                running = motion.step(at: Double(frame) / Double(rate))
+                let turn = DriveFollowCamera.headingDelta(from: previous, to: motion.pose.heading)
+                XCTAssertGreaterThanOrEqual(turn, 0)
+                XCTAssertLessThan(turn * Double(rate), 75)
+                if frame == 1 { XCTAssertLessThan(turn, 0.25) }
+                if frame == rate { XCTAssertEqual(motion.pose.heading, 40, accuracy: 1) }
+                if !running { break }
+            }
+            XCTAssertFalse(running)
+            XCTAssertEqual(motion.pose, target)
+        }
+    }
+
     func testFollowMotionMaintainsSpeedBetweenFixesAndStopsWhenSamplesLapse() throws {
         let now = Date()
         let start = DriveFollowCamera.pose(user: point(0), ahead: point(1200), fallbackHeading: 90, speed: 20)

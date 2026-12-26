@@ -10,6 +10,7 @@ struct DriveFollowMotion {
     private(set) var pose: DriveFollowPose
     private(set) var driver: DrivePoint?
     private var target: DriveFollowPose
+    private var turnHeading: Double
     private var origin: DrivePoint
     private var stopped = false
     private var speed = 0.0
@@ -20,6 +21,7 @@ struct DriveFollowMotion {
     init(start: DriveFollowPose, now: TimeInterval) {
         pose = start
         target = start
+        turnHeading = start.heading
         origin = start.point
         sampleTime = now
         previousFrame = now
@@ -66,13 +68,25 @@ struct DriveFollowMotion {
         var goal = target
         goal.point = translated(goal.point, seconds: travel)
         pose.point = translated(pose.point, seconds: delta)
-        pose = DriveFollowCamera.blend(pose, toward: goal, elapsed: min(0.12, elapsed))
+        // Ease the requested bearing before the pose blend. A new road bearing
+        // then accelerates the turn gradually without slowing the marker or zoom.
+        let dt = min(0.12, elapsed)
+        let turn = DriveFollowCamera.headingDelta(from: turnHeading, to: target.heading)
+        if abs(turn) < 0.05 {
+            turnHeading = target.heading
+        } else {
+            let limit = 100 * dt // degrees per second, including abrupt route changes
+            let step = turn * (1 - exp(-dt / 0.32))
+            turnHeading = DriveFollowCamera.normalizedHeading(turnHeading + min(limit, max(-limit, step)))
+        }
+        goal.heading = turnHeading
+        pose = DriveFollowCamera.blend(pose, toward: goal, elapsed: dt)
         if let current = driver {
             driver = age >= Self.horizon ? nil : DriveFollowCamera.interpolate(
                 translated(current, seconds: delta), translated(origin, seconds: travel),
                 1 - exp(-elapsed / 0.18))
         }
-        return driver != nil || pose != goal
+        return driver != nil || pose != goal || turnHeading != target.heading
     }
 }
 

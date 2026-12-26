@@ -181,7 +181,8 @@ enum DriveGeometry {
 /// Drive-mode follow camera. The look-at point and zoom keep the cell about
 /// 60 seconds ahead near the top of the screen, including around corners.
 enum DriveFollowCamera {
-    static let pitch = 64.0
+    // Keep the horizon above the map even with the driver low in the viewport.
+    static let pitch = 60.0
     static let lookAheadSeconds: TimeInterval = 60
     static let lookAtFraction = 0.34
     static let lookAheadFraction = 0.22
