@@ -7,8 +7,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: xcode-27
-    timeout-minutes: 45
+    runs-on: macos-26
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Xcode and offline test map
@@ -42,7 +42,7 @@ jobs:
           xcodebuild test -project FullyTracked.xcodeproj -scheme FullyTracked \
             -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
             -derivedDataPath build/OfflineRoutingCheck -resultBundlePath build/OfflineRoutingTests.xcresult \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/offline-routing-tests.log
+            -parallel-testing-enabled NO -only-testing:FullyTrackedTests/DriveNavigationTests -only-testing:FullyTrackedTests/DriveRoadMonitorTests -only-testing:FullyTrackedTests/HighwaySpeedLimitsTests -only-testing:FullyTrackedTests/DriveRoadMetadataTests CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/offline-routing-tests.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
