@@ -1,0 +1,534 @@
+import CoreLocation
+import MapKit
+import MapLibre
+import SwiftUI
+
+/// Bridges the SwiftUI map screen to the native renderer. The bundled style
+/// controls layer order and the app populates its local GeoJSON sources.
+@MainActor
+struct VectorCheckInMap: UIViewRepresentable {
+    let position: MapCameraPosition
+    let positionRevision: Int
+    let location: DrivePoint?
+    let level: HeatLevel
+    let window: CheckInCellWindow?
+    let heat: RegionalHeat.Layer?
+    let heatID: UUID?
+    let dots: [DrivePoint]
+    let cones: [CameraAimCone]
+    let cameras: [MappedCamera]
+    let route: DriveRoute?
+    let handles: [DriveRouteHandle]
+    let predictedCell: HeatCell?
+    let editing: Bool
+    let viewport: (MKCoordinateRegion, MapCamera) -> Void
+    let stopFollowing: () -> Void
+    let selectCell: (CLLocationCoordinate2D) -> Void
+    let beginDrag: () -> Void
+    let endDrag: () -> Void
+    let previewDrag: (DriveRouteHandle, CLLocationCoordinate2D) -> Void
+    let commitDrag: (DriveRouteHandle, CLLocationCoordinate2D) -> Void
+    let removeVia: (Int) -> Void
+    let setMapFailed: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> MLNMapView {
+        guard let style = Bundle.main.url(forResource: "check-in-map-style", withExtension: "json") else {
+            let map = MLNMapView(frame: .zero, styleJSON: #"{"version":8,"sources":{},"layers":[]}"#)
+            DispatchQueue.main.async { setMapFailed(true) }
+            return map
+        }
+        let map = ResizingMap(frame: .zero, styleURL: style)
+        map.delegate = context.coordinator
+        map.maximumPitch = 65
+        map.maximumZoomLevel = 20
+        map.showsLogoView = false
+        map.showsAttributionButton = false // The screen displays linked attribution over the map.
+        map.showsScale = false
+        map.automaticallyAdjustsContentInset = false
+        map.setCenter(CLLocationCoordinate2D(latitude: 39, longitude: -98), zoomLevel: 3.2, animated: false)
+        map.didResize = { [weak coordinator = context.coordinator] map in
+            coordinator?.updateCamera(on: map)
+            coordinator?.queueViewport(from: map)
+        }
+        context.coordinator.installGestures(on: map)
+        return map
+    }
+
+    func updateUIView(_ map: MLNMapView, context: Context) {
+        context.coordinator.input = self
+        context.coordinator.updateCamera(on: map)
+        context.coordinator.updateMarkers(on: map)
+        if let style = map.style { context.coordinator.updateLayers(in: style) }
+    }
+
+    static func dismantleUIView(_ map: MLNMapView, coordinator: Coordinator) {
+        map.delegate = nil
+        (map as? ResizingMap)?.didResize = nil
+        if coordinator.drag != nil { DispatchQueue.main.async(execute: coordinator.input.endDrag) }
+    }
+
+    private final class ResizingMap: MLNMapView {
+        var didResize: ((MLNMapView) -> Void)?
+        private var previousSize = CGSize.zero
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.size != previousSize, !bounds.isEmpty else { return }
+            previousSize = bounds.size
+            didResize?(self)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, @preconcurrency MLNMapViewDelegate, UIGestureRecognizerDelegate {
+        var input: VectorCheckInMap
+        private var positionRevision: Int?
+        private var viewportPending = false
+        private var style: MLNStyle?
+        private var layerKey: HeatKey?
+        private var routeID: UUID?
+        private var coneIDs: [String] = []
+        private var predicted: HeatCell.ID?
+        private var previousCameras: [MappedCamera] = []
+        private var cameraWindowID: UUID?
+        private var previousHandles: [DriveRouteHandle] = []
+        private var locationPin: MapPin?
+        private var cameraPins: [String: MapPin] = [:]
+        private var routePins: [String: MapPin] = [:]
+        private weak var handlePan: UIPanGestureRecognizer?
+        private var selectedHandle: DriveRouteHandle?
+        fileprivate var drag: Drag?
+
+        private struct HeatKey: Equatable {
+            let level: HeatLevel
+            let id: UUID?
+        }
+
+        fileprivate struct Drag {
+            let handle: DriveRouteHandle
+            let origin: CGPoint
+        }
+
+        init(_ input: VectorCheckInMap) { self.input = input }
+
+        func updateCamera(on map: MLNMapView) {
+            guard !map.bounds.isEmpty, positionRevision != input.positionRevision, drag == nil else { return }
+            positionRevision = input.positionRevision
+            if let pose = input.position.camera {
+                let target = MLNMapCamera(lookingAtCenter: pose.centerCoordinate,
+                                          acrossDistance: pose.distance, pitch: CGFloat(pose.pitch), heading: pose.heading)
+                map.setCamera(target, animated: false)
+            } else if let region = input.position.region {
+                fit(region, on: map)
+            } else if let rect = input.position.rect, !rect.isNull {
+                fit(MKCoordinateRegion(rect), on: map)
+            }
+            queueViewport(from: map)
+        }
+
+        private func fit(_ region: MKCoordinateRegion, on map: MLNMapView) {
+            let center = region.center
+            let span = region.span
+            let latitude = min(85, max(-85, center.latitude))
+            let south = max(-85, latitude - span.latitudeDelta / 2)
+            let north = min(85, latitude + span.latitudeDelta / 2)
+            let bounds = MLNCoordinateBounds(
+                sw: CLLocationCoordinate2D(latitude: south, longitude: center.longitude - span.longitudeDelta / 2),
+                ne: CLLocationCoordinate2D(latitude: north, longitude: center.longitude + span.longitudeDelta / 2))
+            // Region commands are used by recenter and route fitting. Clear any
+            // previous Drive pitch before evaluating the new visible bounds.
+            if map.camera.pitch != 0 || map.direction != 0 {
+                let camera = map.camera
+                camera.pitch = 0
+                camera.heading = 0
+                map.setCamera(camera, animated: false)
+            }
+            map.setVisibleCoordinateBounds(bounds, animated: false)
+        }
+
+        func mapView(_ mapView: MLNMapView, shouldChangeFrom oldCamera: MLNMapCamera, to newCamera: MLNMapCamera) -> Bool {
+            guard drag == nil, !input.editing else { return false }
+            input.stopFollowing()
+            return true
+        }
+
+        func mapView(_ mapView: MLNMapView, regionIsChangingWith reason: MLNCameraChangeReason) {
+            queueViewport(from: mapView)
+        }
+
+        func mapView(_ mapView: MLNMapView, regionDidChangeWith reason: MLNCameraChangeReason, animated: Bool) {
+            queueViewport(from: mapView)
+        }
+
+        func queueViewport(from map: MLNMapView) {
+            guard !viewportPending, !map.bounds.isEmpty else { return }
+            viewportPending = true
+            DispatchQueue.main.async { [weak self, weak map] in
+                guard let self else { return }
+                viewportPending = false
+                guard let map, map.delegate === self else { return }
+                let bounds = map.visibleCoordinateBounds
+                var longitudeSpan = bounds.ne.longitude - bounds.sw.longitude
+                if longitudeSpan < 0 { longitudeSpan += 360 }
+                let midpoint = bounds.sw.longitude + longitudeSpan / 2
+                let longitude = DriveFollowCamera.normalizedHeading(midpoint + 180) - 180
+                let region = MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: (bounds.sw.latitude + bounds.ne.latitude) / 2,
+                                                   longitude: longitude),
+                    span: MKCoordinateSpan(latitudeDelta: bounds.ne.latitude - bounds.sw.latitude,
+                                           longitudeDelta: min(360, longitudeSpan)))
+                let camera = map.camera
+                self.input.viewport(region, MapCamera(centerCoordinate: camera.centerCoordinate,
+                    distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)))
+            }
+        }
+
+        func mapView(_ mapView: MLNMapView, didFinishLoading style: MLNStyle) {
+            updateLayers(in: style)
+            updateCamera(on: mapView)
+            queueViewport(from: mapView)
+        }
+
+        func mapViewDidFinishLoadingMap(_ mapView: MLNMapView) { reportMapFailure(false, on: mapView) }
+
+        func mapViewDidFailLoadingMap(_ mapView: MLNMapView, withError error: Error) {
+            reportMapFailure(true, on: mapView)
+        }
+
+        private func reportMapFailure(_ failed: Bool, on map: MLNMapView) {
+            DispatchQueue.main.async { [weak self, weak map] in
+                guard let self, let map, map.delegate === self else { return }
+                self.input.setMapFailed(failed)
+            }
+        }
+
+        func updateLayers(in style: MLNStyle) {
+            if self.style !== style {
+                self.style = style
+                layerKey = nil
+                routeID = nil
+                coneIDs = []
+                predicted = nil
+            }
+
+            let key = HeatKey(level: input.level, id: input.level == .cell ? input.window?.id : input.heatID)
+            if layerKey != key {
+                layerKey = key
+                updateHeat(in: style)
+            }
+
+            if routeID != input.route?.id {
+                routeID = input.route?.id
+                let coordinates = input.route?.shape.map(\.coordinate) ?? []
+                let line = coordinates.count > 1 ? MLNPolylineFeature(coordinates: coordinates, count: UInt(coordinates.count)) : nil
+                setFeatures(line.map { [$0] } ?? [], on: "route", in: style)
+            }
+
+            let shownCones = input.cones.map(\.id)
+            if coneIDs != shownCones {
+                coneIDs = shownCones
+                let features = input.cones.map { cone in
+                    polygon(coordinates: cone.coordinates)
+                }
+                setFeatures(features, on: "camera-cones", in: style)
+            }
+
+            if predicted != input.predictedCell?.id {
+                predicted = input.predictedCell?.id
+                let features = input.predictedCell.map { [polygon(coordinates: $0.coordinates)] } ?? []
+                setFeatures(features, on: "predicted-cell", in: style)
+            }
+        }
+
+        private func updateHeat(in style: MLNStyle) {
+            var fills: [MLNPolygonFeature] = []
+            if input.level == .cell {
+                for fill in input.window?.fills ?? [] {
+                    let feature = polygon(from: fill.polygon)
+                    feature.attributes = [
+                        "color": HeatCell.rgb(count: fill.count).cssColor,
+                        "opacity": HeatCell.opacity(count: fill.count)
+                    ]
+                    fills.append(feature)
+                }
+            } else if let heat = input.heat {
+                for part in heat.parts {
+                    let feature = polygon(from: part.polygon)
+                    feature.attributes = [
+                        "color": MapRGB.regional(part.mix).cssColor,
+                        "opacity": 0.65,
+                        "region": true
+                    ]
+                    fills.append(feature)
+                }
+            }
+            setFeatures(fills, on: "check-ins", in: style)
+
+            let dots = input.dots.map { point in
+                let feature = MLNPointFeature()
+                feature.coordinate = point.coordinate
+                return feature
+            }
+            setFeatures(dots, on: "check-in-dots", in: style)
+        }
+
+        private func polygon(coordinates: [CLLocationCoordinate2D], holes: [MLNPolygon] = []) -> MLNPolygonFeature {
+            let ring = closed(coordinates)
+            return MLNPolygonFeature(coordinates: ring, count: UInt(ring.count), interiorPolygons: holes)
+        }
+
+        private func polygon(from shape: MKPolygon) -> MLNPolygonFeature {
+            let holes = (shape.interiorPolygons ?? []).map { hole in
+                let ring = closed(coordinates(of: hole))
+                return MLNPolygon(coordinates: ring, count: UInt(ring.count))
+            }
+            return polygon(coordinates: coordinates(of: shape), holes: holes)
+        }
+
+        private func coordinates(of shape: MKPolygon) -> [CLLocationCoordinate2D] {
+            let points = shape.points()
+            return (0..<shape.pointCount).map { points[$0].coordinate }
+        }
+
+        private func closed(_ coordinates: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+            guard let first = coordinates.first, let last = coordinates.last,
+                  first.latitude != last.latitude || first.longitude != last.longitude else { return coordinates }
+            return coordinates + [first]
+        }
+
+        private func setFeatures(_ features: [MLNShape & MLNFeature], on id: String, in style: MLNStyle) {
+            guard let source = style.source(withIdentifier: id) as? MLNShapeSource else { return }
+            source.shape = MLNShapeCollectionFeature(shapes: features)
+        }
+
+        func updateMarkers(on map: MLNMapView) {
+            if let point = input.location, point.valid {
+                if let pin = locationPin { pin.move(to: point.coordinate) }
+                else {
+                    let pin = MapPin(kind: .location, coordinate: point.coordinate)
+                    locationPin = pin
+                    map.addAnnotation(pin)
+                }
+            } else if let pin = locationPin {
+                map.removeAnnotation(pin)
+                locationPin = nil
+            }
+
+            if previousCameras != input.cameras || cameraWindowID != input.window?.id {
+                previousCameras = input.cameras
+                cameraWindowID = input.window?.id
+                let visible = input.cameras.filter { input.window?.contains($0.point) == true }
+                let wanted = Set(visible.map(\.id))
+                for id in cameraPins.keys.filter({ !wanted.contains($0) }) {
+                    if let pin = cameraPins.removeValue(forKey: id) { map.removeAnnotation(pin) }
+                }
+                for camera in visible {
+                    if let pin = cameraPins[camera.id] { pin.move(to: camera.point.coordinate) }
+                    else {
+                        let pin = MapPin(kind: .camera(camera), coordinate: camera.point.coordinate)
+                        cameraPins[camera.id] = pin
+                        map.addAnnotation(pin)
+                    }
+                }
+            }
+
+            if drag == nil, previousHandles != input.handles {
+                previousHandles = input.handles
+                let wanted = Set(input.handles.map(\.id))
+                for id in routePins.keys.filter({ !wanted.contains($0) }) {
+                    if let pin = routePins.removeValue(forKey: id) { map.removeAnnotation(pin) }
+                }
+                for handle in input.handles {
+                    // A numbered point can be added or removed before this one.
+                    // Refresh its annotation if its role or label has changed.
+                    if let pin = routePins[handle.id], case .handle(let old) = pin.kind,
+                       old.label == handle.label, old.removableIndex == handle.removableIndex {
+                        pin.move(to: handle.point.coordinate)
+                    } else {
+                        if let pin = routePins[handle.id] { map.removeAnnotation(pin) }
+                        let pin = MapPin(kind: .handle(handle), coordinate: handle.point.coordinate)
+                        routePins[handle.id] = pin
+                        map.addAnnotation(pin)
+                    }
+                }
+            }
+        }
+
+        func mapView(_ mapView: MLNMapView, viewFor annotation: MLNAnnotation) -> MLNAnnotationView? {
+            guard let pin = annotation as? MapPin else { return nil }
+            return MapBadgeView(pin: pin) { [weak self] index in self?.input.removeVia(index) }
+        }
+
+        func installGestures(on map: MLNMapView) {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+            tap.delegate = self
+            let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+            drag.maximumNumberOfTouches = 1
+            drag.delegate = self
+            for recognizer in map.gestureRecognizers ?? [] {
+                if let nativeTap = recognizer as? UITapGestureRecognizer,
+                   nativeTap.numberOfTapsRequired > 1 || nativeTap.numberOfTouchesRequired > 1 {
+                    tap.require(toFail: nativeTap)
+                }
+                if recognizer is UIPanGestureRecognizer { recognizer.require(toFail: drag) }
+            }
+            map.addGestureRecognizer(tap)
+            map.addGestureRecognizer(drag)
+            handlePan = drag
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let map = gestureRecognizer.view as? MLNMapView else { return false }
+            let point = gestureRecognizer.location(in: map)
+            if gestureRecognizer === handlePan {
+                guard !input.editing else { return false }
+                selectedHandle = handle(at: point, on: map)
+                return selectedHandle != nil
+            }
+            return handle(at: point, on: map) == nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            gestureRecognizer is UITapGestureRecognizer && otherGestureRecognizer is UITapGestureRecognizer
+        }
+
+        private func handle(at point: CGPoint, on map: MLNMapView) -> DriveRouteHandle? {
+            var nearest: DriveRouteHandle?
+            var distance: CGFloat = 24
+            for handle in input.handles {
+                let center = map.convert(handle.point.coordinate, toPointTo: map)
+                let separation = hypot(point.x - center.x, point.y - center.y)
+                if separation < distance { nearest = handle; distance = separation }
+            }
+            return nearest
+        }
+
+        @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+            guard let map = recognizer.view as? MLNMapView, drag == nil else { return }
+            input.selectCell(map.convert(recognizer.location(in: map), toCoordinateFrom: map))
+        }
+
+        @objc private func dragged(_ recognizer: UIPanGestureRecognizer) {
+            guard let map = recognizer.view as? MLNMapView else { return }
+            if recognizer.state == .began, let handle = selectedHandle {
+                drag = Drag(handle: handle, origin: map.convert(handle.point.coordinate, toPointTo: map))
+                input.beginDrag()
+            }
+            guard let drag else { return }
+            let delta = recognizer.translation(in: map)
+            let point = CGPoint(x: drag.origin.x + delta.x, y: drag.origin.y + delta.y)
+            let coordinate = map.convert(point, toCoordinateFrom: map)
+            switch recognizer.state {
+            case .began, .changed:
+                guard CLLocationCoordinate2DIsValid(coordinate) else { return }
+                routePins[drag.handle.id]?.move(to: coordinate)
+                input.previewDrag(drag.handle, coordinate)
+            case .ended, .cancelled, .failed:
+                routePins[drag.handle.id]?.move(to: drag.handle.point.coordinate)
+                self.drag = nil
+                selectedHandle = nil
+                if recognizer.state == .ended, CLLocationCoordinate2DIsValid(coordinate) {
+                    input.commitDrag(drag.handle, coordinate)
+                }
+                input.endDrag()
+            default: break
+            }
+        }
+    }
+}
+
+private final class MapPin: MLNPointAnnotation {
+    enum Kind {
+        case location
+        case camera(MappedCamera)
+        case handle(DriveRouteHandle)
+    }
+
+    let kind: Kind
+
+    init(kind: Kind, coordinate: CLLocationCoordinate2D) {
+        self.kind = kind
+        super.init()
+        self.coordinate = coordinate
+    }
+
+    func move(to coordinate: CLLocationCoordinate2D) {
+        if self.coordinate.latitude != coordinate.latitude || self.coordinate.longitude != coordinate.longitude {
+            self.coordinate = coordinate
+        }
+    }
+}
+
+private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDelegate {
+    private let remove: (() -> Void)?
+
+    init(pin: MapPin, removeVia: @escaping (Int) -> Void) {
+        if case .handle(let handle) = pin.kind, let index = handle.removableIndex {
+            remove = { removeVia(index) }
+        } else {
+            remove = nil
+        }
+        super.init(annotation: pin, reuseIdentifier: nil)
+        let size: CGFloat
+        switch pin.kind {
+        case .location:
+            size = 19
+            backgroundColor = UIColor(red: 0.12, green: 0.44, blue: 0.90, alpha: 1)
+            accessibilityLabel = "Current position"
+        case .camera(let camera):
+            size = 25
+            backgroundColor = UIColor(red: 0.76, green: 0.33, blue: 0.06, alpha: 1)
+            let icon = UIImageView(image: UIImage(systemName: "camera.fill"))
+            icon.tintColor = .white
+            icon.contentMode = .scaleAspectFit
+            icon.frame = CGRect(x: 6, y: 6, width: 13, height: 13)
+            addSubview(icon)
+            accessibilityLabel = "\(camera.brand) camera. \(camera.operatorName)"
+        case .handle(let handle):
+            size = 32
+            backgroundColor = UIColor(red: 0.09, green: 0.39, blue: 0.79, alpha: 1)
+            let label = UILabel(frame: CGRect(x: 0, y: 0, width: size, height: size))
+            label.text = handle.label
+            label.textColor = .white
+            label.textAlignment = .center
+            label.font = .systemFont(ofSize: 15, weight: .bold)
+            addSubview(label)
+            accessibilityLabel = handle.leg == nil ? "Route point \(handle.label)" : "Drag to add route via point"
+        }
+        frame.size = CGSize(width: size, height: size)
+        layer.cornerRadius = size / 2
+        layer.borderColor = UIColor.white.cgColor
+        layer.borderWidth = pin.isLocation ? 3 : 2
+        layer.shadowOpacity = 0.24
+        layer.shadowRadius = 2.5
+        layer.shadowOffset = CGSize(width: 0, height: 1)
+        isAccessibilityElement = true
+        if let remove {
+            addInteraction(UIContextMenuInteraction(delegate: self))
+            accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Remove via point") { _ in
+                remove()
+                return true
+            }]
+        }
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard let remove else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            UIMenu(children: [UIAction(title: "Remove via point", attributes: .destructive) { _ in remove() }])
+        }
+    }
+}
+
+private extension MapPin {
+    var isLocation: Bool {
+        if case .location = kind { return true }
+        return false
+    }
+}

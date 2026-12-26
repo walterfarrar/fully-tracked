@@ -21,6 +21,7 @@ struct RegionalHeat {
 
     struct Layer {
         let cap: Int
+        let maximum: Int
         let parts: [Part]
     }
 
@@ -55,8 +56,9 @@ actor RegionalHeatIndex {
 
         struct Layer: Decodable {
             let cap: Int
+            let maximum: Int
             let parts: [Shape]
-            var layer: RegionalHeat.Layer { .init(cap: cap, parts: parts.map { $0.part() }) }
+            var layer: RegionalHeat.Layer { .init(cap: cap, maximum: maximum, parts: parts.map { $0.part() }) }
         }
 
         let county: Layer
@@ -73,7 +75,7 @@ actor RegionalHeatIndex {
         }
         context.evaluateScript(try String(contentsOf: script, encoding: .utf8))
         let api = context.objectForKeyedSubscript("RegionHeat")
-        api?.forProperty("loadJSON")?.call(withArguments: [try String(contentsOf: data, encoding: .utf8)])
+        api?.forProperty("loadJSON")?.call(withArguments: [try String(contentsOf: data, encoding: .utf8), HeatCell.degrees])
         guard context.exception == nil else { throw CocoaError(.fileReadCorruptFile) }
         self.context = context
         return context

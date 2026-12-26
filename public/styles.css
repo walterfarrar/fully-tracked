@@ -42,6 +42,9 @@ html, body {
 
 .view-map { display: flex; flex-direction: column; }
 
+/* Leaflet projects the grid to integer pixels. Fill shared edges without antialiasing. */
+.check-in-cell { shape-rendering: crispEdges; }
+
 .region-ramp {
   display: inline-block;
   vertical-align: middle;

@@ -1,5 +1,8 @@
 name: FullyTracked
 packages:
+  MapLibre:
+    url: https://github.com/maplibre/maplibre-gl-native-distribution
+    exactVersion: 7.0.0
   ValhallaMobile:
     url: https://github.com/Rallista/valhalla-mobile.git
     exactVersion: 0.6.6
@@ -21,6 +24,8 @@ targets:
   FullyTracked:
     type: application
     dependencies:
+      - package: MapLibre
+        product: MapLibre
       - package: ValhallaMobile
         product: Valhalla
     scheme:
@@ -34,7 +39,10 @@ targets:
           - Info.plist
           - FullyTracked.entitlements
           - Resources/alabama-hpms-2024.bin
+          - Resources/check-in-map-style.json
       - path: FullyTracked/Resources/alabama-hpms-2024.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/check-in-map-style.json
         buildPhase: resources
       - path: public/camera-directions.js
         buildPhase: resources

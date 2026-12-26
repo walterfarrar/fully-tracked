@@ -200,7 +200,9 @@ private struct LiveCheckInMap: View {
     private var mapCanvas: some View {
         CheckInMapCanvas(camera: camera, viewport: viewport, follow: $follow,
             grid: grid, projectedCell: projectedCell, privacy: privacy, navigationRoute: guidance.route,
-            driveMode: navigation.driveMode, accessibilityLabel: mapAccessLabel) { cell in
+            driveMode: navigation.driveMode,
+            location: liveLocation.fix?.isRecordable() == true ? currentDrivePoint : nil,
+            accessibilityLabel: mapAccessLabel) { cell in
                 clearError = ""; cellToClear = cell
             }
     }
@@ -246,6 +248,7 @@ private struct LiveCheckInMap: View {
                     }
                 }
                 driveDestinationBar
+                MapDataCredit()
             }
             .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
             .foregroundStyle(Theme.ink)
@@ -495,18 +498,16 @@ private struct LiveCheckInMap: View {
             return
         }
         camera.stop()
-        let fallback: MapCameraPosition
         if let fix = liveLocation.fix,
            fix.latitude >= -90, fix.latitude <= 90,
            fix.longitude >= -180, fix.longitude <= 180 {
-            fallback = .region(MKCoordinateRegion(
+            camera.position = .region(MKCoordinateRegion(
                 center: CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude),
                 span: MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
             ))
         } else {
-            fallback = .automatic
+            camera.position = .automatic
         }
-        camera.position = .userLocation(fallback: fallback)
     }
 
     private func followDrive(_ fix: LocationFix, road: DriveRoadAhead?) {
@@ -621,6 +622,7 @@ struct CheckInGrid {
 struct HeatCell: Identifiable, Equatable {
     /// Half the save-policy cell on each side, so one policy cell is four map cells.
     static let degrees = LocationGridCell.degrees / 2
+    static let maximumShadeCount = 100
 
     struct ID: Hashable {
         let row: Int
@@ -635,8 +637,8 @@ struct HeatCell: Identifiable, Equatable {
     let id: ID
     var south: Double { Double(id.row) * Self.degrees }
     var west: Double { Double(id.column) * Self.degrees }
-    var north: Double { south + Self.degrees }
-    var east: Double { west + Self.degrees }
+    var north: Double { Double(id.row + 1) * Self.degrees }
+    var east: Double { Double(id.column + 1) * Self.degrees }
     var count = 0
 
     init(latitude: Double, longitude: Double) {
@@ -652,9 +654,6 @@ struct HeatCell: Identifiable, Equatable {
         ]
     }
 
-    var color: Color { Self.color(count: count) }
-    var opacity: Double { Self.opacity(count: count) }
-
     func contains(latitude: Double, longitude: Double) -> Bool {
         guard latitude >= -90, latitude <= 90, longitude >= -180, longitude <= 180 else { return false }
         return id == ID(latitude: latitude, longitude: longitude)
@@ -665,15 +664,15 @@ struct HeatCell: Identifiable, Equatable {
     }
 
     private static func mix(count: Int) -> Double {
-        min(1, max(0, Double(count - 1) / 99))
+        min(1, max(0, Double(count - 1) / Double(maximumShadeCount - 1)))
     }
 
-    static func color(count: Int) -> Color {
+    static func rgb(count: Int) -> MapRGB {
         let mix = mix(count: count)
-        return Color(
-            red: (214 + (192 - 214) * mix) / 255,
-            green: (236 + (48 - 236) * mix) / 255,
-            blue: (196 + (42 - 196) * mix) / 255
+        return MapRGB(
+            red: 214 + (192 - 214) * mix,
+            green: 236 + (48 - 236) * mix,
+            blue: 196 + (42 - 196) * mix
         )
     }
 

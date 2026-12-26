@@ -1755,8 +1755,8 @@ function mapCell(latitude, longitude) {
   return {
     south,
     west,
-    north: south + MAP_CELL_DEGREES,
-    east: west + MAP_CELL_DEGREES,
+    north: (row + 1) * MAP_CELL_DEGREES,
+    east: (column + 1) * MAP_CELL_DEGREES,
     key: `${row},${column}`,
   };
 }
@@ -1872,6 +1872,7 @@ function drawMapHeat() {
   for (const cell of heatCellsFor(heatPoints)) {
     const fill = heatFill(cell.count);
     const shape = L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
+      className: 'check-in-cell',
       stroke: false,
       weight: 0,
       fillColor: fill,
@@ -1888,11 +1889,11 @@ async function drawRegions(points, level) {
     label.textContent = 'Loading regional map…';
     scale.hidden = true;
     try {
-      boundaryIndex ??= fetch('us-boundaries.json')
+      boundaryIndex ??= fetch('us-boundaries.json?v=2')
         .then(response => {
           if (!response.ok) throw new Error('Missing boundaries');
           return response.json();
-        }).then(RegionHeat.createIndex);
+        }).then(data => RegionHeat.createIndex(data, MAP_CELL_DEGREES));
       const index = await boundaryIndex;
       if (points !== heatPoints || level !== heatLevel || regionalHeat) return;
       regionalHeat = index.summarize(points.map(p => [p.latitude, p.longitude]));
@@ -1904,10 +1905,12 @@ async function drawRegions(points, level) {
       return;
     }
   }
-  const { cap, parts } = regionalHeat[level];
-  label.textContent = level === 'county' ? 'County check-ins' : 'State check-ins';
-  document.getElementById('region-cap').textContent = cap + '+';
-  scale.hidden = false;
+  const { cap, maximum, parts } = regionalHeat[level];
+  scale.hidden = maximum < 2;
+  if (maximum === 0) label.textContent = 'Check-ins outside U.S. boundaries appear as dots.';
+  else if (maximum === 1) label.textContent = `1 check-in per visited ${level}`;
+  else label.textContent = level === 'county' ? 'County check-ins' : 'State check-ins';
+  document.getElementById('region-cap').textContent = maximum.toLocaleString() + (maximum === cap ? '+' : '');
   const style = { pane: 'regionalHeat', interactive: false, color: '#b41e3a', weight: 0.8, fillOpacity: 0.65 };
   for (const { rings, mix } of parts) {
     const fillColor = `rgb(${255 - 75 * mix}, ${196 - 166 * mix}, ${76 - 18 * mix})`;

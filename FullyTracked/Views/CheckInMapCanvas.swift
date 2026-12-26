@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreLocation
 import MapKit
 import SwiftUI
@@ -10,9 +11,9 @@ final class CheckInMapViewport {
     var camera: MapCamera?
     private var pendingAimUpdate = false
 
-    func record(_ frame: MapCameraUpdateContext, privacy: PrivacyMapModel) {
-        region = frame.region
-        camera = frame.camera
+    func record(region: MKCoordinateRegion, camera: MapCamera, privacy: PrivacyMapModel) {
+        self.region = region
+        self.camera = camera
         // Coalesce frames without waiting for a continuously moving map to stop.
         guard !pendingAimUpdate else { return }
         pendingAimUpdate = true
@@ -28,18 +29,25 @@ final class CheckInMapViewport {
 /// Keep a margin around the screen so following the car usually reuses the
 /// same polygons. Rebuild when the visible region leaves it or zooms far in.
 struct CheckInCellWindow {
+    let id = UUID()
     let region: MKCoordinateRegion
     let cells: [HeatCell]
+    let fills: [CheckInCellFill]
 
     init(region: MKCoordinateRegion, grid: CheckInGrid?) {
         self.region = region
-        guard let grid else { cells = []; return }
+        guard let grid else {
+            cells = []
+            fills = []
+            return
+        }
         cells = grid.cells.filter { cell in
             let dx = abs(cell.west + HeatCell.degrees / 2 - region.center.longitude)
             return min(dx, 360 - dx) <= region.span.longitudeDelta + HeatCell.degrees / 2
                 && cell.north >= region.center.latitude - region.span.latitudeDelta
                 && cell.south <= region.center.latitude + region.span.latitudeDelta
         }
+        fills = CheckInCellFill.make(from: cells)
     }
 
     func covers(_ visible: MKCoordinateRegion) -> Bool {
@@ -58,8 +66,7 @@ struct CheckInCellWindow {
     }
 }
 
-/// Keep each overlay in its own MapContent expression so Swift can type-check
-/// the map without also inferring the screen's controls and sheet content.
+/// SwiftUI owns the legend, viewport window and journal selection.
 struct CheckInMapCanvas: View {
     @ObservedObject var camera: DriveMapCamera
     let viewport: CheckInMapViewport
@@ -69,10 +76,11 @@ struct CheckInMapCanvas: View {
     @ObservedObject var privacy: PrivacyMapModel
     var navigationRoute: DriveRoute? = nil
     var driveMode = false
+    var location: DrivePoint?
     var accessibilityLabel: String
     var selectCell: (HeatCell) -> Void
     @State private var window: CheckInCellWindow?
-    @State private var routeLine: MKPolyline?
+    @State private var mapFailed = false
     @State private var level = HeatLevel.cell
     @State private var heat: RegionalHeat?
     @State private var heatFailed = false
@@ -115,266 +123,205 @@ struct CheckInMapCanvas: View {
             Text("Tap a cell to clear its check-ins.")
         } else if let layer {
             let title = level == .county ? "County" : "State"
-            HStack(spacing: 8) {
-                Text("\(title) check-ins")
-                Text("1")
-                LinearGradient(colors: [regionalColor(0), regionalColor(1)], startPoint: .leading, endPoint: .trailing)
-                    .frame(maxWidth: 90).frame(height: 9).clipShape(Capsule())
-                Text("\(layer.cap)+")
+            if layer.maximum == 0 {
+                Text("Check-ins outside U.S. boundaries appear as dots.")
+            } else if layer.maximum == 1 {
+                Text(level == .county ? "1 check-in per visited county" : "1 check-in per visited state")
+            } else {
+                let capped = layer.maximum == layer.cap
+                HStack(spacing: 8) {
+                    Text("\(title) check-ins")
+                    Text("1")
+                    LinearGradient(colors: [MapRGB.regional(0).color, MapRGB.regional(1).color],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(maxWidth: 90).frame(height: 9).clipShape(Capsule())
+                    Text("\(layer.maximum)\(capped ? "+" : "")")
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(title) heat map. Darkest shade at \(layer.maximum)\(capped ? " or more" : "") check-ins.")
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(title) heat map. Darkest shade at \(layer.cap) or more check-ins.")
         } else {
             Text(heatFailed ? "Regional map unavailable. Zoom in for cells." : "Loading regional map…")
         }
     }
 
     private var canvas: some View {
-        MapReader { proxy in
-            mapCanvas(proxy: proxy)
+        VectorCheckInMap(
+            position: camera.position,
+            positionRevision: camera.positionRevision,
+            location: camera.driver ?? location,
+            level: level,
+            window: window,
+            heat: layer,
+            heatID: layer == nil ? nil : regionalGridID,
+            dots: layer == nil ? [] : heat?.dots ?? [],
+            cones: privacy.showCameras && privacy.showCameraAim ? privacy.cameraAimCones : [],
+            cameras: privacy.showCameras ? privacy.cameras : [],
+            route: displayedRoute,
+            handles: navigationRoute == nil ? DriveRouteHandle.make(route: privacy.activeRoute, points: privacy.points) : [],
+            predictedCell: driveMode ? projectedCell : nil,
+            editing: privacy.isDraggingRoute,
+            viewport: updateViewport,
+            stopFollowing: stopFollowing,
+            selectCell: selectCell,
+            beginDrag: {
+                stopFollowing()
+                privacy.beginRouteDrag()
+            },
+            endDrag: privacy.endRouteDrag,
+            previewDrag: { handle, coordinate in
+                privacy.previewHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
+            },
+            commitDrag: { handle, coordinate in
+                privacy.moveHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
+            },
+            removeVia: privacy.removeViaPoint,
+            setMapFailed: { mapFailed = $0 }
+        )
+        .overlay(alignment: .top) {
+            if mapFailed {
+                Text("Basemap unavailable")
+                    .font(Theme.font(13)).padding(8)
+                    .background(Theme.surface, in: Capsule())
+                    .padding(.top, driveMode ? 100 : 8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !driveMode { MapDataCredit().padding(6) }
         }
         .clipShape(RoundedRectangle(cornerRadius: driveMode ? 0 : 12, style: .continuous))
         .background(Theme.surface)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .frame(minHeight: 280)
         .accessibilityLabel(accessibilityLabel)
-        .onChange(of: displayedRoute?.id, initial: true) { _, _ in
-            // GPS, speed and ETA updates don't change the route geometry.
-            routeLine = displayedRoute.map { route in
-                let coordinates = route.shape.map(\.coordinate)
-                return MKPolyline(coordinates: coordinates, count: coordinates.count)
-            }
+        .onChange(of: grid.id) { _, _ in rebuildWindow() }
+        .onChange(of: driveMode) { _, _ in rebuildWindow() }
+        .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
+        .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
+    }
+
+    private func updateViewport(_ region: MKCoordinateRegion, _ pose: MapCamera) {
+        viewport.record(region: region, camera: pose, privacy: privacy)
+        let next = HeatLevel.level(longitudeSpan: region.span.longitudeDelta, driveMode: driveMode)
+        if next != level || window?.covers(region) != true {
+            level = next
+            window = CheckInCellWindow(region: region, grid: next == .cell ? grid : nil)
         }
     }
 
-    private func mapCanvas(proxy: MapProxy) -> some View {
-        Map(position: $camera.position, interactionModes: privacy.isDraggingRoute ? [] : .all) {
-            if driveMode, follow, let driver = camera.driver {
-                Annotation("Current position", coordinate: driver.coordinate) {
-                    Circle().fill(.blue).frame(width: 17, height: 17)
-                        .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 2)
-                }
-                .annotationTitles(.hidden)
-            } else {
-                UserAnnotation()
-            }
-            if level == .cell {
-                CheckInCellContent(cells: window?.cells ?? [])
-            } else if let layer {
-                RegionalHeatContent(layer: layer, dots: heat?.dots ?? [])
-            }
-            if privacy.showCameras {
-                if privacy.showCameraAim { CameraAimContent(cones: privacy.cameraAimCones) }
-                if let window {
-                    CameraMarkerContent(cameras: privacy.cameras.filter { window.contains($0.point) })
-                }
-            }
-            DriveRouteContent(route: navigationRoute ?? privacy.activeRoute, line: routeLine, points: navigationRoute == nil ? privacy.points : [],
-                begin: beginRouteDrag, end: privacy.endRouteDrag,
-                remove: privacy.removeViaPoint, previewMove: { handle, translation in
-                    guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
-                    privacy.previewHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
-                }) { handle, translation in
-                    move(handle, by: translation, proxy: proxy)
-                }
-            if driveMode, let projectedCell {
-                MapPolygon(coordinates: projectedCell.coordinates)
-                    .foregroundStyle(.clear)
-                    .stroke(.orange, lineWidth: 4)
-            }
+    private func rebuildWindow() {
+        if let region = viewport.region {
+            level = HeatLevel.level(longitudeSpan: region.span.longitudeDelta, driveMode: driveMode)
+            window = CheckInCellWindow(region: region, grid: level == .cell ? grid : nil)
         }
-        .coordinateSpace(name: "privacyRouteMap")
-        .mapStyle(.standard(elevation: .realistic))
-        .onMapCameraChange(frequency: .continuous) {
-            viewport.record($0, privacy: privacy)
-            let next = HeatLevel.level(longitudeSpan: $0.region.span.longitudeDelta, driveMode: driveMode)
-            if level != next || window?.covers($0.region) != true {
-                level = next
-                window = CheckInCellWindow(region: $0.region, grid: next == .cell ? grid : nil)
-            }
-        }
-        .onChange(of: camera.position.positionedByUser) { _, byUser in
-            if byUser { camera.stop(); follow = false }
-        }
-        .onChange(of: grid.id) { _, _ in
-            if level == .cell, let region = viewport.region {
-                window = CheckInCellWindow(region: region, grid: grid)
-            }
-        }
-        .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
-        .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
-        // MapPolygon is MapContent, not a View: recognize taps on the Map and
-        // resolve the occupied cell from the geographic coordinate instead.
-        .simultaneousGesture(
-            SpatialTapGesture(coordinateSpace: .named("privacyRouteMap"))
-                .onEnded { selectCell(at: $0.location, proxy: proxy) }
-        )
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12).onChanged { _ in stopFollowing() }
-        )
     }
 
     private func refreshCameraAim() {
         if let region = viewport.region { privacy.updateCameraAim(in: region) }
     }
 
-    private func selectCell(at position: CGPoint, proxy: MapProxy) {
+    private func selectCell(at coordinate: CLLocationCoordinate2D) {
         guard level == .cell, !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
-              let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
               let cell = window?.cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
               }) else { return }
         selectCell(cell)
     }
 
-    private func beginRouteDrag() {
-        camera.stop()
-        follow = false
-        if let latestCamera = viewport.camera { camera.position = .camera(latestCamera) }
-        privacy.beginRouteDrag()
-    }
-
-    private func coordinate(_ handle: DriveRouteHandle, by translation: CGPoint, proxy: MapProxy) -> CLLocationCoordinate2D? {
-        guard let origin = proxy.convert(handle.point.coordinate, to: .named("privacyRouteMap")) else { return nil }
-        return proxy.convert(CGPoint(x: origin.x + translation.x, y: origin.y + translation.y), from: .named("privacyRouteMap"))
-    }
-
-    private func move(_ handle: DriveRouteHandle, by translation: CGPoint, proxy: MapProxy) {
-        guard let coordinate = coordinate(handle, by: translation, proxy: proxy) else { return }
-        follow = false
-        privacy.moveHandle(leg: handle.leg, pointIndex: handle.pointIndex, to: coordinate)
-    }
-
     private func stopFollowing() {
-        guard !privacy.isDraggingRoute, follow, let latestRegion = viewport.region else { return }
+        guard follow else { return }
         camera.stop()
         follow = false
-        if let latestCamera = viewport.camera { camera.position = .camera(latestCamera) }
-        else { camera.position = .region(latestRegion) }
     }
 }
 
-private struct CameraAimContent: MapContent {
-    var cones: [CameraAimCone]
-
-    var body: some MapContent {
-        ForEach(cones) { cone in
-            MapPolygon(coordinates: cone.coordinates)
-                .foregroundStyle(.orange.opacity(0.25))
-                .stroke(.orange.opacity(0.65), lineWidth: 1)
-        }
-    }
-}
-
-private func regionalColor(_ mix: Double) -> Color {
-    Color(red: (255 - 75 * mix) / 255, green: (196 - 166 * mix) / 255, blue: (76 - 18 * mix) / 255)
-}
-
-private struct RegionalHeatContent: MapContent {
-    let layer: RegionalHeat.Layer
-    let dots: [DrivePoint]
-
-    @MapContentBuilder
-    var body: some MapContent {
-        ForEach(layer.parts) { part in
-            MapPolygon(part.polygon)
-                .foregroundStyle(regionalColor(part.mix).opacity(0.65))
-                .stroke(regionalColor(1).opacity(0.8), lineWidth: 0.8)
-        }
-        ForEach(dots, id: \.self) { point in
-            Annotation("Check-in", coordinate: point.coordinate) {
-                Circle().fill(regionalColor(0)).frame(width: 6, height: 6)
-                    .overlay(Circle().stroke(regionalColor(1), lineWidth: 1))
-            }
-            .annotationTitles(.hidden)
-        }
-    }
-}
-
-private struct CheckInCellContent: MapContent {
-    var cells: [HeatCell]
-
-    var body: some MapContent {
-        ForEach(cells) { cell in
-            MapPolygon(coordinates: cell.coordinates)
-                .foregroundStyle(cell.color.opacity(cell.opacity))
-        }
-    }
-}
-
-private struct CameraMarkerContent: MapContent {
-    var cameras: [MappedCamera]
-
-    var body: some MapContent {
-        ForEach(cameras) { camera in
-            Annotation(camera.brand, coordinate: camera.point.coordinate) {
-                CameraMapSymbol(camera: camera)
-            }
-        }
-    }
-}
-
-private struct CameraMapSymbol: View {
-    var camera: MappedCamera
-
+struct MapDataCredit: View {
     var body: some View {
-        Image(systemName: "camera.fill")
-            .font(.system(size: 12))
-            .foregroundStyle(.white)
-            .padding(6)
-            .background(.orange, in: Circle())
-            .accessibilityLabel("\(camera.brand) camera. \(camera.operatorName)")
+        HStack(spacing: 6) {
+            Link("© OpenStreetMap", destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+            Link("OpenMapTiles", destination: URL(string: "https://openmaptiles.org/")!)
+            Link("OpenFreeMap", destination: URL(string: "https://openfreemap.org/")!)
+        }
+        .font(Theme.font(10, weight: .medium))
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Theme.surface.opacity(0.92), in: Capsule())
     }
 }
 
-private struct DriveRouteContent: MapContent {
-    var route: DriveRoute?
-    var line: MKPolyline?
-    var points: [DrivePoint]
-    var begin: () -> Void
-    var end: () -> Void
-    var remove: (Int) -> Void
-    var previewMove: (DriveRouteHandle, CGPoint) -> Void
-    var move: (DriveRouteHandle, CGPoint) -> Void
+struct MapRGB {
+    let red: Double
+    let green: Double
+    let blue: Double
 
-    @MapContentBuilder
-    var body: some MapContent {
-        if let line {
-            MapPolyline(line)
-                .stroke(.blue, lineWidth: 5)
-        }
-        if !points.isEmpty {
-            DriveRouteHandleContent(handles: DriveRouteHandle.make(route: route, points: points), begin: begin, end: end, remove: remove, previewMove: previewMove, move: move)
-        }
+    var color: Color { Color(red: red / 255, green: green / 255, blue: blue / 255) }
+    var cssColor: String { "rgb(\(Int(red.rounded())),\(Int(green.rounded())),\(Int(blue.rounded())))" }
+
+    static func regional(_ mix: Double) -> Self {
+        Self(red: 255 - 75 * mix, green: 196 - 166 * mix, blue: 76 - 18 * mix)
     }
 }
 
-private struct DriveRouteHandleContent: MapContent {
-    var handles: [DriveRouteHandle]
-    var begin: () -> Void
-    var end: () -> Void
-    var remove: (Int) -> Void
-    var previewMove: (DriveRouteHandle, CGPoint) -> Void
-    var move: (DriveRouteHandle, CGPoint) -> Void
+struct CheckInCellFill: Identifiable {
+    let id = UUID()
+    let count: Int
+    let polygon: MKPolygon
 
-    var body: some MapContent {
-        ForEach(handles) { handle in
-            Annotation(handle.title, coordinate: handle.point.coordinate, anchor: .center) {
-                RouteDragHandle(label: handle.label, begin: begin, end: end, preview: { previewMove(handle, $0) },
-                    remove: handle.removableIndex.map { index in { remove(index) } }) { move(handle, $0) }
+    static func make(from cells: [HeatCell]) -> [Self] {
+        let shades = Dictionary(grouping: cells) { min($0.count, HeatCell.maximumShadeCount) }
+        return shades.flatMap { count, cells in
+            // Dissolve shared edges in integer grid units. Separate filled
+            // components let the renderer cull them and preserve unvisited holes.
+            let path = CGMutablePath()
+            for cell in cells {
+                path.addRect(CGRect(x: CGFloat(cell.id.column), y: CGFloat(cell.id.row), width: 1, height: 1))
+            }
+            return path.normalized().componentsSeparated().compactMap { component in
+                polygon(from: component).map { Self(count: count, polygon: $0) }
             }
         }
     }
+
+    private static func polygon(from component: CGPath) -> MKPolygon? {
+        var rings: [[CLLocationCoordinate2D]] = []
+        var ring: [CLLocationCoordinate2D] = []
+        component.applyWithBlock { pointer in
+            let element = pointer.pointee
+            switch element.type {
+            case .moveToPoint, .addLineToPoint:
+                let point = element.points[0]
+                ring.append(CLLocationCoordinate2D(latitude: Double(point.y) * HeatCell.degrees,
+                                                   longitude: Double(point.x) * HeatCell.degrees))
+            case .closeSubpath:
+                if ring.count >= 3 { rings.append(ring) }
+                ring = []
+            default: break // Rectangles have no curved segments.
+            }
+        }
+        let contours = rings.map { MKPolygon(coordinates: $0, count: $0.count) }
+        // Each component has one exterior enclosing all its other contours.
+        func boundsArea(_ polygon: MKPolygon) -> Double {
+            let bounds = polygon.boundingMapRect
+            return bounds.width * bounds.height
+        }
+        guard let exterior = contours.indices.max(by: { boundsArea(contours[$0]) < boundsArea(contours[$1]) }) else {
+            return nil
+        }
+        if contours.count == 1 { return contours[0] }
+        let holes = contours.enumerated().compactMap { $0.offset == exterior ? nil : $0.element }
+        let coordinates = rings[exterior]
+        return MKPolygon(coordinates: coordinates, count: coordinates.count, interiorPolygons: holes)
+    }
 }
 
-private struct DriveRouteHandle: Identifiable {
+struct DriveRouteHandle: Identifiable, Equatable {
     var id: String
     var point: DrivePoint
     var label: String
     var leg: Int?
     var pointIndex: Int?
     var removableIndex: Int?
-    var title: String { leg == nil ? "Route point" : "Change route" }
 
     static func make(route: DriveRoute?, points: [DrivePoint]) -> [DriveRouteHandle] {
         var handles: [DriveRouteHandle] = []

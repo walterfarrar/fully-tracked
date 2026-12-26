@@ -80,13 +80,15 @@ The read happens once each time that iOS app opens, then about every 30 minutes 
 
 ## Map
 
-The native app uses MapKit; the browser preview uses Leaflet with OpenStreetMap tiles. The map centers on the current location even before the first saved check-in. Historical cells remain independent of live location and planned routes.
+The iPhone map uses MapLibre Native with OpenFreeMap vector tiles. Its light map style draws saved check-in colors beneath roads, labels and buildings. Building heights come from the tile data and are visible when the map is tilted in Drive. The browser preview uses Leaflet with OpenStreetMap tiles. The map centers on the current location even before the first saved check-in.
 
-Zoom out to see saved check-ins by U.S. county, then by state. The darkest shade represents **25 or more check-ins per county** or **100 or more per state**. The logarithmic scale makes the first few visits easy to distinguish. Each saved check-in contributes to both totals, even after the county reaches its darkest shade. The colors have no effect on tracking or stored entries. Zoom back in to see and clear individual cells. Drive mode keeps the cell view.
+Zoom out to see saved check-ins by U.S. county, then by state. Each layer scales to the highest check-in count in your history, up to **8,794 per county** or **55,293 per state**. The legend shows the current maximum. A plus sign means the scale has reached its limit. Panning keeps colors consistent, and logarithmic shading keeps infrequent visits visible. Every saved check-in contributes to both totals. Zoom back in to see and clear individual cells. Drive mode keeps the cell view.
+
+The caps use the estimated number of visible map cells covering the average region's land area, divided by 100 for counties and 1,000 for states. The boundary builder converts Census land area to square degrees at each county's latitude. The county average includes county equivalents in the 50 states and D.C. The state average uses the 50 states. The caps affect shading only.
 
 The map matches coordinates locally against simplified [2025 U.S. Census boundaries](https://www.census.gov/geographies/mapping-files/2025/geo/carto-boundary-file.html). Points close to a border or coastline can be approximate. Dots represent check-ins outside the polygons. The browser loads the shared boundary file from the app, and iOS bundles it. See `ci/build-map-boundaries.py` to regenerate it.
 
-Map images for the area on screen are loaded from OpenStreetMap. The journal itself stays in the local database.
+Basemap requests cover the area on screen. The app draws check-in geometry from the local journal.
 
 ### Camera map and driving routes
 

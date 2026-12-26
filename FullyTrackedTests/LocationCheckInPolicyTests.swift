@@ -153,6 +153,25 @@ final class LocationCheckInPolicyTests: XCTestCase {
     }
 
     @MainActor
+    func testCheckInFillsJoinMatchingCellsAndPreserveUnvisitedHoles() throws {
+        func cell(_ row: Int, _ column: Int, count: Int = 1) -> HeatCell {
+            var cell = HeatCell(latitude: (Double(row) + 0.5) * HeatCell.degrees,
+                                longitude: (Double(column) + 0.5) * HeatCell.degrees)
+            cell.count = count
+            return cell
+        }
+        let ring = (0..<3).flatMap { row in
+            (0..<3).filter { row != 1 || $0 != 1 }.map { cell(row, $0) }
+        }
+        let fills = CheckInCellFill.make(from: ring + [cell(1, 1, count: 2), cell(3, 3)])
+        XCTAssertEqual(fills.count, 3, "A corner-only neighbor and a different shade each get their own fill.")
+        let joined = try XCTUnwrap(fills.first { $0.polygon.interiorPolygons?.count == 1 })
+        XCTAssertEqual(joined.count, 1)
+        XCTAssertEqual(fills.filter { $0.count == 2 }.count, 1)
+        XCTAssertEqual(ring[0].east, ring[1].west)
+    }
+
+    @MainActor
     func testMapDrawsOccupiedQuartersOfEachSaveCell() {
         XCTAssertEqual(HeatCell.degrees * 2, LocationGridCell.degrees, accuracy: 1e-12)
         let northwest = JournalEntry(type: .location, occurredAt: start)

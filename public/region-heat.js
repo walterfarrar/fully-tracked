@@ -43,10 +43,14 @@
     return inside;
   }
 
-  function createIndex(boundaries) {
+  function createIndex({ polygons, meanLandDegrees }, cellDegrees) {
+    // Use the visible map cell size, independent of the check-in save policy.
+    const cellArea = cellDegrees ** 2;
+    const countyCap = Math.round(meanLandDegrees.county / cellArea / 100);
+    const stateCap = Math.round(meanLandDegrees.state / cellArea / 1000);
     const byDegree = new Map();
     const byID = new Map();
-    for (const part of boundaries) {
+    for (const part of polygons) {
       if (!byID.has(part.id)) byID.set(part.id, []);
       byID.get(part.id).push(part);
       if (part.id.length !== 5) continue;
@@ -61,14 +65,16 @@
     }
 
     function layer(counts, cap) {
+      // All saved visits set the scale, even when the leading region is offscreen.
+      const maximum = Math.min(cap, Math.max(0, ...counts.values()));
       const parts = [];
       for (const [id, count] of counts) {
-        const mix = Math.min(1, Math.log(count) / Math.log(cap));
+        const mix = count >= maximum ? 1 : Math.log(count) / Math.log(maximum);
         byID.get(id).forEach((part, i) => {
           parts.push({ id: id + '-' + i, count, mix, rings: rings(part) });
         });
       }
-      return { cap, parts };
+      return { cap, maximum, parts };
     }
 
     function summarize(points) {
@@ -85,7 +91,7 @@
         counties.set(county.id, (counties.get(county.id) || 0) + 1);
         states.set(state, (states.get(state) || 0) + 1);
       }
-      return { county: layer(counties, 25), state: layer(states, 100), dots: [...dots.values()] };
+      return { county: layer(counties, countyCap), state: layer(states, stateCap), dots: [...dots.values()] };
     }
     return { summarize };
   }
@@ -93,8 +99,8 @@
   const api = {
     createIndex,
     // Keep the index local to this context, retaining no journal points.
-    loadJSON(text) {
-      const index = createIndex(JSON.parse(text));
+    loadJSON(text, cellDegrees) {
+      const index = createIndex(JSON.parse(text), cellDegrees);
       api.summarizeJSON = points => JSON.stringify(index.summarize(points));
     },
     level(zoom) { return zoom <= 5 ? 'state' : zoom <= 9 ? 'county' : 'cell'; },

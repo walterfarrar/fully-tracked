@@ -80,7 +80,10 @@ struct DriveFollowMotion {
 /// calculations are independent of the refresh rate.
 @MainActor
 final class DriveMapCamera: ObservableObject {
-    @Published var position: MapCameraPosition = .userLocation(fallback: .automatic)
+    @Published var position: MapCameraPosition = .automatic {
+        didSet { positionRevision &+= 1 }
+    }
+    private(set) var positionRevision = 0
     // Publish one change per frame, with the marker and camera in sync.
     private(set) var driver: DrivePoint?
     private var motion: DriveFollowMotion?
