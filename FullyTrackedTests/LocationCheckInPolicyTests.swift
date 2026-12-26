@@ -113,6 +113,28 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(first.remaining, 0)
     }
 
+    func testDriveDeadlineDoesNotFireEarlyOrUseUnreliableFixes() throws {
+        let due = try XCTUnwrap(LocationCheckInPolicy.deadline(anchor: start, intervalMinutes: 1))
+        func fix(_ offset: Double, accuracy: Double = 5) -> LocationFix {
+            LocationFix(latitude: 32, longitude: -86, accuracy: accuracy, altitude: nil,
+                        timestamp: due.addingTimeInterval(offset))
+        }
+        var window = DriveCheckInWindow(deadline: due)
+        window.consider([fix(-2), fix(0, accuracy: 100), fix(0.1)], now: due)
+        XCTAssertNil(window.measurement(at: due, receivedAfterDeadline: false))
+        window.consider([fix(-0.8)], now: due)
+        XCTAssertNil(window.measurement(at: due, receivedAfterDeadline: false))
+        let nearby = fix(-0.25)
+        window.consider([nearby], now: nearby.timestamp)
+        XCTAssertNil(window.measurement(at: nearby.timestamp, receivedAfterDeadline: false))
+        XCTAssertEqual(window.measurement(at: due, receivedAfterDeadline: false)?.timestamp, nearby.timestamp)
+        XCTAssertNil(window.measurement(at: due.addingTimeInterval(4), receivedAfterDeadline: true))
+        var next = DriveCheckInWindow(deadline: due)
+        let after = fix(0.2)
+        next.consider([fix(-0.8), after], now: after.timestamp)
+        XCTAssertEqual(next.measurement(at: after.timestamp, receivedAfterDeadline: true)?.timestamp, after.timestamp)
+    }
+
     func testMapWindowKeepsNearbyQuartersAndWrapsAtDateLine() {
         let nearby = HeatCell(latitude: -0.0001, longitude: -179.999)
         let distant = HeatCell(latitude: 1, longitude: 170)

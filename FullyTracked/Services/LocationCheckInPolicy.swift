@@ -16,6 +16,10 @@ struct LocationGridCell: Equatable, Sendable {
 enum LocationCheckInPolicy {
     static let sameCellSaveInterval: TimeInterval = 60 * 60
 
+    static func deadline(anchor: Date?, intervalMinutes: Int) -> Date? {
+        anchor?.addingTimeInterval(TimeInterval(max(1, intervalMinutes) * 60))
+    }
+
     /// Checks keep running on the chosen interval. The anchor is the later of the
     /// last check and the last save, so a same-cell skip advances the cadence and
     /// leaving the cell does not start the interval over.
@@ -25,10 +29,9 @@ enum LocationCheckInPolicy {
         lastCheckedAt: Date?,
         lastSavedAt: Date?
     ) -> Bool {
-        let interval = TimeInterval(max(intervalMinutes, 1) * 60)
         let anchor = [lastCheckedAt, lastSavedAt].compactMap { $0 }.max()
-        guard let anchor else { return true }
-        return now.timeIntervalSince(anchor) >= interval
+        guard let due = deadline(anchor: anchor, intervalMinutes: intervalMinutes) else { return true }
+        return now >= due
     }
 
     static func shouldSave(
@@ -39,6 +42,35 @@ enum LocationCheckInPolicy {
     ) -> Bool {
         guard let previousCell, let lastSavedAt else { return true }
         return cell != previousCell || now.timeIntervalSince(lastSavedAt) >= sameCellSaveInterval
+    }
+}
+
+/// A single real measurement near the upcoming deadline. The nominal drive
+/// stream is 1 Hz, so a fix within half a second can be used at the deadline.
+/// Otherwise compare the fixes on either side when the next sample arrives.
+struct DriveCheckInWindow {
+    let deadline: Date
+    private(set) var nearest: LocationFix?
+
+    init(deadline: Date) { self.deadline = deadline }
+
+    mutating func consider(_ fixes: [LocationFix], now: Date) {
+        for fix in fixes {
+            let offset = abs(fix.timestamp.timeIntervalSince(deadline))
+            guard offset <= 1.5, fix.timestamp <= now, fix.isRecordable(now: now),
+                  fix.accuracy <= 35 else { continue }
+            if let nearest {
+                let previous = abs(nearest.timestamp.timeIntervalSince(deadline))
+                if offset > previous || (offset == previous && fix.accuracy >= nearest.accuracy) { continue }
+            }
+            nearest = fix
+        }
+    }
+
+    func measurement(at now: Date, receivedAfterDeadline: Bool) -> LocationFix? {
+        guard now >= deadline, now.timeIntervalSince(deadline) <= 3, let nearest,
+              receivedAfterDeadline || abs(nearest.timestamp.timeIntervalSince(deadline)) <= 0.5 else { return nil }
+        return nearest
     }
 }
 
@@ -63,8 +95,8 @@ struct CheckInTimerState {
 
     init(anchor: Date?, intervalMinutes: Int, now: Date) {
         let interval = TimeInterval(max(1, intervalMinutes) * 60)
-        let elapsed = anchor.map { max(0, now.timeIntervalSince($0)) } ?? interval
-        progress = min(1, elapsed / interval)
-        remaining = max(0, interval - elapsed)
+        let deadline = LocationCheckInPolicy.deadline(anchor: anchor, intervalMinutes: intervalMinutes)
+        remaining = min(interval, max(0, deadline?.timeIntervalSince(now) ?? 0))
+        progress = (interval - remaining) / interval
     }
 }

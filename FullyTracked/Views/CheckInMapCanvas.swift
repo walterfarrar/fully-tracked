@@ -31,8 +31,9 @@ struct CheckInCellWindow {
     let region: MKCoordinateRegion
     let cells: [HeatCell]
 
-    init(region: MKCoordinateRegion, grid: CheckInGrid) {
+    init(region: MKCoordinateRegion, grid: CheckInGrid?) {
         self.region = region
+        guard let grid else { cells = []; return }
         cells = grid.cells.filter { cell in
             let dx = abs(cell.west + HeatCell.degrees / 2 - region.center.longitude)
             return min(dx, 360 - dx) <= region.span.longitudeDelta + HeatCell.degrees / 2
@@ -60,7 +61,7 @@ struct CheckInCellWindow {
 /// Keep each overlay in its own MapContent expression so Swift can type-check
 /// the map without also inferring the screen's controls and sheet content.
 struct CheckInMapCanvas: View {
-    @Binding var camera: MapCameraPosition
+    @ObservedObject var camera: DriveMapCamera
     let viewport: CheckInMapViewport
     @Binding var follow: Bool
     let grid: CheckInGrid
@@ -72,12 +73,63 @@ struct CheckInMapCanvas: View {
     var selectCell: (HeatCell) -> Void
     @State private var window: CheckInCellWindow?
     @State private var routeLine: MKPolyline?
+    @State private var level = HeatLevel.cell
+    @State private var heat: RegionalHeat?
+    @State private var heatFailed = false
+
+    private var regionalGridID: UUID? {
+        level == .cell || grid.points.isEmpty ? nil : grid.id
+    }
+
+    private var layer: RegionalHeat.Layer? {
+        guard let heat, heat.gridID == regionalGridID else { return nil }
+        return level == .county ? heat.county : heat.state
+    }
 
     private var displayedRoute: DriveRoute? {
         privacy.dragPreviewRoute ?? navigationRoute ?? privacy.activeRoute
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            canvas
+            if !driveMode, !grid.cells.isEmpty {
+                legend.font(Theme.font(14)).foregroundStyle(Theme.muted)
+            }
+        }
+        .task(id: regionalGridID) {
+            guard let id = regionalGridID, heat?.gridID != id else { return }
+            heatFailed = false
+            do {
+                let result = try await RegionalHeatIndex.shared.summarize(gridID: id, points: grid.points)
+                if !Task.isCancelled { heat = result }
+            } catch {
+                if !Task.isCancelled { heatFailed = true }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var legend: some View {
+        if level == .cell {
+            Text("Tap a cell to clear its check-ins.")
+        } else if let layer {
+            let title = level == .county ? "County" : "State"
+            HStack(spacing: 8) {
+                Text("\(title) check-ins")
+                Text("1")
+                LinearGradient(colors: [regionalColor(0), regionalColor(1)], startPoint: .leading, endPoint: .trailing)
+                    .frame(maxWidth: 90).frame(height: 9).clipShape(Capsule())
+                Text("\(layer.cap)+")
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(title) heat map. Darkest shade at \(layer.cap) or more check-ins.")
+        } else {
+            Text(heatFailed ? "Regional map unavailable. Zoom in for cells." : "Loading regional map…")
+        }
+    }
+
+    private var canvas: some View {
         MapReader { proxy in
             mapCanvas(proxy: proxy)
         }
@@ -96,9 +148,21 @@ struct CheckInMapCanvas: View {
     }
 
     private func mapCanvas(proxy: MapProxy) -> some View {
-        Map(position: $camera, interactionModes: privacy.isDraggingRoute ? [] : .all) {
-            UserAnnotation()
-            CheckInCellContent(cells: window?.cells ?? [])
+        Map(position: $camera.position, interactionModes: privacy.isDraggingRoute ? [] : .all) {
+            if driveMode, follow, let driver = camera.driver {
+                Annotation("Current position", coordinate: driver.coordinate) {
+                    Circle().fill(.blue).frame(width: 17, height: 17)
+                        .overlay(Circle().stroke(.white, lineWidth: 3)).shadow(radius: 2)
+                }
+                .annotationTitles(.hidden)
+            } else {
+                UserAnnotation()
+            }
+            if level == .cell {
+                CheckInCellContent(cells: window?.cells ?? [])
+            } else if let layer {
+                RegionalHeatContent(layer: layer, dots: heat?.dots ?? [])
+            }
             if privacy.showCameras {
                 if privacy.showCameraAim { CameraAimContent(cones: privacy.cameraAimCones) }
                 if let window {
@@ -123,12 +187,19 @@ struct CheckInMapCanvas: View {
         .mapStyle(.standard(elevation: .realistic))
         .onMapCameraChange(frequency: .continuous) {
             viewport.record($0, privacy: privacy)
-            if window?.covers($0.region) != true {
-                window = CheckInCellWindow(region: $0.region, grid: grid)
+            let next = HeatLevel.level(longitudeSpan: $0.region.span.longitudeDelta, driveMode: driveMode)
+            if level != next || window?.covers($0.region) != true {
+                level = next
+                window = CheckInCellWindow(region: $0.region, grid: next == .cell ? grid : nil)
             }
         }
+        .onChange(of: camera.position.positionedByUser) { _, byUser in
+            if byUser { camera.stop(); follow = false }
+        }
         .onChange(of: grid.id) { _, _ in
-            if let region = viewport.region { window = CheckInCellWindow(region: region, grid: grid) }
+            if level == .cell, let region = viewport.region {
+                window = CheckInCellWindow(region: region, grid: grid)
+            }
         }
         .onChange(of: privacy.showCameras) { _, _ in refreshCameraAim() }
         .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
@@ -148,7 +219,7 @@ struct CheckInMapCanvas: View {
     }
 
     private func selectCell(at position: CGPoint, proxy: MapProxy) {
-        guard !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
+        guard level == .cell, !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
               let coordinate = proxy.convert(position, from: .named("privacyRouteMap")),
               let cell = window?.cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
@@ -157,8 +228,9 @@ struct CheckInMapCanvas: View {
     }
 
     private func beginRouteDrag() {
+        camera.stop()
         follow = false
-        if let latestCamera = viewport.camera { camera = .camera(latestCamera) }
+        if let latestCamera = viewport.camera { camera.position = .camera(latestCamera) }
         privacy.beginRouteDrag()
     }
 
@@ -175,9 +247,10 @@ struct CheckInMapCanvas: View {
 
     private func stopFollowing() {
         guard !privacy.isDraggingRoute, follow, let latestRegion = viewport.region else { return }
+        camera.stop()
         follow = false
-        if let latestCamera = viewport.camera { camera = .camera(latestCamera) }
-        else { camera = .region(latestRegion) }
+        if let latestCamera = viewport.camera { camera.position = .camera(latestCamera) }
+        else { camera.position = .region(latestRegion) }
     }
 }
 
@@ -189,6 +262,31 @@ private struct CameraAimContent: MapContent {
             MapPolygon(coordinates: cone.coordinates)
                 .foregroundStyle(.orange.opacity(0.25))
                 .stroke(.orange.opacity(0.65), lineWidth: 1)
+        }
+    }
+}
+
+private func regionalColor(_ mix: Double) -> Color {
+    Color(red: (255 - 75 * mix) / 255, green: (196 - 166 * mix) / 255, blue: (76 - 18 * mix) / 255)
+}
+
+private struct RegionalHeatContent: MapContent {
+    let layer: RegionalHeat.Layer
+    let dots: [DrivePoint]
+
+    @MapContentBuilder
+    var body: some MapContent {
+        ForEach(layer.parts) { part in
+            MapPolygon(part.polygon)
+                .foregroundStyle(regionalColor(part.mix).opacity(0.65))
+                .stroke(regionalColor(1).opacity(0.8), lineWidth: 0.8)
+        }
+        ForEach(dots, id: \.self) { point in
+            Annotation("Check-in", coordinate: point.coordinate) {
+                Circle().fill(regionalColor(0)).frame(width: 6, height: 6)
+                    .overlay(Circle().stroke(regionalColor(1), lineWidth: 1))
+            }
+            .annotationTitles(.hidden)
         }
     }
 }

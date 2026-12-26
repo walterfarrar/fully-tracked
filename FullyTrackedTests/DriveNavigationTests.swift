@@ -322,6 +322,68 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertEqual(DriveFollowCamera.blendHeading(from: 350, to: 10, fraction: 0.5), 0, accuracy: 0.001)
     }
 
+    func testFollowMotionMaintainsSpeedBetweenFixesAndStopsWhenSamplesLapse() throws {
+        let now = Date()
+        let start = DriveFollowCamera.pose(user: point(0), ahead: point(1200), fallbackHeading: 90, speed: 20)
+        for rate in [30, 60] {
+            var motion = DriveFollowMotion(start: start, now: 0)
+            for second in 0..<3 {
+                let meters = Double(second) * 20
+                let sample = fix(meters, at: now.addingTimeInterval(Double(second)), speed: 20)
+                let target = DriveFollowCamera.pose(user: point(meters), ahead: point(meters + 1200),
+                                                    fallbackHeading: 90, speed: 20)
+                motion.update(target: target, fix: sample, age: 0, now: Double(second))
+                for frame in 1...rate {
+                    let time = Double(second) + Double(frame) / Double(rate)
+                    XCTAssertTrue(motion.step(at: time))
+                    let driver = try XCTUnwrap(motion.driver)
+                    XCTAssertEqual(driver.lon * 111_320, time * 20, accuracy: 0.01)
+                    XCTAssertEqual((motion.pose.point.lon - start.point.lon) * 111_320, time * 20, accuracy: 0.01)
+                }
+            }
+            XCTAssertFalse(motion.step(at: 4))
+            XCTAssertNil(motion.driver)
+            XCTAssertEqual((motion.pose.point.lon - start.point.lon) * 111_320, 65, accuracy: 0.01)
+            let stopped = motion.pose
+            XCTAssertFalse(motion.step(at: 20))
+            XCTAssertEqual(motion.pose, stopped)
+        }
+    }
+
+    func testFollowMotionAccountsForLatencyOnceAndNeverCoastsOnWeakGPS() throws {
+        let now = Date()
+        let start = DriveFollowCamera.pose(user: point(0), ahead: point(600), fallbackHeading: 90, speed: 10)
+        var motion = DriveFollowMotion(start: start, now: 5)
+        motion.update(target: start, fix: fix(0, at: now, speed: 10), age: 0.4, now: 5)
+        XCTAssertTrue(motion.step(at: 5.1))
+        let driver = try XCTUnwrap(motion.driver)
+        XCTAssertEqual(driver.lon * 111_320, 5, accuracy: 0.01)
+        motion.update(target: start, fix: fix(0, at: now, accuracy: 30, speed: 10), age: 0, now: 5.2)
+        XCTAssertNil(motion.driver)
+        motion.update(target: start, fix: fix(0, at: now, speed: 10), age: 2, now: 8)
+        XCTAssertNil(motion.driver)
+    }
+
+    func testScheduledCheckUsesRealFixNearPredictedCellDespiteLateBatch() throws {
+        let now = Date()
+        let deadline = now.addingTimeInterval(1)
+        let timer = CheckInTimerState(anchor: deadline.addingTimeInterval(-60), intervalMinutes: 1, now: now)
+        let navigation = DriveNavigation(profile: profile)
+        let predicted = try XCTUnwrap(navigation.checkInProjection(fix: fix(30, at: now, speed: 30),
+                                                                   timer: timer, now: now))
+        let preview = HeatCell(latitude: predicted.lat, longitude: predicted.lon)
+        let close = fix(63, at: deadline.addingTimeInterval(0.1), speed: 30)
+        let late = fix(93, at: deadline.addingTimeInterval(1.1), speed: 30)
+        XCTAssertFalse(preview.contains(latitude: late.latitude, longitude: late.longitude))
+        var window = DriveCheckInWindow(deadline: deadline)
+        window.consider([close, late], now: late.timestamp)
+        let selected = try XCTUnwrap(window.measurement(at: late.timestamp, receivedAfterDeadline: true))
+        XCTAssertEqual(selected.timestamp, close.timestamp)
+        XCTAssertEqual(selected.longitude, close.longitude)
+        XCTAssertNotEqual(selected.longitude, predicted.lon)
+        XCTAssertTrue(preview.contains(latitude: selected.latitude, longitude: selected.longitude))
+    }
+
     func testCameraLookAheadUsesTheSameSixtySecondPathAsCheckInPrediction() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         navigation.voiceEnabled = false

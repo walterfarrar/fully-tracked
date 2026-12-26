@@ -42,6 +42,10 @@ let trendsToken = 0;
 let dataToken = 0;
 let map = null;
 let markerLayer = null;
+let heatPoints = [];
+let heatLevel = null;
+let boundaryIndex = null;
+let regionalHeat = null;
 let hereMarker = null;
 let privacyMap = null;
 let hereWatchId = null;
@@ -1604,6 +1608,8 @@ function ensureMap() {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(map);
     markerLayer = L.layerGroup().addTo(map);
+    map.createPane('regionalHeat').style.zIndex = 390;
+    map.on('zoomend', drawMapHeat);
     if (window.attachPrivacyMap) privacyMap = window.attachPrivacyMap(map,
       () => Number.isFinite(liveLatitude) && Number.isFinite(liveLongitude) ? { lat: liveLatitude, lon: liveLongitude } : null,
       () => { followMe = false; syncFollowToggle(); });
@@ -1727,6 +1733,7 @@ function startHereWatch() {
 function showDeviceOnMap(latitude, longitude) {
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
   if (!ensureMap()) return;
+  if (mapTabOpen() && heatPoints.length && heatLevel && heatLevel !== 'cell') return;
   map.setView([latitude, longitude], 13);
   setMapNote('Centered on this device. Visited cells darken with each check-in.');
   window.setTimeout(() => map.invalidateSize(), 0);
@@ -1833,23 +1840,36 @@ function heatFill(count) {
 }
 
 function renderMap(entries) {
-  const points = locationPoints(entries);
+  heatPoints = locationPoints(entries);
+  heatLevel = null;
+  regionalHeat = null;
   const count = document.getElementById('map-count');
   if (!ensureMap()) return;
-  const hint = document.getElementById('map-clear-hint');
-  if (hint) hint.hidden = points.length === 0;
-  if (!points.length) {
+  if (!heatPoints.length) {
     count.textContent = '';
-    markerLayer.clearLayers();
     setMapNote(mapNote || 'Allow location to center this map. Visited cells darken with each check-in.');
-    window.setTimeout(() => map.invalidateSize(), 0);
+  } else {
+    setMapNote('');
+    count.textContent = heatPoints.length === 1 ? '1 check-in' : `${heatPoints.length} check-ins`;
+  }
+  drawMapHeat();
+  window.setTimeout(() => map.invalidateSize(), 0);
+}
+
+function drawMapHeat() {
+  if (!mapTabOpen()) return;
+  const level = RegionHeat.level(map.getZoom());
+  if (level === heatLevel) return;
+  heatLevel = level;
+  markerLayer.clearLayers();
+  document.getElementById('map-clear-hint').hidden = !heatPoints.length || level !== 'cell';
+  document.getElementById('region-legend').hidden = !heatPoints.length || level === 'cell';
+  if (!heatPoints.length) return;
+  if (level !== 'cell') {
+    void drawRegions(heatPoints, level);
     return;
   }
-  setMapNote('');
-  count.textContent = points.length === 1 ? '1 check-in' : `${points.length} check-ins`;
-  markerLayer.clearLayers();
-  const drawn = heatCellsFor(points);
-  const shapes = drawn.map((cell) => {
+  for (const cell of heatCellsFor(heatPoints)) {
     const fill = heatFill(cell.count);
     const shape = L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
       stroke: false,
@@ -1857,11 +1877,45 @@ function renderMap(entries) {
       fillColor: fill,
       fillOpacity: 0.82,
     });
-    shape.bindPopup(cellPopup(cell));
-    return shape;
-  });
-  shapes.forEach((shape) => shape.addTo(markerLayer));
-  window.setTimeout(() => map.invalidateSize(), 0);
+    shape.bindPopup(() => cellPopup(cell)).addTo(markerLayer);
+  }
+}
+
+async function drawRegions(points, level) {
+  const label = document.getElementById('region-label');
+  const scale = document.getElementById('region-scale');
+  if (!regionalHeat) {
+    label.textContent = 'Loading regional map…';
+    scale.hidden = true;
+    try {
+      boundaryIndex ??= fetch('us-boundaries.json')
+        .then(response => {
+          if (!response.ok) throw new Error('Missing boundaries');
+          return response.json();
+        }).then(RegionHeat.createIndex);
+      const index = await boundaryIndex;
+      if (points !== heatPoints || level !== heatLevel || regionalHeat) return;
+      regionalHeat = index.summarize(points.map(p => [p.latitude, p.longitude]));
+    } catch {
+      boundaryIndex = null;
+      if (points === heatPoints && level === heatLevel) {
+        label.textContent = 'Regional map unavailable. Zoom in for cells.';
+      }
+      return;
+    }
+  }
+  const { cap, parts } = regionalHeat[level];
+  label.textContent = level === 'county' ? 'County check-ins' : 'State check-ins';
+  document.getElementById('region-cap').textContent = cap + '+';
+  scale.hidden = false;
+  const style = { pane: 'regionalHeat', interactive: false, color: '#b41e3a', weight: 0.8, fillOpacity: 0.65 };
+  for (const { rings, mix } of parts) {
+    const fillColor = `rgb(${255 - 75 * mix}, ${196 - 166 * mix}, ${76 - 18 * mix})`;
+    L.polygon(rings, { ...style, fillColor }).addTo(markerLayer);
+  }
+  for (const point of regionalHeat.dots) {
+    L.circleMarker(point, { ...style, radius: 3, fillColor: '#ffc44c' }).addTo(markerLayer);
+  }
 }
 
 function cellPopup(cell) {
@@ -2644,9 +2698,11 @@ function showView(name) {
       map.invalidateSize();
       if (point) {
         map.setView([point.latitude, point.longitude], MAP_FOCUS_ZOOM);
+        drawMapHeat();
         return;
       }
       void focusMapOnOpen();
+      drawMapHeat();
     }, 60);
   }
   if (name === 'graphs') showMetric(activeMetric);

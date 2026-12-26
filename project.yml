@@ -38,6 +38,10 @@ targets:
         buildPhase: resources
       - path: public/camera-directions.js
         buildPhase: resources
+      - path: public/region-heat.js
+        buildPhase: resources
+      - path: public/us-boundaries.json
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fullyversed.fullytracked

@@ -58,6 +58,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     let liveMapLocation = LiveMapLocation()
     private var mapVisible = false
     private var navigationActive = false
+    private var driveCheck: DriveCheckInWindow?
+    private var driveDeadlineTask: Task<Void, Never>?
     private var latestFix: LocationFix? {
         didSet {
             if mapVisible { liveMapLocation.fix = latestFix }
@@ -73,7 +75,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     private var lastAcceptedAt: Date?
     private var lastSavedLatitude: Double?
     private var lastSavedLongitude: Double?
-    private var lastAutomaticCheckAt: Date?
+    @Published private var lastAutomaticCheckAt: Date?
     private var manualCheckIn = false
     /// Retain our explicit authorization requirement for background check-ins.
     private var alwaysServiceSession: CLServiceSession?
@@ -136,7 +138,9 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     /// Foreground navigation uses its own high-accuracy stream. Check-in save
     /// intervals still apply to the journal and no navigation trace is stored.
     func setNavigationActive(_ active: Bool) {
+        guard active != navigationActive else { return }
         navigationActive = active
+        scheduleDriveCheck()
         UIApplication.shared.isIdleTimerDisabled = active
         if active {
             mapManager.delegate = self
@@ -164,11 +168,13 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     func setInterval(minutes: Int) {
         let clamped = min(10_080, max(1, minutes))
         UserDefaults.standard.set(clamped, forKey: Self.intervalKey)
+        scheduleDriveCheck()
         publishStatus()
     }
 
     func setTrackingEnabled(_ enabled: Bool) {
         trackingEnabled = enabled
+        scheduleDriveCheck()
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if !configured {
             start()
@@ -247,23 +253,37 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         let fixes = locations.map { LocationFix(location: $0) }
         let managerID = ObjectIdentifier(manager)
         Task { @MainActor in
-            if let fix = fixes.last, fix.isRecordable(),
+            let fromMap = managerID == ObjectIdentifier(self.mapManager)
+            let now = Date()
+            // Avoid alternating between coarse background fixes and navigation
+            // readings. A stalled navigation stream can still fall back.
+            let hasRecentFix = self.latestFix.map { now.timeIntervalSince($0.timestamp) <= 2 && $0.accuracy <= 35 } ?? false
+            if let fix = fixes.last, fix.isRecordable(now: now),
+               (!self.navigationActive || fromMap || !hasRecentFix),
                fix.timestamp > (self.latestFix?.timestamp ?? .distantPast) {
                 self.latestFix = fix
             }
-            if managerID == ObjectIdentifier(self.mapManager) {
+            var scheduled: LocationFix?
+            if self.navigationActive, !self.manualCheckIn, let deadline = self.driveCheck?.deadline,
+               now.timeIntervalSince(deadline) >= -1.5 {
+                self.driveCheck?.consider(fixes, now: now)
+                scheduled = self.driveCheck?.measurement(at: now,
+                    receivedAfterDeadline: fixes.contains { $0.timestamp >= deadline && $0.timestamp <= now })
+            }
+            if fromMap {
+                if let scheduled { self.consume(scheduled, manual: false) }
                 return
             }
             let fromFloor = managerID == ObjectIdentifier(self.floorManager)
             if fromFloor {
                 if !self.manualCheckIn {
-                    self.consume(fixes, manual: false)
+                    self.consume(scheduled ?? fixes.last, manual: false)
                 }
                 MotionActivityMonitor.shared.noteAwake()
                 return
             }
             let manual = self.manualCheckIn
-            self.consume(fixes, manual: manual)
+            self.consume(scheduled ?? fixes.last, manual: manual)
         }
     }
 
@@ -289,6 +309,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
             }
         case .authorizedAlways:
             holdAlwaysSession()
+            if driveCheck == nil { scheduleDriveCheck() }
             if trackingEnabled {
                 manager.startUpdatingLocation()
                 beginFloorMonitoring()
@@ -309,6 +330,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
             }
         case .authorizedWhenInUse:
             releaseAlwaysSession()
+            if driveCheck == nil { scheduleDriveCheck() }
             endFloorMonitoring()
             if trackingEnabled {
                 manager.startUpdatingLocation()
@@ -325,6 +347,8 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
                 manager.requestLocation()
             }
         case .denied, .restricted:
+            driveDeadlineTask?.cancel()
+            driveCheck = nil
             releaseAlwaysSession()
             manager.stopUpdatingLocation()
             endFloorMonitoring()
@@ -384,18 +408,41 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         lastEvent = message
     }
 
+    /// One wake-up per scheduled foreground check, using the existing GPS stream.
+    /// The normal delegate remains the fallback if there is no timely reading.
+    private func scheduleDriveCheck() {
+        driveDeadlineTask?.cancel()
+        driveDeadlineTask = nil
+        driveCheck = nil
+        guard navigationActive, trackingEnabled,
+              manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse,
+              let deadline = LocationCheckInPolicy.deadline(anchor: checkInCadenceAnchor,
+                                                            intervalMinutes: intervalMinutes) else { return }
+        driveCheck = DriveCheckInWindow(deadline: deadline)
+        guard deadline > Date() else { return }
+        driveDeadlineTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            } catch { return }
+            guard let self, !Task.isCancelled, !self.manualCheckIn,
+                  let fix = self.driveCheck?.measurement(at: Date(), receivedAfterDeadline: false) else { return }
+            self.consume(fix, manual: false)
+        }
+    }
+
     /// Checks keep the chosen interval. A different cell is saved on that check.
     /// The same cell is saved about once an hour. Leaving a cell does not restart
     /// the interval. A manual check-in bypasses both limits.
-    private func consume(_ fixes: [LocationFix], manual: Bool) {
+    private func consume(_ fix: LocationFix?, manual: Bool) {
         guard manual || trackingEnabled else { return }
-        guard let fix = fixes.last else {
+        let now = Date()
+        guard let fix else {
             if manual {
                 finishManual(message: "Location was not recorded.")
             }
             return
         }
-        guard fix.isRecordable() else {
+        guard fix.isRecordable(now: now) else {
             if manual {
                 let message = fix.accuracy < 0
                     ? "The device returned a reading without a usable accuracy, so it was not saved."
@@ -404,10 +451,16 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
             }
             return
         }
-        if !manual && !shouldSaveAutomatic(fix, at: Date()) {
-            return
+        if !manual {
+            guard LocationCheckInPolicy.isCheckDue(now: now, intervalMinutes: intervalMinutes,
+                lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: lastAcceptedAt) else { return }
+            guard shouldSaveAutomatic(fix, at: now) else {
+                scheduleDriveCheck()
+                return
+            }
         }
         _ = save(fix, manual: manual, announce: true)
+        scheduleDriveCheck()
     }
 
     @discardableResult
@@ -486,6 +539,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
                 lastSavedLatitude = nil
                 lastSavedLongitude = nil
             }
+            scheduleDriveCheck()
         } catch {
             return
         }
@@ -498,11 +552,6 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func shouldSaveAutomatic(_ fix: LocationFix, at now: Date) -> Bool {
-        guard LocationCheckInPolicy.isCheckDue(
-            now: now, intervalMinutes: intervalMinutes,
-            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: lastAcceptedAt
-        ) else { return false }
-
         // Read the latest saved check-in, including imports, manual saves, and
         // significant-change check-ins from earlier app versions.
         guard let context = container?.mainContext else { return false }

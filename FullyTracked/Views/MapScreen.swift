@@ -15,7 +15,7 @@ struct MapScreen: View {
                   let latitude = entry.latitude, let longitude = entry.longitude else { return false }
             return latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
         }
-        LiveCheckInMap(entries: points, grid: CheckInGrid(cells: HeatCell.make(from: points)),
+        LiveCheckInMap(entries: points, grid: CheckInGrid.make(from: points),
                        lastCheckInAt: points.lazy.map(\.occurredAt).max())
     }
 }
@@ -30,15 +30,11 @@ private struct LiveCheckInMap: View {
     let grid: CheckInGrid
     let lastCheckInAt: Date?
     @State private var follow = true
-    @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var camera = DriveMapCamera()
     @State private var viewport = CheckInMapViewport()
     @State private var projectedCell: HeatCell?
     @State private var signalTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var cameraTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
-    @State private var followTimer = Timer.publish(every: 1.0 / 30.0, on: .main, in: .common).autoconnect()
-    @State private var followPose: DriveFollowPose?
-    @State private var followTarget: DriveFollowPose?
-    @State private var lastFollowTick: Date?
     @State private var appliedToken: UUID?
     @State private var cellToClear: HeatCell?
     @State private var clearError = ""
@@ -101,14 +97,14 @@ private struct LiveCheckInMap: View {
             .onDisappear {
                 guidance.stop(); cameraAlerts.stop(); roadMonitor.suspend(); privacy.monitorCameras = false
                 projectedCell = nil
-                followPose = nil; followTarget = nil; lastFollowTick = nil
+                camera.stop()
                 navigation.driveMode = false; tracker.setMapVisible(false)
             }
             .onChange(of: navigation.driveMode) { _, enabled in
                 privacy.monitorCameras = enabled
                 if enabled {
                     follow = true; privacy.nearby(currentDrivePoint)
-                    roadMonitor.setLookAheadSeconds(DriveFollowCamera.lookAheadSeconds)
+                    roadMonitor.setLookAheadSeconds(guidance.active ? nil : DriveFollowCamera.lookAheadSeconds)
                     followLatestLocation()
                     updateRoadSpeed()
                 } else {
@@ -120,12 +116,12 @@ private struct LiveCheckInMap: View {
             }
             .onChange(of: cameraSounds) { _, enabled in if !enabled { cameraAlerts.mute() } }
             .onChange(of: follow) { _, enabled in
-                if !enabled { followPose = nil; lastFollowTick = nil }
+                if !enabled { camera.stop() }
             }
             .onChange(of: scenePhase) { _, phase in
                 tracker.setMapVisible(phase == .active && navigation.screen == .map)
                 updateDrivingLocation()
-                if phase != .active { guidance.suspend(); cameraAlerts.suspend(); roadMonitor.suspend() }
+                if phase != .active { camera.stop(); guidance.suspend(); cameraAlerts.suspend(); roadMonitor.suspend() }
                 if phase == .active, navigation.screen == .map { privacy.nearby(currentDrivePoint) }
                 if phase == .active, navigation.screen == .map, follow {
                     if navigation.driveMode, !guidance.active {
@@ -155,15 +151,15 @@ private struct LiveCheckInMap: View {
                 privacy.nearby(currentDrivePoint)
                 if let region = viewport.region { privacy.updateCameraAim(in: region) }
             }
-            .onReceive(followTimer) { now in
-                stepFollowCamera(now: now)
-            }
             .onChange(of: privacy.cameras.count) { _, _ in updateDriveCameraAlerts() }
             .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
                 if let reading = roadMonitor.currentReading { guidance.acceptLiveRoadLimit(reading) }
             }
-            .onReceive(roadMonitor.$roadAhead) { _ in
-                if follow, navigation.driveMode, navigation.screen == .map { followLatestLocation() }
+            .onReceive(roadMonitor.$roadAhead) { road in
+                // @Published emits before roadMonitor.roadAhead has been updated.
+                if follow, navigation.driveMode, !guidance.active, let fix = liveLocation.fix {
+                    followDrive(fix, road: road)
+                }
             }
     }
 
@@ -202,7 +198,7 @@ private struct LiveCheckInMap: View {
     }
 
     private var mapCanvas: some View {
-        CheckInMapCanvas(camera: $camera, viewport: viewport, follow: $follow,
+        CheckInMapCanvas(camera: camera, viewport: viewport, follow: $follow,
             grid: grid, projectedCell: projectedCell, privacy: privacy, navigationRoute: guidance.route,
             driveMode: navigation.driveMode, accessibilityLabel: mapAccessLabel) { cell in
                 clearError = ""; cellToClear = cell
@@ -285,7 +281,7 @@ private struct LiveCheckInMap: View {
     }
 
     private var checkInRing: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
+        TimelineView(.periodic(from: tracker.checkInCadenceAnchor ?? .now, by: 1)) { _ in
             // A new fix can arrive between ticks. Use the same instant for both
             // the ring and projection, and only update the map on cell changes.
             let now = Date()
@@ -396,11 +392,6 @@ private struct LiveCheckInMap: View {
 
     @ViewBuilder
     private var checkInStatus: some View {
-        if checkInCount > 0 {
-            Text("Tap a cell to clear its check-ins.")
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.muted)
-        }
         if !clearError.isEmpty {
             Text(clearError)
                 .font(Theme.font(14))
@@ -431,7 +422,7 @@ private struct LiveCheckInMap: View {
         if guidance.active { follow = true; followLatestLocation(); return }
         if follow {
             follow = false
-            if let region = viewport.region { camera = .region(region) }
+            if let region = viewport.region { camera.position = .region(region) }
         } else {
             follow = true
             followLatestLocation()
@@ -457,12 +448,13 @@ private struct LiveCheckInMap: View {
     private func fitActiveRoute() {
         if guidance.active { if follow { followLatestLocation() }; return }
         guard let route = privacy.activeRoute else { return }
+        camera.stop()
         follow = false
         let rect = route.shape.reduce(MKMapRect.null) { rect, point in
             let projected = MKMapPoint(point.coordinate)
             return rect.union(MKMapRect(x: projected.x, y: projected.y, width: 1, height: 1))
         }
-        camera = .rect(rect.insetBy(dx: -rect.width * 0.15, dy: -rect.height * 0.15))
+        camera.position = .rect(rect.insetBy(dx: -rect.width * 0.15, dy: -rect.height * 0.15))
     }
 
     private var mapAccessLabel: String {
@@ -498,29 +490,11 @@ private struct LiveCheckInMap: View {
     }
 
     private func followLatestLocation() {
-        if navigation.driveMode || guidance.active, let fix = liveLocation.fix,
-           DrivePoint(lat: fix.latitude, lon: fix.longitude).valid {
-            let now = Date()
-            let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
-            let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
-            let ahead = guidance.projectedPoint(fix: fix, now: now, seconds: DriveFollowCamera.lookAheadSeconds,
-                                                roadAhead: roadMonitor.roadAhead)
-            let target = DriveFollowCamera.pose(user: user, ahead: ahead, fallbackHeading: heading, speed: fix.speed)
-            followTarget = target
-            if followPose == nil {
-                if let current = viewport.camera {
-                    followPose = DriveFollowPose(
-                        point: DrivePoint(lat: current.centerCoordinate.latitude, lon: current.centerCoordinate.longitude),
-                        heading: current.heading, distance: current.distance, pitch: current.pitch)
-                } else {
-                    followPose = target
-                    applyFollowPose(target)
-                }
-            }
-            if lastFollowTick == nil { lastFollowTick = Date() }
+        if navigation.driveMode || guidance.active {
+            if let fix = liveLocation.fix { followDrive(fix, road: roadMonitor.roadAhead) }
             return
         }
-        followPose = nil; followTarget = nil; lastFollowTick = nil
+        camera.stop()
         let fallback: MapCameraPosition
         if let fix = liveLocation.fix,
            fix.latitude >= -90, fix.latitude <= 90,
@@ -532,25 +506,21 @@ private struct LiveCheckInMap: View {
         } else {
             fallback = .automatic
         }
-        camera = .userLocation(fallback: fallback)
+        camera.position = .userLocation(fallback: fallback)
     }
 
-    private func stepFollowCamera(now: Date) {
-        guard follow, scenePhase == .active, navigation.screen == .map,
-              navigation.driveMode || guidance.active,
-              var pose = followPose, let target = followTarget else { return }
-        let elapsed = lastFollowTick.map { now.timeIntervalSince($0) } ?? (1.0 / 30.0)
-        lastFollowTick = now
-        pose = DriveFollowCamera.blend(pose, toward: target, elapsed: min(0.12, max(0, elapsed)))
-        guard pose != followPose else { return }
-        followPose = pose
-        applyFollowPose(pose)
-    }
-
-    private func applyFollowPose(_ pose: DriveFollowPose) {
-        camera = .camera(MapCamera(
-            centerCoordinate: CLLocationCoordinate2D(latitude: pose.point.lat, longitude: pose.point.lon),
-            distance: pose.distance, heading: pose.heading, pitch: pose.pitch))
+    private func followDrive(_ fix: LocationFix, road: DriveRoadAhead?) {
+        let now = Date()
+        let age = now.timeIntervalSince(fix.timestamp)
+        guard scenePhase == .active, navigation.screen == .map,
+              fix.isRecordable(now: now), fix.accuracy <= 35, (-2...10).contains(age) else { return }
+        let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
+        // The animator already accounts for delivery latency. Start both points at fix time.
+        let ahead = (fix.speed ?? 0) >= 2 ? guidance.projectedPoint(fix: fix, now: fix.timestamp,
+            seconds: DriveFollowCamera.lookAheadSeconds, roadAhead: road) : nil
+        let target = DriveFollowCamera.pose(user: user, ahead: ahead, fallbackHeading: heading, speed: fix.speed)
+        camera.follow(target, fix: fix, age: age, current: viewport.camera)
     }
 
     private var navigationBanner: some View {
@@ -573,6 +543,7 @@ private struct LiveCheckInMap: View {
             tracker.refreshMapLocation(); return
         }
         showRoutes = false; navigation.driveMode = true; follow = true
+        roadMonitor.setLookAheadSeconds(nil)
         roadMonitor.suspend(); updateRoadSpeed()
         updateDrivingLocation()
         followLatestLocation()
@@ -580,7 +551,10 @@ private struct LiveCheckInMap: View {
 
     private func stopNavigation() {
         guidance.stop(); updateDrivingLocation()
-        if navigation.driveMode { follow = true; followLatestLocation() }
+        if navigation.driveMode {
+            roadMonitor.setLookAheadSeconds(DriveFollowCamera.lookAheadSeconds)
+            follow = true; followLatestLocation()
+        }
         else { fitActiveRoute() }
     }
 
@@ -608,8 +582,9 @@ private struct LiveCheckInMap: View {
     private func applyFocusIfNeeded() {
         guard let focus = navigation.mapFocus, focus.token != appliedToken else { return }
         appliedToken = focus.token
+        camera.stop()
         follow = false
-        camera = .region(
+        camera.position = .region(
             MKCoordinateRegion(
                 center: CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude),
                 span: MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
@@ -621,6 +596,26 @@ private struct LiveCheckInMap: View {
 struct CheckInGrid {
     let id = UUID()
     let cells: [HeatCell]
+    let points: [DrivePoint]
+
+    init(cells: [HeatCell], points: [DrivePoint] = []) {
+        self.cells = cells
+        self.points = points
+    }
+
+    static func make(from entries: [JournalEntry]) -> CheckInGrid {
+        var buckets: [HeatCell.ID: HeatCell] = [:]
+        var points: [DrivePoint] = []
+        points.reserveCapacity(entries.count)
+        for entry in entries {
+            guard let latitude = entry.latitude, let longitude = entry.longitude else { continue }
+            let cell = HeatCell(latitude: latitude, longitude: longitude)
+            buckets[cell.id, default: cell].count += 1
+            // Keep the original coordinates for points on opposite sides of a border.
+            points.append(DrivePoint(lat: latitude, lon: longitude))
+        }
+        return CheckInGrid(cells: Array(buckets.values), points: points)
+    }
 }
 
 struct HeatCell: Identifiable, Equatable {
@@ -666,13 +661,7 @@ struct HeatCell: Identifiable, Equatable {
     }
 
     static func make(from entries: [JournalEntry]) -> [HeatCell] {
-        var buckets: [ID: HeatCell] = [:]
-        for entry in entries {
-            guard let latitude = entry.latitude, let longitude = entry.longitude else { continue }
-            let cell = HeatCell(latitude: latitude, longitude: longitude)
-            buckets[cell.id, default: cell].count += 1
-        }
-        return Array(buckets.values)
+        CheckInGrid.make(from: entries).cells
     }
 
     private static func mix(count: Int) -> Double {

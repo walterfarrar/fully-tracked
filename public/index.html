@@ -7,7 +7,7 @@
     <meta name="color-scheme" content="dark" />
     <title>Fully Tracked</title>
     <link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
-    <link rel="stylesheet" href="styles.css?v=app13" />
+    <link rel="stylesheet" href="styles.css?v=app14" />
   </head>
   <body style="background:#12110f;color:#f4f0ea">
     <div class="app">
@@ -433,6 +433,11 @@
             <button type="button" id="track-location">Check in now</button>
           </div>
           <div id="map" class="map"></div>
+          <p id="map-clear-hint" class="hint" hidden>Tap a cell to clear its check-ins.</p>
+          <p id="region-legend" class="hint" hidden>
+            <span id="region-label"></span>
+            <span id="region-scale" hidden>1 <span class="region-ramp"></span> <span id="region-cap"></span></span>
+          </p>
           <div class="privacy-map-controls">
             <div class="map-controls">
               <label><input id="show-cameras" type="checkbox" checked> Mapped ALPR cameras</label>
@@ -462,7 +467,6 @@
             <p class="hint">Crowdsourced cameras include Flock and other ALPR brands; coverage may be missing or outdated. Routes avoid mapped 80 m camera buffers. Toll and dirt-road exclusions can allow access at route endpoints. Camera lookups share your area with Overpass; if unavailable, a US/Canada snapshot is downloaded from FlockHopper. Addresses go to Nominatim and route points to Valhalla. Routes stay out of your journal.</p>
             <p class="hint">Camera data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors (ODbL)</a> · <a href="https://deflock.org">DeFlock</a> · Routing by <a href="https://valhalla.openstreetmap.de">Valhalla / FOSSGIS</a> · Search by <a href="https://nominatim.org">Nominatim</a></p>
           </div>
-          <p id="map-clear-hint" class="hint" hidden>Tap a cell to clear its check-ins.</p>
         </section>
 
         <section id="view-correlations" class="view" hidden aria-labelledby="corr-heading">
@@ -520,6 +524,7 @@
     <script src="privacy-routing.js?v=1"></script>
     <script src="camera-directions.js?v=1"></script>
     <script src="privacy-map.js?v=1"></script>
-    <script src="app.js?v=app28"></script>
+    <script src="region-heat.js?v=1"></script>
+    <script src="app.js?v=app29"></script>
   </body>
 </html>
