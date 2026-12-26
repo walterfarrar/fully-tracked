@@ -98,9 +98,38 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         let posted = try lookup(limit: 25)
         XCTAssertEqual(posted.limit, 25 * 0.44704)
         XCTAssertFalse(posted.isSectionLimit)
+        XCTAssertNotNil(posted.sectionRoute, "The camera can follow the highway even when the graph provides the sign")
+        XCTAssertTrue(posted.learnable)
         XCTAssertNil(try lookup(limit: "unlimited").limit)
         XCTAssertNil(try lookup(use: "ramp").limit)
         XCTAssertNil(try lookup(roadClass: "service_other").limit)
+    }
+
+    func testSpeedZoneChangePreservesTheRoadButRequiresTwoSamplesForTheNewSign() throws {
+        var data = Data("HPM1".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(2))
+        for (x, mph) in [(1000, 55), (3000, 35)] {
+            append(UInt32(18000))
+            append(Int16(x)); append(Int16(1000))
+            append(Int16(x + 2000)); append(Int16(1000))
+            append(UInt16(1)); append(UInt8(3)); append(UInt8(mph))
+        }
+        let index = try XCTUnwrap(HighwaySpeedLimits(data: data))
+        let samples = [0.0028, 0.0031, 0.0034].enumerated().map { i, lon in
+            var fix = LocationFix(latitude: 0.001, longitude: lon, accuracy: 5, altitude: nil,
+                                  timestamp: Date(timeIntervalSince1970: Double(i)))
+            fix.course = 90
+            fix.speed = 30
+            return fix
+        }
+        let crossing = try XCTUnwrap(index.reading(fixes: Array(samples.prefix(2))))
+        XCTAssertEqual(crossing.sectionRoute, 1)
+        XCTAssertNil(crossing.limit)
+        XCTAssertFalse(crossing.isSectionLimit)
+        XCTAssertEqual(index.reading(fixes: samples)?.limit, 35 * 0.44704)
     }
 
     func testUncertainTravelDoesNotProduceASectionLimit() throws {

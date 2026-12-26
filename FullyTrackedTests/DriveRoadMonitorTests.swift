@@ -142,6 +142,73 @@ final class DriveRoadMonitorTests: XCTestCase {
         limits.cancel()
     }
 
+    func testShortRoadSurvivesFailedRefreshAndOneNoisyEdgeThenSwitches() async throws {
+        var loads = 0
+        let refreshed = expectation(description: "Retried short path")
+        let monitor = DriveRoadMonitor(loadAhead: { road, _ in
+            loads += 1
+            if loads == 2 {
+                refreshed.fulfill()
+                throw RoutingFailure("Temporary geometry gap")
+            }
+            let end = DrivePoint(lat: 0, lon: (road.id == "road" ? 500.0 : 1000.0) / 111_320)
+            return DriveRoadAhead(shape: [road.point, end], roadIDs: [road.id])
+        }, lookup: { samples in
+            let sample = samples[samples.count - 1]
+            let second = sample.timestamp.timeIntervalSince(self.start)
+            return self.reading(sample, id: second == 2 || second >= 6 ? "other" : "road", limit: nil)
+        })
+        monitor.setLookAheadSeconds(60)
+        monitor.update(fix(0), now: start)
+        for second in 1...7 {
+            let sample = fix(Double(second))
+            let processed = expectation(description: "Matched sample \(second)")
+            let match = monitor.$currentReading.first { $0?.timestamp == sample.timestamp }
+                .sink { _ in processed.fulfill() }
+            let ready = expectation(description: "Path ready \(second)")
+            let expected = second == 7 ? "other" : "road"
+            let path = monitor.$roadAhead.first { $0?.roadIDs.contains(expected) == true }
+                .sink { _ in ready.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            await fulfillment(of: [processed, ready], timeout: 2)
+            if second == 5 { await fulfillment(of: [refreshed], timeout: 2) }
+            XCTAssertEqual(monitor.roadAhead?.roadIDs, Set([expected]))
+            XCTAssertNotNil(monitor.roadAhead?.cameraTarget(sample, meters: 720))
+            XCTAssertNil(monitor.limit)
+            match.cancel()
+            path.cancel()
+        }
+        XCTAssertEqual(loads, 3)
+        var noisy = fix(8)
+        noisy.accuracy = 60
+        monitor.update(noisy, now: noisy.timestamp)
+        XCTAssertNotNil(monitor.roadAhead)
+        XCTAssertNil(monitor.currentReading)
+        monitor.checkSignal(now: start.addingTimeInterval(18))
+        XCTAssertNil(monitor.roadAhead)
+        monitor.suspend()
+    }
+
+    func testFailedLookupUsesOnlyTheRemainingSignGrace() async {
+        let monitor = DriveRoadMonitor(lookup: { samples in
+            if samples.count > 2 { throw RoutingFailure("No match") }
+            return self.reading(samples[1])
+        })
+        monitor.update(fix(0, speed: 30), now: start)
+        for second in 1...4 {
+            let sample = fix(Double(second), speed: 30)
+            let done = expectation(description: "Processed sample \(second)")
+            let status = monitor.$status.dropFirst().first {
+                second == 1 ? $0.contains("Posted") : $0.contains("No match")
+            }.sink { _ in done.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            await fulfillment(of: [done], timeout: 2)
+            XCTAssertEqual(monitor.limit, second <= 3 ? 10 : nil)
+            status.cancel()
+        }
+        monitor.suspend()
+    }
+
     func testDisplayGraceDoesNotRelaxRoadMatchingOrSurviveTurnsAndGaps() {
         let speed = 62 * 0.44704
         let sign = reading(fix(0, speed: speed))

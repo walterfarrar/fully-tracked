@@ -78,6 +78,7 @@ final class DriveRoadMonitor: ObservableObject {
     @Published private(set) var status = "Waiting for an accurate GPS reading."
     private let profile: DriveSpeedProfile
     private let lookup: ([LocationFix]) async throws -> DriveRoadReading
+    private let loadAhead: (DriveRoadReading, Double) async throws -> DriveRoadAhead?
     private var fixes: [LocationFix] = []
     private var reading: DriveRoadReading?
     private var previous: (fix: LocationFix, reading: DriveRoadReading)?
@@ -88,18 +89,26 @@ final class DriveRoadMonitor: ObservableObject {
     private var lookAheadSeconds: TimeInterval?
     private var previewTask: Task<Void, Never>?
     private var lastPreviewAttempt = Date.distantPast
+    private var possibleRoadChange: Date?
 
     init(profile: DriveSpeedProfile = .shared,
+         loadAhead: @escaping (DriveRoadReading, Double) async throws -> DriveRoadAhead? = DriveRoadAhead.load,
          lookup: @escaping ([LocationFix]) async throws -> DriveRoadReading = { try await DriveRoadMetadata.locate(fixes: $0) }) {
-        self.profile = profile; self.lookup = lookup
+        self.profile = profile; self.lookup = lookup; self.loadAhead = loadAhead
     }
 
     func update(_ fix: LocationFix, plannedRoad: DriveRoadSpan? = nil, now: Date = Date()) {
         guard fix.isRecordable(now: now), fix.accuracy <= 35,
               now.timeIntervalSince(fix.timestamp) >= -2, now.timeIntervalSince(fix.timestamp) <= 10 else {
-            suspend(); return
+            // Don't throw out the last good trace for one noisy GPS sample.
+            // Hide the sign and break speed learning until a fresh match.
+            if let last = fixes.last, now.timeIntervalSince(last.timestamp) <= 10 {
+                reset(keepTrace: true)
+            } else { suspend() }
+            return
         }
         guard fix.timestamp > (fixes.last?.timestamp ?? .distantPast) else { return }
+        if let last = fixes.last, fix.timestamp.timeIntervalSince(last.timestamp) > 10 { suspend() }
         fixes.append(fix)
         fixes = Array(fixes.filter { fix.timestamp.timeIntervalSince($0.timestamp) <= 20 }.suffix(8))
         speed = fix.speed.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
@@ -132,12 +141,17 @@ final class DriveRoadMonitor: ObservableObject {
                 try Task.checkCancellation()
                 guard generation == token, !usesPlannedLimit, let current = fixes.last else { return }
                 reading = value
+                // A highway fix can be more than 25 m old by the time the
+                // lookup finishes. Validate the path against the latest fix.
+                refreshPreview(road: value, fix: current)
                 // Another fix may have arrived while the engine was busy.
                 if value.applies(to: current) || value.canDisplayDuringRefresh(to: current) { apply(value, to: current) }
                 else { clearDisplay(); previous = nil }
             } catch {
                 guard !Task.isCancelled, generation == token else { return }
-                if reading?.applies(to: fixes.last ?? samples[samples.count - 1]) != true { clearDisplay(); previous = nil }
+                previous = nil
+                if let latest = fixes.last, currentReading?.applies(to: latest) != true,
+                   currentReading?.canDisplayDuringRefresh(to: latest) != true { clearDisplay() }
                 status = "Speed limit lookup: \(error.localizedDescription)"
             }
             guard generation == token else { return }
@@ -157,7 +171,6 @@ final class DriveRoadMonitor: ObservableObject {
     private func apply(_ value: DriveRoadReading, to fix: LocationFix) {
         limit = value.limit
         currentReading = value
-        if value.timestamp == fix.timestamp { refreshPreview(road: value, fix: fix) }
         if value.isSectionLimit {
             previous = nil
             status = "FHWA 2024 daytime limit for this road section. Follow posted signs."
@@ -192,6 +205,7 @@ final class DriveRoadMonitor: ObservableObject {
         previewTask?.cancel()
         previewTask = nil
         lastPreviewAttempt = .distantPast
+        possibleRoadChange = nil
         if value == nil, roadAhead != nil { roadAhead = nil }
         if let currentReading, let fix = fixes.last, currentReading.applies(to: fix) {
             refreshPreview(road: currentReading, fix: fix)
@@ -199,25 +213,42 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     private func refreshPreview(road: DriveRoadReading, fix: LocationFix) {
-        if let roadAhead, !roadAhead.matches(road) { self.roadAhead = nil }
         guard let lookAheadSeconds, let speed = fix.speed, (2...70).contains(speed),
-              fix.accuracy <= 20, fix.course != nil else { return }
+              (0...3).contains(fix.timestamp.timeIntervalSince(road.timestamp)) else { return }
         let meters = speed * lookAheadSeconds
-        guard meters > 0 else { return }
         if let roadAhead {
-            if roadAhead.project(fix, meters: meters) != nil { return }
-            self.roadAhead = nil
+            let remaining = roadAhead.remaining(fix)
+            if !roadAhead.matches(road) {
+                // One noisy edge ID at a junction shouldn't eject us from an
+                // aligned road. A real turn or a second mismatch wins.
+                if remaining != nil, possibleRoadChange == nil {
+                    possibleRoadChange = road.timestamp
+                    return
+                }
+                if remaining != nil, possibleRoadChange == road.timestamp { return }
+                self.roadAhead = nil
+                previewTask?.cancel()
+                previewTask = nil
+                lastPreviewAttempt = .distantPast
+            } else if let remaining, remaining > meters + speed * 6 {
+                possibleRoadChange = nil
+                return
+            }
         }
+        possibleRoadChange = nil
+        // Refresh before the horizon runs out. Keep the usable portion on
+        // screen until a longer continuation is ready, even on lookup failure.
         guard previewTask == nil, fix.timestamp.timeIntervalSince(lastPreviewAttempt) >= 4 else { return }
         lastPreviewAttempt = fix.timestamp
         previewTask = Task {
-            let result = try? await DriveRoadAhead.load(road: road, meters: meters)
+            let result = try? await loadAhead(road, meters)
             guard !Task.isCancelled else { return }
             previewTask = nil
-            guard let result, let latest = fixes.last, let speed = latest.speed,
-                  let currentReading, result.matches(currentReading),
-                  result.project(latest, meters: speed * lookAheadSeconds) != nil
-            else { return }
+            guard let result, let latest = fixes.last, let reading, result.matches(reading),
+                  let remaining = result.remaining(latest), remaining > 0 else { return }
+            if let roadAhead, roadAhead.matches(reading), let old = roadAhead.remaining(latest),
+               old >= remaining { return }
+            possibleRoadChange = nil
             roadAhead = result
         }
     }
@@ -228,11 +259,19 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     func suspend() {
-        previewTask?.cancel(); previewTask = nil; lastPreviewAttempt = .distantPast
-        if roadAhead != nil { roadAhead = nil }
-        generation = UUID(); task?.cancel(); task = nil
-        fixes = []; reading = nil; previous = nil; lastAttempt = .distantPast; usesPlannedLimit = false
-        speed = nil; limit = nil; currentReading = nil; status = "Waiting for an accurate GPS reading."
+        reset(keepTrace: false)
         profile.flush()
+    }
+
+    private func reset(keepTrace: Bool) {
+        possibleRoadChange = nil
+        previewTask?.cancel(); previewTask = nil; lastPreviewAttempt = .distantPast
+        if !keepTrace {
+            fixes = []
+            if roadAhead != nil { roadAhead = nil }
+        }
+        generation = UUID(); task?.cancel(); task = nil
+        reading = nil; previous = nil; lastAttempt = .distantPast; usesPlannedLimit = false
+        speed = nil; limit = nil; currentReading = nil; status = "Waiting for an accurate GPS reading."
     }
 }

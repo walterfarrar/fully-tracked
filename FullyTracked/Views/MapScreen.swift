@@ -532,9 +532,7 @@ private struct LiveCheckInMap: View {
               fix.isRecordable(now: now), fix.accuracy <= 35, (-2...10).contains(age) else { return }
         let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
-        // The animator already accounts for delivery latency. Start both points at fix time.
-        let ahead = (fix.speed ?? 0) >= 2 ? guidance.projectedPoint(fix: fix, now: fix.timestamp,
-            seconds: DriveFollowCamera.lookAheadSeconds, roadAhead: road) : nil
+        let ahead = guidance.cameraTarget(fix: fix, roadAhead: road)
         let target = DriveFollowCamera.pose(user: user, ahead: ahead, fallbackHeading: heading, speed: fix.speed)
         camera.follow(target, fix: fix, age: age, current: viewport.camera)
     }

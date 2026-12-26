@@ -25,9 +25,9 @@ struct HighwaySpeedLimits {
         let mph: Int
     }
 
-    /// Do not snap a single position to the nearest road with a known limit.
-    /// Require travel along the same route and within the same speed zone.
-    func reading(fixes: [LocationFix], road: DriveRoadReading? = nil) -> DriveRoadReading? {
+    /// Keep the route identity across speed zones, but require two readings
+    /// in the same zone before displaying a section limit.
+    func reading(fixes: [LocationFix], road: DriveRoadReading? = nil, allowSectionLimit: Bool = true) -> DriveRoadReading? {
         guard let fix = fixes.last, fix.accuracy >= 0, fix.accuracy <= 15,
               let course = fix.course, (0..<360).contains(course), (fix.speed ?? 0) >= 2 else { return nil }
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
@@ -41,14 +41,23 @@ struct HighwaySpeedLimits {
         let bearing = (atan2(dx, point.lat - start.lat) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
         guard start.valid, DriveRoadReading.headingDifference(bearing, course) <= 25,
               let section = match(point, heading: course, kind: road?.kind),
-              match(start, heading: bearing, kind: road?.kind) == section else { return nil }
-        if let road {
-            guard road.limit == nil, road.learnable, road.applies(to: fix),
+              let priorSection = match(start, heading: bearing, kind: road?.kind),
+              priorSection.route == section.route else { return nil }
+        let useLimit = allowSectionLimit && road?.limit == nil && priorSection == section
+        if var road {
+            guard road.learnable, road.applies(to: fix),
                   match(road.point, heading: road.heading, kind: road.kind) == section else { return nil }
+            road.sectionRoute = section.route
+            if useLimit {
+                road.limit = Double(section.mph) * 0.44704
+                road.isSectionLimit = true
+                road.learnable = false
+            }
+            return road
         }
-        return DriveRoadReading(point: point, timestamp: fix.timestamp, id: road?.id ?? "hpms-\(section.route)",
-            kind: road?.kind ?? .local, limit: Double(section.mph) * 0.44704, heading: course,
-            learnable: false, isSectionLimit: true, sectionRoute: section.route)
+        return DriveRoadReading(point: point, timestamp: fix.timestamp, id: "hpms-\(section.route)",
+            kind: .local, limit: useLimit ? Double(section.mph) * 0.44704 : nil, heading: course,
+            learnable: false, isSectionLimit: useLimit, sectionRoute: section.route)
     }
 
     private func match(_ point: DrivePoint, heading: Double, kind: DriveRoadKind?) -> Section? {
@@ -102,7 +111,7 @@ struct HighwaySpeedLimits {
             seen.insert(next)
             shape.append(next)
         }
-        return DriveRoadAhead(shape: shape, roadIDs: ["hpms-\(route)"])
+        return DriveRoadAhead(shape: shape, roadIDs: [road.id, "hpms-\(route)"])
     }
 
     /// Binary search the rows of the bundled 0.01-degree grid. Return false

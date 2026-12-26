@@ -422,6 +422,59 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertTrue(preview.contains(latitude: selected.latitude, longitude: selected.longitude))
     }
 
+    func testCameraStopsAtNextInstructionWithoutTruncatingCheckInProjection() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        navigation.voiceEnabled = false
+        let shape = [point(0), point(800), point(800, north: 1000)]
+        let route = DriveRoute(shape: shape, legs: [shape], instructions: [], miles: 1.12, seconds: 180,
+            roadWarning: false, maneuvers: [DriveManeuver(instruction: "Turn left", spoken: "Turn left", distance: 800)])
+        let start = fix(0, at: now, speed: 10)
+        XCTAssertTrue(navigation.start(route: route, points: shape, options: DriveOptions(), fix: start, now: now))
+        let minute = try XCTUnwrap(navigation.cameraTarget(fix: start, roadAhead: nil))
+        XCTAssertLessThan(LocalRouteRefinement.distance(minute, point(600)), 0.01)
+
+        let later = now.addingTimeInterval(30)
+        let beforeTurn = fix(300, at: later, speed: 10)
+        navigation.update(beforeTurn, now: later)
+        let target = try XCTUnwrap(navigation.cameraTarget(fix: beforeTurn, roadAhead: nil))
+        XCTAssertLessThan(LocalRouteRefinement.distance(target, shape[1]), 0.01)
+        let timer = CheckInTimerState(anchor: later, intervalMinutes: 1, now: later)
+        let checkIn = try XCTUnwrap(navigation.checkInProjection(fix: beforeTurn, timer: timer, now: later))
+        XCTAssertLessThan(LocalRouteRefinement.distance(checkIn, point(800, north: 100)), 0.01)
+
+        let approaching = fix(600, at: later.addingTimeInterval(30), speed: 10)
+        navigation.update(approaching, now: approaching.timestamp)
+        let afterTurn = fix(800, at: later.addingTimeInterval(55), north: 50, speed: 10, course: 0)
+        navigation.update(afterTurn, now: afterTurn.timestamp)
+        let next = try XCTUnwrap(navigation.cameraTarget(fix: afterTurn, roadAhead: nil))
+        XCTAssertLessThan(LocalRouteRefinement.distance(next, point(800, north: 650)), 0.01)
+        navigation.stop()
+    }
+
+    func testFreeDriveCameraStopsAtTJunctionOrDeadEndAndRejectsWrongRoad() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        let road = DriveRoadReading(point: point(0), timestamp: now, id: "1", kind: .highway, limit: nil, heading: 90)
+        for exit in [point(200, north: 80), point(100)] {
+            let shape = [point(0), point(100), point(200), exit]
+            let edges: [[String: Any]] = (0..<3).map { i in
+                ["id": i + 1, "way_id": i + 10, "use": "road", "names": ["Route 1"],
+                 "begin_shape_index": i, "end_shape_index": i + 1]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["shape": encode(shape), "edges": edges])
+            let path = try XCTUnwrap(DriveRoadAhead.continuation(data, road: road))
+            XCTAssertEqual(path.roadIDs, ["1", "2"])
+            var sample = fix(50, at: now, speed: 20)
+            let target = try XCTUnwrap(navigation.cameraTarget(fix: sample, roadAhead: path))
+            XCTAssertLessThan(LocalRouteRefinement.distance(target, shape[2]), 0.1)
+            XCTAssertNil(path.project(sample, meters: 1200))
+            sample.course = nil
+            XCTAssertEqual(navigation.cameraTarget(fix: sample, roadAhead: path), target)
+            sample.course = 0
+            XCTAssertNil(path.cameraTarget(sample, meters: 1200))
+            XCTAssertNil(path.cameraTarget(fix(50, at: now, north: 60), meters: 1200))
+        }
+    }
+
     func testCameraLookAheadUsesTheSameSixtySecondPathAsCheckInPrediction() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         navigation.voiceEnabled = false
@@ -430,6 +483,7 @@ final class DriveNavigationTests: XCTestCase {
         let current = fix(100, at: now, speed: 10)
         XCTAssertTrue(navigation.start(route: route, points: shape, options: DriveOptions(), fix: current, now: now))
         let ahead = try XCTUnwrap(navigation.projectedPoint(fix: current, now: now, seconds: 60))
+        XCTAssertEqual(navigation.cameraTarget(fix: current, roadAhead: nil), ahead)
         XCTAssertEqual(ahead.lon, point(200).lon, accuracy: 1e-9)
         XCTAssertEqual(ahead.lat, point(200, north: 400).lat, accuracy: 1e-9)
         let pose = DriveFollowCamera.pose(user: point(100), ahead: ahead, fallbackHeading: 90, speed: 10)

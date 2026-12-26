@@ -117,7 +117,14 @@ enum DriveRoadMetadata {
             throw RoutingFailure("No matching section. Download a region in Map settings → Road maps for more coverage.")
         }
         let points = fixes.map { DrivePoint(lat: $0.latitude, lon: $0.longitude) }
-        let data = try await OnDeviceRouter.shared.route(payload: livePayload(fixes: fixes), points: points, attributes: true)
+        let data: Data
+        do {
+            data = try await OnDeviceRouter.shared.route(payload: livePayload(fixes: fixes), points: points, attributes: true)
+        } catch {
+            try Task.checkCancellation()
+            if let section = HighwaySpeedLimits.bundled?.reading(fixes: fixes) { return section }
+            throw error
+        }
         return try decodeLive(data, fixes: fixes)
     }
 
@@ -155,8 +162,9 @@ enum DriveRoadMetadata {
                 && use != "ramp" && use != "turn_channel")
         // Respect explicit "unlimited" and never borrow a through road's limit
         // for ramps, service roads or intersections.
-        if use == "road", edge["speed_limit"] == nil || (edge["speed_limit"] as? NSNumber)?.doubleValue == 0,
-           let section = HighwaySpeedLimits.bundled?.reading(fixes: fixes, road: reading) {
+        let missing = edge["speed_limit"] == nil || (edge["speed_limit"] as? NSNumber)?.doubleValue == 0
+        if use == "road", let section = HighwaySpeedLimits.bundled?.reading(
+            fixes: fixes, road: reading, allowSectionLimit: missing) {
             return section
         }
         return reading

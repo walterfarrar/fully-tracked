@@ -148,6 +148,16 @@ enum DriveGeometry {
         return low
     }
 
+    static func point(at meters: Double, shape: [DrivePoint], distances: [Double]) -> DrivePoint? {
+        guard shape.count >= 2, shape.count == distances.count, let end = distances.last else { return nil }
+        if meters >= end { return shape.last }
+        if meters <= 0 { return shape.first }
+        let i = segment(at: meters, distances: distances)
+        let length = distances[i + 1] - distances[i]
+        guard length > 0 else { return nil }
+        return CameraAvoidanceZone.interpolate(shape[i], shape[i + 1], at: (meters - distances[i]) / length)
+    }
+
     static func match(_ point: DrivePoint, shape: [DrivePoint], distances: [Double],
                       near progress: Double?, forward: Double = 500, course: Double? = nil) -> Match? {
         guard shape.count >= 2, distances.count == shape.count else { return nil }
@@ -178,8 +188,7 @@ enum DriveGeometry {
     }
 }
 
-/// Drive-mode follow camera. The look-at point and zoom keep the cell about
-/// 60 seconds ahead near the top of the screen, including around corners.
+/// Drive-mode follow camera. Frame the next direction or up to a minute of road.
 enum DriveFollowCamera {
     // Keep the horizon above the map even with the driver low in the viewport.
     static let pitch = 60.0
@@ -210,9 +219,9 @@ enum DriveFollowCamera {
         var target: DrivePoint?
         if let ahead, ahead.valid {
             let measured = LocalRouteRefinement.distance(user, ahead)
+            span = max(stoppedSpan, measured)
             if measured >= 12 {
                 heading = bearing(from: user, to: ahead)
-                span = max(stoppedSpan, measured)
                 target = ahead
             }
         }
@@ -444,8 +453,19 @@ final class DriveNavigation: ObservableObject {
         return projectedPoint(fix: fix, now: now, seconds: timer.remaining, roadAhead: roadAhead)
     }
 
-    /// Same path logic as the check-in preview, for a fixed look-ahead such as
-    /// the drive camera's 60-second point.
+    /// Aim at the same instruction as the banner. A check-in can be beyond
+    /// that turn, so only the camera stops there. Motion handles GPS latency.
+    func cameraTarget(fix: LocationFix, roadAhead: DriveRoadAhead?) -> DrivePoint? {
+        guard let speed = fix.speed, speed.isFinite, speed >= 2, usable(fix, now: fix.timestamp) else { return nil }
+        let meters = speed * DriveFollowCamera.lookAheadSeconds
+        if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0 {
+            return DriveGeometry.point(at: progress + min(meters, turnMeters), shape: route.shape, distances: distances)
+        }
+        if !active, let target = roadAhead?.cameraTarget(fix, meters: meters) { return target }
+        guard let course = fix.course else { return nil }
+        return DriveGeometry.advance(DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: course, meters: meters)
+    }
+
     func projectedPoint(fix: LocationFix?, now: Date, seconds: TimeInterval,
                         roadAhead: DriveRoadAhead? = nil) -> DrivePoint? {
         guard seconds > 0, let fix, usable(fix, now: now),
@@ -453,16 +473,8 @@ final class DriveNavigation: ObservableObject {
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let meters = speed * max(0, seconds + now.timeIntervalSince(fix.timestamp))
         guard meters > 0 else { return point }
-        if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0,
-           distances.count >= 2, let total = distances.last {
-            let target = progress + meters
-            if target >= total { return route.shape.last }
-            let i = DriveGeometry.segment(at: target, distances: distances)
-            let length = distances[i + 1] - distances[i]
-            if length > 0 {
-                return CameraAvoidanceZone.interpolate(route.shape[i], route.shape[i + 1],
-                    at: (target - distances[i]) / length)
-            }
+        if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0 {
+            return DriveGeometry.point(at: progress + meters, shape: route.shape, distances: distances)
         }
         if !active, let predicted = roadAhead?.project(fix, meters: meters) { return predicted }
         guard let course = fix.course else { return nil }

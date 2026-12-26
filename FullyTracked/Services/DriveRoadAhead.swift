@@ -18,29 +18,53 @@ struct DriveRoadAhead {
     }
 
     func project(_ fix: LocationFix, meters: Double) -> DrivePoint? {
-        guard fix.accuracy >= 0, fix.accuracy <= 20, let course = fix.course else { return nil }
-        return project(from: DrivePoint(lat: fix.latitude, lon: fix.longitude), course: course, meters: meters)
+        guard meters > 0, fix.accuracy <= 20, let course = fix.course,
+              let match = alignment(fix), match.separation <= 18,
+              DriveRoadReading.headingDifference(course, match.heading) <= 40,
+              let length = distances.last, match.progress + meters <= length else { return nil }
+        return DriveGeometry.point(at: match.progress + meters, shape: shape, distances: distances)
     }
 
-    private func project(from point: DrivePoint, course: Double, meters: Double) -> DrivePoint? {
-        guard point.valid, meters > 0, (0..<360).contains(course),
-              let match = DriveGeometry.match(point, shape: shape, distances: distances, near: nil, course: course),
-              match.separation <= 18, DriveRoadReading.headingDifference(course, match.heading) <= 40,
-              let length = distances.last, match.progress + meters <= length else { return nil }
-        let target = match.progress + meters
-        let i = DriveGeometry.segment(at: target, distances: distances)
-        let span = distances[i + 1] - distances[i]
-        guard span > 0 else { return nil }
-        return CameraAvoidanceZone.interpolate(shape[i], shape[i + 1], at: (target - distances[i]) / span)
+    /// The camera may use the last verified point on a short road. A partial
+    /// path is not evidence that a future check-in will be at that point.
+    func cameraTarget(_ fix: LocationFix, meters: Double) -> DrivePoint? {
+        guard meters > 0, let match = alignment(fix) else { return nil }
+        return DriveGeometry.point(at: match.progress + meters, shape: shape, distances: distances)
+    }
+
+    func remaining(_ fix: LocationFix) -> Double? {
+        guard let match = alignment(fix), let length = distances.last else { return nil }
+        return length - match.progress
+    }
+
+    private func alignment(_ fix: LocationFix) -> DriveGeometry.Match? {
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        guard point.valid, (0...35).contains(fix.accuracy),
+              let match = DriveGeometry.match(point, shape: shape, distances: distances, near: nil, course: fix.course),
+              match.separation <= min(30, max(18, fix.accuracy)) else { return nil }
+        if match.progress >= (distances.last ?? 0), match.separation >= 12 { return nil }
+        if let course = fix.course {
+            guard (0..<360).contains(course), DriveRoadReading.headingDifference(course, match.heading) <= 55 else { return nil }
+        }
+        return match
     }
 
     static func load(road: DriveRoadReading, meters: Double) async throws -> DriveRoadAhead? {
-        if let route = road.sectionRoute,
-           let path = HighwaySpeedLimits.bundled?.continuation(road: road, route: route),
-           path.project(from: road.point, course: road.heading, meters: meters) != nil { return path }
-        guard !road.id.hasPrefix("hpms-"), road.learnable || road.isSectionLimit,
-              let end = DriveGeometry.advance(road.point, heading: road.heading,
-                  meters: min(2_800, meters * 1.2 + 50)) else { return nil }
+        let section = road.sectionRoute.flatMap { HighwaySpeedLimits.bundled?.continuation(road: road, route: $0) }
+        if road.id.hasPrefix("hpms-") || (section?.distances.last ?? 0) > meters + 100 { return section }
+        guard road.learnable || road.isSectionLimit else { return section }
+
+        // A point a minute down the current tangent can land far off a winding
+        // road. Retry closer to the car if the long probe cannot find our edge.
+        let reach = min(2_800, meters * 1.25 + 80)
+        if let path = try? await probe(road: road, reach: reach) { return path }
+        try Task.checkCancellation()
+        if let section { return section }
+        return try await probe(road: road, reach: min(350, reach * 0.5))
+    }
+
+    private static func probe(road: DriveRoadReading, reach: Double) async throws -> DriveRoadAhead? {
+        guard let end = DriveGeometry.advance(road.point, heading: road.heading, meters: reach) else { return nil }
 
         // Live map matching ends at the last fix. Probe ahead locally, then
         // verify the directed edges so a turn toward the probe can't become
@@ -73,18 +97,29 @@ struct DriveRoadAhead {
               (first["id"] as? NSNumber)?.stringValue == road.id else { return nil }
         let shape = try PrivacyRouting.decodePolyline(encoded)
         guard let start = shape.first, LocalRouteRefinement.distance(start, road.point) <= 10 else { return nil }
-        let way = first["way_id"] as? NSNumber
-        let names = Set((first["names"] as? [String] ?? []).filter { !$0.isEmpty })
+        var way: NSNumber?
+        var names = Set<String>()
         var ids = Set<String>()
         var end = 0
         for edge in edges {
             guard let id = edge["id"] as? NSNumber, edge["use"] as? String == "road",
                   edge["roundabout"] as? Bool != true, edge["begin_shape_index"] as? Int == end,
                   let next = edge["end_shape_index"] as? Int, next > end, next < shape.count else { break }
-            let sameWay = (way?.uint64Value ?? 0) != 0 && edge["way_id"] as? NSNumber == way
-            let sameName = !names.isDisjoint(with: edge["names"] as? [String] ?? [])
-            guard end == 0 || sameWay || sameName else { break }
+            let nextWay = edge["way_id"] as? NSNumber
+            let nextNames = Set((edge["names"] as? [String] ?? []).filter { !$0.isEmpty })
+            if end > 0 {
+                let incoming = DriveFollowCamera.bearing(from: shape[end - 1], to: shape[end])
+                let outgoing = DriveFollowCamera.bearing(from: shape[end], to: shape[end + 1])
+                let turn = DriveRoadReading.headingDifference(incoming, outgoing)
+                let sameWay = (way?.uint64Value ?? 0) != 0 && nextWay == way
+                let sameName = !names.isDisjoint(with: nextNames)
+                // A probe can turn at a T or double back at a dead end, even
+                // onto another segment carrying the same route number.
+                guard turn < 65, sameWay || sameName || (turn <= 15 && (names.isEmpty || nextNames.isEmpty)) else { break }
+            }
             guard ids.insert(id.stringValue).inserted else { break }
+            way = nextWay
+            names = nextNames
             end = next
         }
         guard end > 0 else { return nil }
