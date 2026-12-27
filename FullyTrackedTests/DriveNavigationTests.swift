@@ -265,6 +265,33 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertNil(try DriveRoadAhead.continuation(data, road: road))
     }
 
+    func testFreeDriveComparesDrivableExitsAndStreetNames() throws {
+        let road = DriveRoadReading(point: point(0), timestamp: Date(), id: "1", kind: .local, limit: nil, heading: 90)
+        func path(turn: Double, names: [String], alternative: Double?, access: String = "both",
+                  sameWay: Bool = false) throws -> DriveRoadAhead {
+            var branches = [[String: Any]]()
+            if let alternative {
+                branches.append(["begin_heading": 90 + alternative, "driveability": access, "use": "road"])
+            }
+            let shape = [point(0), point(100), try XCTUnwrap(DriveGeometry.advance(point(100), heading: 90 + turn, meters: 200))]
+            let first: [String: Any] = ["id": 1, "way_id": 10, "names": ["Main Street", "US 29"], "use": "road",
+                "begin_shape_index": 0, "end_shape_index": 1, "end_heading": 90, "end_node": ["intersecting_edges": branches]]
+            let second: [String: Any] = ["id": 2, "way_id": sameWay ? 10 : 11, "names": names, "use": "road",
+                "begin_shape_index": 1, "end_shape_index": 2, "begin_heading": 90 + turn]
+            let data = try JSONSerialization.data(withJSONObject: ["shape": encode(shape), "edges": [first, second]])
+            return try XCTUnwrap(DriveRoadAhead.continuation(data, road: road))
+        }
+        // A straight road can change names or numbers. A shared number
+        // shouldn't pull the camera onto the crossing road or resolve a fork.
+        XCTAssertEqual(try path(turn: 2, names: ["East Main Street"], alternative: 90).roadIDs, ["1", "2"])
+        XCTAssertEqual(try path(turn: 30, names: ["US 29"], alternative: 0).roadIDs, ["1"])
+        XCTAssertEqual(try path(turn: 15, names: ["US 29"], alternative: -15).roadIDs, ["1"])
+        XCTAssertEqual(try path(turn: 15, names: ["Main Street"], alternative: -15).roadIDs, ["1", "2"])
+        XCTAssertEqual(try path(turn: 15, names: [], alternative: -15, access: "backward").roadIDs, ["1", "2"])
+        XCTAssertEqual(try path(turn: 80, names: ["Main Street"], alternative: nil, sameWay: true).roadIDs, ["1", "2"])
+        XCTAssertEqual(try path(turn: 80, names: ["Main Street"], alternative: -85, sameWay: true).roadIDs, ["1"])
+    }
+
     func testCheckInProjectionFollowsTurnsAndFallsBackToCourseOffRoute() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         navigation.voiceEnabled = false

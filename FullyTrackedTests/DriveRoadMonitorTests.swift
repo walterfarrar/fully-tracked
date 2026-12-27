@@ -189,6 +189,38 @@ final class DriveRoadMonitorTests: XCTestCase {
         monitor.suspend()
     }
 
+    func testConfirmedTurnOnSameHighwayRefreshesImmediately() async {
+        let monitor = DriveRoadMonitor(loadAhead: { road, _ in
+            guard let end = DriveGeometry.advance(road.point, heading: road.heading, meters: 1500) else { return nil }
+            return DriveRoadAhead(shape: [road.point, end], roadIDs: [road.id])
+        }, lookup: { samples in
+            let sample = samples[samples.count - 1]
+            var road = self.reading(sample)
+            road.heading = sample.course ?? 90
+            road.learnable = false
+            return road
+        })
+        monitor.setLookAheadSeconds(60)
+        let east = expectation(description: "Following the original street")
+        let south = expectation(description: "Following the turn before the four-second refresh")
+        let observation = monitor.$roadAhead.compactMap { $0?.shape.last }.sink { end in
+            if end.lat < -0.01 { south.fulfill() }
+            else { east.fulfill() }
+        }
+        monitor.update(fix(0), now: start)
+        monitor.update(fix(1), now: start.addingTimeInterval(1))
+        await fulfillment(of: [east], timeout: 2)
+        var turn = fix(3)
+        turn.longitude = fix(1).longitude
+        turn.latitude = -24 / 111_320.0
+        turn.course = 180
+        monitor.update(turn, now: turn.timestamp)
+        await fulfillment(of: [south], timeout: 2)
+        XCTAssertEqual(monitor.limit, 10)
+        observation.cancel()
+        monitor.suspend()
+    }
+
     func testFailedLookupUsesOnlyTheRemainingSignGrace() async {
         let monitor = DriveRoadMonitor(lookup: { samples in
             if samples.count > 2 { throw RoutingFailure("No match") }

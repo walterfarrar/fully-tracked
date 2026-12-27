@@ -303,6 +303,7 @@ private struct LiveCheckInMap: View {
             let anchor = tracker.checkInCadenceAnchor
             let interval = tracker.intervalMinutes
             let timer = CheckInTimerState(anchor: anchor, intervalMinutes: interval, now: now)
+            let countdown = timer.countdown
             let preview = projectedCheckIn(timer: timer, now: now)
             Button { tracker.checkInNow() } label: {
                 ZStack {
@@ -310,10 +311,12 @@ private struct LiveCheckInMap: View {
                     Circle().trim(from: 0, to: timer.progress)
                         .stroke(Theme.accent, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
-                    VStack(spacing: 2) {
-                        if tracker.checkingIn { ProgressView().tint(Theme.ink) }
-                        else { Text(timer.countdown.text).font(Theme.font(17, weight: .medium)).monospacedDigit() }
-                        Text("CHECK IN").font(Theme.font(8, weight: .medium))
+                    Text(countdown.text)
+                        .font(Theme.font(20, weight: .medium)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.55)
+                        .padding(.horizontal, 6)
+                    if tracker.checkingIn {
+                        ProgressView().controlSize(.mini).tint(Theme.ink).offset(y: 20)
                     }
                 }
                 .frame(width: 66, height: 66).padding(8)
@@ -321,7 +324,7 @@ private struct LiveCheckInMap: View {
             }
             .disabled(tracker.checkingIn)
             .onChange(of: preview, initial: true) { _, cell in projectedCell = cell }
-            .accessibilityLabel("\(checkInCount) saved check-ins. \(timer.countdown.accessibility). Tap to check in now.")
+            .accessibilityLabel("\(checkInCount) saved check-ins. \(countdown.accessibility). Tap to check in now.")
         }
     }
 

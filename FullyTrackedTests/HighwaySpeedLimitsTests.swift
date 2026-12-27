@@ -50,6 +50,42 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         XCTAssertGreaterThan(LocalRouteRefinement.distance(projected, straight), 100)
     }
 
+    func testFreeDriveStaysOnThirdWhenHighwayTurnsAtForest() throws {
+        // Synthetic eastbound fixes on the published Luverne road geometry.
+        let index = try XCTUnwrap(HighwaySpeedLimits.bundled)
+        let samples = [-86.26475, -86.26445].enumerated().map { i, lon in
+            var sample = LocationFix(latitude: 31.716327, longitude: lon, accuracy: 5, altitude: nil,
+                                     timestamp: Date(timeIntervalSince1970: Double(i * 2)))
+            sample.course = 89
+            sample.speed = 28 * 0.44704
+            return sample
+        }
+        let road = try XCTUnwrap(index.reading(fixes: samples))
+        let route = try XCTUnwrap(road.sectionRoute)
+        let ahead = try XCTUnwrap(index.continuation(road: road, route: route))
+        let target = try XCTUnwrap(ahead.cameraTarget(samples[1], meters: 28 * 0.44704 * 60))
+        XCTAssertEqual(DriveFollowCamera.bearing(from: road.point, to: target), 90, accuracy: 3)
+        XCTAssertGreaterThan(LocalRouteRefinement.distance(road.point, target), 740)
+        XCTAssertEqual(road.limit, 25 * 0.44704)
+
+        // The same highway ID also covers the right turn. Only take it
+        // once the fixes actually show southbound travel.
+        let south = [31.71622, 31.71595].enumerated().map { i, lat in
+            var sample = samples[i]
+            sample.latitude = lat
+            sample.longitude = -86.263806
+            sample.course = 180
+            sample.timestamp = sample.timestamp.addingTimeInterval(8)
+            return sample
+        }
+        XCTAssertNil(ahead.cameraTarget(south[1], meters: 750))
+        let turned = try XCTUnwrap(index.reading(fixes: samples + south))
+        XCTAssertEqual(turned.sectionRoute, route)
+        let newPath = try XCTUnwrap(index.continuation(road: turned, route: route))
+        let newTarget = try XCTUnwrap(newPath.cameraTarget(south[1], meters: 750))
+        XCTAssertEqual(DriveFollowCamera.bearing(from: turned.point, to: newTarget), 180, accuracy: 5)
+    }
+
     @MainActor
     func testRoadMonitorLoadsLookAheadAndClearsOnReset() async throws {
         let index = try XCTUnwrap(HighwaySpeedLimits.bundled)

@@ -84,13 +84,14 @@ struct CheckInTimerState {
     let remaining: TimeInterval
 
     var countdown: (text: String, accessibility: String) {
-        guard remaining > 0 else { return ("Due", "Next check-in due") }
-        if remaining <= 60 {
-            let seconds = Int(ceil(remaining))
-            return ("\(seconds)s", "Next check-in in \(seconds) \(seconds == 1 ? "second" : "seconds")")
-        }
-        let minutes = Int(ceil(remaining / 60))
-        return ("\(minutes)m", "Next check-in in \(minutes) minutes")
+        let total = Int(ceil(remaining))
+        guard total > 0 else { return ("0:00", "Next check-in due") }
+        let minutes = total / 60
+        let seconds = total % 60
+        var parts: [String] = []
+        if minutes > 0 { parts.append("\(minutes) \(minutes == 1 ? "minute" : "minutes")") }
+        if seconds > 0 { parts.append("\(seconds) \(seconds == 1 ? "second" : "seconds")") }
+        return (String(format: "%d:%02d", minutes, seconds), "Next check-in in " + parts.joined(separator: " and "))
     }
 
     init(anchor: Date?, intervalMinutes: Int, now: Date) {

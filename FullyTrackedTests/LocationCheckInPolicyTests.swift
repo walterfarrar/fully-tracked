@@ -85,17 +85,24 @@ final class LocationCheckInPolicyTests: XCTestCase {
         ))
     }
 
-    func testDriveRingCountsSecondsThroughTheFinalMinute() {
+    func testDriveRingShowsMinutesAndSecondsThroughoutCountdown() {
         func timer(_ remaining: Double) -> CheckInTimerState {
             CheckInTimerState(anchor: start, intervalMinutes: 3, now: start.addingTimeInterval(180 - remaining))
         }
-        XCTAssertEqual(timer(61).countdown.text, "2m")
-        XCTAssertEqual(timer(60).countdown.text, "60s")
-        XCTAssertEqual(timer(59).countdown.text, "59s")
+        XCTAssertEqual(timer(180).countdown.text, "3:00")
+        XCTAssertEqual(timer(125).countdown.text, "2:05")
+        XCTAssertEqual(timer(60.2).countdown.text, "1:01")
+        XCTAssertEqual(timer(61).countdown.accessibility, "Next check-in in 1 minute and 1 second")
+        XCTAssertEqual(timer(60).countdown.text, "1:00")
+        XCTAssertEqual(timer(60).countdown.accessibility, "Next check-in in 1 minute")
+        XCTAssertEqual(timer(59).countdown.text, "0:59")
         XCTAssertEqual(timer(59).countdown.accessibility, "Next check-in in 59 seconds")
-        XCTAssertEqual(timer(0.2).countdown.text, "1s")
+        XCTAssertEqual(timer(0.2).countdown.text, "0:01")
         XCTAssertEqual(timer(0.2).countdown.accessibility, "Next check-in in 1 second")
-        XCTAssertEqual(timer(0).countdown.text, "Due")
+        XCTAssertEqual(timer(0).countdown.text, "0:00")
+        XCTAssertEqual(timer(0).countdown.accessibility, "Next check-in due")
+        let longest = CheckInTimerState(anchor: start, intervalMinutes: 10_080, now: start)
+        XCTAssertEqual(longest.countdown.text, "10080:00")
     }
 
     func testDriveRingFollowsTheCheckIntervalWithoutRestartingOnACellChange() {

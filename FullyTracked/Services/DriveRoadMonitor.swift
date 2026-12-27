@@ -218,14 +218,16 @@ final class DriveRoadMonitor: ObservableObject {
         let meters = speed * lookAheadSeconds
         if let roadAhead {
             let remaining = roadAhead.remaining(fix)
-            if !roadAhead.matches(road) {
-                // One noisy edge ID at a junction shouldn't eject us from an
-                // aligned road. A real turn or a second mismatch wins.
-                if remaining != nil, possibleRoadChange == nil {
+            // A highway can turn onto another street without changing IDs.
+            // Once the trace confirms the turn, bypass the refresh cooldown.
+            let turned = remaining == nil && road.applies(to: fix) && travelAgrees(with: road, at: fix)
+            if remaining == nil || !roadAhead.matches(road) {
+                // Wait for another observation if the map match alone changed.
+                if !turned, possibleRoadChange == nil {
                     possibleRoadChange = road.timestamp
                     return
                 }
-                if remaining != nil, possibleRoadChange == road.timestamp { return }
+                if !turned, possibleRoadChange == road.timestamp { return }
                 self.roadAhead = nil
                 previewTask?.cancel()
                 previewTask = nil
@@ -251,6 +253,18 @@ final class DriveRoadMonitor: ObservableObject {
             possibleRoadChange = nil
             roadAhead = result
         }
+    }
+
+    private func travelAgrees(with road: DriveRoadReading, at fix: LocationFix) -> Bool {
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        for prior in fixes.dropLast().reversed() {
+            guard fix.timestamp.timeIntervalSince(prior.timestamp) <= 6 else { break }
+            let start = DrivePoint(lat: prior.latitude, lon: prior.longitude)
+            guard LocalRouteRefinement.distance(start, point) >= max(12, prior.accuracy + fix.accuracy) else { continue }
+            let heading = DriveFollowCamera.bearing(from: start, to: point)
+            return DriveRoadReading.headingDifference(heading, road.heading) <= 30
+        }
+        return false
     }
 
     func checkSignal(now: Date = Date()) {

@@ -86,14 +86,15 @@ struct HighwaySpeedLimits {
         return unambiguous ? result : nil
     }
 
-    /// Follow connected geometry in either inventory direction. A speed-zone
-    /// boundary is fine, but never jump a gap or guess which branch to take.
+    /// Use the matched section only to find the starting segment. At a junction
+    /// the street can continue straight while the numbered highway turns.
     func continuation(road: DriveRoadReading, route: UInt16) -> DriveRoadAhead? {
-        var neighbors: [DrivePoint: Set<DrivePoint>] = [:]
+        var neighbors: [DrivePoint: [DrivePoint: UInt16]] = [:]
         var start: (from: DrivePoint, to: DrivePoint, separation: Double)?
-        _ = visit(near: road.point, radius: 3, route: route) { a, b, _, _ in
-            neighbors[a, default: []].insert(b)
-            neighbors[b, default: []].insert(a)
+        _ = visit(near: road.point, radius: 3) { a, b, _, section in
+            neighbors[a, default: [:]][b] = section.route
+            neighbors[b, default: [:]][a] = section.route
+            guard section.route == route else { return true }
             let shape = [a, b]
             guard let match = DriveGeometry.match(road.point, shape: shape,
                 distances: DriveGeometry.distances(shape), near: nil),
@@ -106,17 +107,31 @@ struct HighwaySpeedLimits {
         guard let start else { return nil }
         var shape = [start.from, start.to]
         var seen: Set<DrivePoint> = [start.from, start.to]
-        while let last = shape.last, let adjacent = neighbors[last], adjacent.count == 2,
-              let next = adjacent.first(where: { !seen.contains($0) }), shape.count < 500 {
-            seen.insert(next)
+        var ids: Set<String> = [road.id, "hpms-\(route)"]
+        var currentRoute = route
+        while let last = shape.last, let adjacent = neighbors[last], shape.count < 500 {
+            let previous = shape[shape.count - 2]
+            let incoming = DriveFollowCamera.bearing(from: previous, to: last)
+            let options: [(DrivePoint, UInt16)] = adjacent.compactMap { point, id in
+                point == previous ? nil : (point, id)
+            }
+            let exits = options.map { point, id in
+                DriveRoadAhead.Exit(turn: DriveRoadReading.headingDifference(incoming,
+                    DriveFollowCamera.bearing(from: last, to: point)), sameRoute: id == currentRoute)
+            }
+            guard let index = DriveRoadAhead.Exit.preferred(in: exits) else { break }
+            let (next, id) = options[index]
+            guard seen.insert(next).inserted else { break }
             shape.append(next)
+            currentRoute = id
+            ids.insert("hpms-\(id)")
         }
-        return DriveRoadAhead(shape: shape, roadIDs: [road.id, "hpms-\(route)"])
+        return DriveRoadAhead(shape: shape, roadIDs: ids)
     }
 
     /// Binary search the rows of the bundled 0.01-degree grid. Return false
     /// when the caller stops early (e.g. conflicting nearby speed sections).
-    private func visit(near point: DrivePoint, radius: Int, route: UInt16? = nil,
+    private func visit(near point: DrivePoint, radius: Int,
                        body: (DrivePoint, DrivePoint, UInt8, Section) -> Bool) -> Bool {
         let row = Int(floor(point.lat * 100)), col = Int(floor(point.lon * 100)) + 18000
         return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Bool in
@@ -136,7 +151,6 @@ struct HighwaySpeedLimits {
                     let system = bytes[offset + 14], mph = Int(bytes[offset + 15])
                     guard (1...7).contains(system), (5...85).contains(mph) else { continue }
                     let id = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 12, as: UInt16.self))
-                    if let route, route != id { continue }
                     func delta(_ field: Int) -> Double {
                         Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + field, as: Int16.self)))
                     }
