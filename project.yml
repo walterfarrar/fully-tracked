@@ -39,8 +39,20 @@ targets:
           - Info.plist
           - FullyTracked.entitlements
           - Resources/alabama-hpms-2024.bin
+          - Resources/alabama-fhwa.bin
+          - Resources/alabama-overture.bin
+          - Resources/alabama-urban.bin
+          - Resources/included-speeds.json
           - Resources/check-in-map-style.json
       - path: FullyTracked/Resources/alabama-hpms-2024.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/alabama-fhwa.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/alabama-overture.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/alabama-urban.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/included-speeds.json
         buildPhase: resources
       - path: FullyTracked/Resources/check-in-map-style.json
         buildPhase: resources

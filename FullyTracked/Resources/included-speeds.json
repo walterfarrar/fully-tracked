@@ -1,0 +1,32 @@
+[
+  {
+    "id": "alabama-fhwa",
+    "region": "alabama",
+    "kind": "fhwa",
+    "format": 1,
+    "bytes": 1881240,
+    "sha256": "9cc97a152b9e190c4e019b9130b17920e42467c73762c1043ee873a88218ba92",
+    "builtAt": "2026-12-28T18:24:25.803133+00:00",
+    "attribution": "US DOT / FHWA HPMS 2025"
+  },
+  {
+    "id": "alabama-overture",
+    "region": "alabama",
+    "kind": "overture",
+    "format": 1,
+    "bytes": 946616,
+    "sha256": "8ed0f8d477041a21527672af69e8ce3e999b4f356c64d9b11ad1e10cd1f6803c",
+    "builtAt": "2026-12-28T18:24:06.480283+00:00",
+    "attribution": "Overture Maps Foundation, OpenStreetMap contributors \u00b7 ODbL (2026-12-16.0)"
+  },
+  {
+    "id": "alabama-urban",
+    "region": "alabama",
+    "kind": "urban",
+    "format": 1,
+    "bytes": 209992,
+    "sha256": "586cdc56f48601e441bba6bbf50442655a10f74fb75a09c0df7d0e99b6c64d6f",
+    "builtAt": "2026-12-28T18:32:39.056683+00:00",
+    "attribution": "Alabama Code \u00a7\u00a7 32-1-1.1 and 32-5A-171 \u00b7 Overture Maps Foundation, OpenStreetMap contributors, ODbL"
+  }
+]

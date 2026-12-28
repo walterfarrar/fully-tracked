@@ -11,6 +11,9 @@ struct DriveRoadReading {
     var learnable = true
     var isSectionLimit = false
     var sectionRoute: UInt16? = nil
+    var supplement: LimitSource?
+    var correctionKey: String?
+    var source: LimitSource? { supplement ?? (isSectionLimit ? .fhwa : nil) }
 
     static func headingDifference(_ a: Double, _ b: Double) -> Double {
         abs((a - b + 540).truncatingRemainder(dividingBy: 360) - 180)
@@ -50,7 +53,8 @@ enum DriveSpeedWarning {
         metersPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 / 0.44704 : nil }
     }
 
-    static func overageMPH(speed: Double?, limit: Double?) -> Double? {
+    static func overageMPH(speed: Double?, limit: Double?, source: LimitSource? = nil) -> Double? {
+        guard source != .urban else { return nil }
         guard let speed = milesPerHour(speed), let limit = milesPerHour(limit), limit.rounded() > 0 else { return nil }
         // Compare to the same whole-mph sign the driver sees. OSM stores mph
         // signs as rounded km/h (e.g. 55 mph becomes 89 km/h).
@@ -173,7 +177,7 @@ final class DriveRoadMonitor: ObservableObject {
         currentReading = value
         if value.isSectionLimit {
             previous = nil
-            status = "FHWA 2024 daytime limit for this road section. Follow posted signs."
+            status = (value.source ?? .fhwa).description + " Follow posted signs."
             return
         }
         status = value.limit == nil ? "Speed limit unavailable in map data." : "Posted speed limit from the current downloaded road."
@@ -265,6 +269,14 @@ final class DriveRoadMonitor: ObservableObject {
             return DriveRoadReading.headingDifference(heading, road.heading) <= 30
         }
         return false
+    }
+
+    func saveLimit(_ mph: Int?, key: String) {
+        guard let currentReading, currentReading.correctionKey == key, (speed ?? .infinity) < 1,
+              abs(currentReading.timestamp.timeIntervalSinceNow) < 30 else { return }
+        SpeedPacks.save(mph, for: key)
+        reset(keepTrace: true)
+        requestIfNeeded(now: Date())
     }
 
     func checkSignal(now: Date = Date()) {

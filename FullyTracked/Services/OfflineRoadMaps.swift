@@ -16,6 +16,10 @@ struct OfflineRoadRegion: Codable, Identifiable, Equatable, Sendable {
     var builtAt: String
     var attribution: String
 
+    var versionedFile: Bool?
+
+    var filename: String { versionedFile == true ? "\(id)-\(sha256).tar" : "\(id).tar" }
+
     var valid: Bool {
         let safeID = !id.isEmpty && id.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) || $0 == 45 }
         return safeID && format == 1 && engineVersion == "3.9.2" && bytes > 0 && bytes < 2_000_000_000
@@ -48,7 +52,7 @@ enum OfflineRoadFiles {
         return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }.compactMap { url in
                 guard let region = try? JSONDecoder().decode(OfflineRoadRegion.self, from: Data(contentsOf: url)), region.valid,
-                      let attributes = try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("\(region.id).tar").path),
+                      let attributes = try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(region.filename).path),
                       (attributes[.size] as? NSNumber)?.int64Value == region.bytes else { return nil }
                 return region
             }.sorted { $0.name < $1.name }
@@ -59,7 +63,7 @@ enum OfflineRoadFiles {
         guard let region = try installed().first(where: { $0.id == selected }) else {
             throw RoutingFailure("Download and select a road region in Drive → Road maps before planning a route.")
         }
-        return (region, try directory().appendingPathComponent("\(region.id).tar"))
+        return (region, try directory().appendingPathComponent(region.filename))
     }
 
     static func hash(_ url: URL) throws -> String {
@@ -85,19 +89,51 @@ final class OfflineRoadMaps: ObservableObject {
     @Published private(set) var receivedBytes: Int64 = 0
     @Published private(set) var status = ""
     @Published private(set) var loadingCatalog = false
+    @Published private(set) var speedPacks: [SpeedPack] = []
+    @Published private(set) var installedSpeeds: [SpeedPack] = []
+    @Published private(set) var totalBytes: Int64 = 0
+    @Published private(set) var lastCheck = UserDefaults.standard.object(forKey: "roads.lastCheck") as? Date
+    private var automatic = false
     private var downloadTask: Task<Void, Never>?
 
-    init() { reloadInstalled() }
+    private struct Catalog: Decodable {
+        var format: Int
+        var regions: [OfflineRoadRegion]
+        var speedPacks: [SpeedPack]?
+
+        static func decode(_ data: Data) throws -> Self {
+            let value = try JSONDecoder().decode(Self.self, from: data)
+            let packs = value.speedPacks ?? []
+            guard value.format == 1, value.regions.allSatisfy(\.valid),
+                  Set(value.regions.map(\.id)).count == value.regions.count,
+                  Set(packs.map(\.id)).count == packs.count,
+                  packs.allSatisfy({ $0.valid && $0.url?.scheme == "https" }) else {
+                throw RoutingFailure("The road-map catalog is incompatible. Installed maps still work.")
+            }
+            return value
+        }
+    }
+
+    init() {
+        reloadInstalled()
+        if let data = UserDefaults.standard.data(forKey: "roads.catalog"),
+           let catalog = try? Catalog.decode(data) {
+            available = catalog.regions
+            speedPacks = catalog.speedPacks ?? []
+        } else { lastCheck = nil }
+    }
 
     var activeName: String? { installed.first { $0.id == activeID }?.name }
 
     func reloadInstalled() {
+        installedSpeeds = SpeedPacks.shared.reload()
         installed = (try? OfflineRoadFiles.installed()) ?? []
         activeID = UserDefaults.standard.string(forKey: OfflineRoadFiles.activeKey)
     }
 
-    func refreshCatalog() async {
-        guard !loadingCatalog else { return }
+    @discardableResult
+    func refreshCatalog() async -> Bool {
+        guard !loadingCatalog else { return false }
         loadingCatalog = true
         defer { loadingCatalog = false }
         do {
@@ -105,64 +141,140 @@ final class OfflineRoadMaps: ObservableObject {
             request.timeoutInterval = 30
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Road-map downloads are unavailable right now. Installed maps still work.") }
-            struct Catalog: Decodable { var format: Int; var regions: [OfflineRoadRegion] }
-            let catalog = try JSONDecoder().decode(Catalog.self, from: data)
-            guard catalog.format == 1, catalog.regions.allSatisfy(\.valid), Set(catalog.regions.map(\.id)).count == catalog.regions.count else {
-                throw RoutingFailure("The road-map catalog is incompatible. Installed maps still work.")
-            }
+            let catalog = try Catalog.decode(data)
+            try Task.checkCancellation()
             available = catalog.regions
+            speedPacks = catalog.speedPacks ?? []
+            lastCheck = Date()
+            UserDefaults.standard.set(data, forKey: "roads.catalog")
+            UserDefaults.standard.set(lastCheck, forKey: "roads.lastCheck")
             status = available.isEmpty ? "No road regions are available to download yet." : ""
-        } catch { status = error.localizedDescription }
+            return true
+        } catch { status = error.localizedDescription; return false }
     }
 
-    func download(_ region: OfflineRoadRegion) {
-        guard downloadingID == nil, region.valid else { return }
-        downloadingID = region.id; receivedBytes = 0; status = "Downloading \(region.name)…"
-        downloadTask = Task {
-            defer { downloadingID = nil; downloadTask = nil }
-            do {
-                let root = try OfflineRoadFiles.directory()
-                let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
-                if let capacity, capacity < region.bytes + 100_000_000 { throw RoutingFailure("Free up storage before downloading this road region.") }
-                let session = URLSession(configuration: .default)
-                defer { session.invalidateAndCancel() }
-                var request = URLRequest(url: region.url); request.timeoutInterval = 3600
-                let (temporary, response) = try await session.download(for: request, delegate: RoadDownloadProgress { count in
-                    Task { @MainActor [weak self] in
-                        guard self?.downloadingID == region.id else { return }
-                        self?.receivedBytes = count
-                    }
-                })
-                defer { try? FileManager.default.removeItem(at: temporary) }
-                try Task.checkCancellation()
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("The road-map download failed. Please retry.") }
-                let size = try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber
-                guard size?.int64Value == region.bytes else { throw RoutingFailure("The road-map download was incomplete. Please retry.") }
-                status = "Verifying \(region.name)…"
-                let checksum = try await Task.detached(priority: .utility) { try OfflineRoadFiles.hash(temporary) }.value
-                try Task.checkCancellation()
-                guard checksum == region.sha256 else { throw RoutingFailure("The road-map checksum did not match. Please retry.") }
-                // Close any mmapped archive before replacement. The actor serializes
-                // this operation with in-flight route calculations.
-                await OnDeviceRouter.shared.close()
-                let target = root.appendingPathComponent("\(region.id).tar")
-                if FileManager.default.fileExists(atPath: target.path) {
-                    _ = try FileManager.default.replaceItemAt(target, withItemAt: temporary)
-                } else { try FileManager.default.moveItem(at: temporary, to: target) }
-                try JSONEncoder().encode(region).write(to: root.appendingPathComponent("\(region.id).json"), options: .atomic)
-                UserDefaults.standard.set(region.id, forKey: OfflineRoadFiles.activeKey)
-                reloadInstalled()
-                status = "\(region.name) is ready. Saving camera data for offline use…"
-                try await PrivacyRouting.prepareOfflineCameras()
-                status = "\(region.name) and camera data are ready for on-device routing."
-            } catch {
-                if Task.isCancelled { status = "Download cancelled." }
-                else { status = error.localizedDescription }
-            }
+    var speedUpdates: [SpeedPack] {
+        speedPacks.filter { pack in
+            let current = installedSpeeds.first { $0.id == pack.id }
+            return current?.sha256 != pack.sha256 && (installedSpeeds.contains { $0.region == pack.region }
+                || installed.contains { $0.id == pack.region })
         }
     }
 
+    func checkForUpdates() async {
+        guard downloadTask == nil, !loadingCatalog else { return }
+        if Date().timeIntervalSince(lastCheck ?? .distantPast) >= 86400 {
+            guard await refreshCatalog() else { return }
+        }
+        guard !Task.isCancelled, UserDefaults.standard.object(forKey: "roads.autoUpdate") as? Bool != false else { return }
+        let changed = available.filter { candidate in
+            installed.contains { $0.id == candidate.id && $0.sha256 != candidate.sha256 }
+        }
+        start(regions: changed, speeds: speedUpdates, automatic: true)
+    }
+
+    func download(_ region: OfflineRoadRegion) {
+        let packs = speedPacks.filter { pack in
+            pack.region == region.id && !installedSpeeds.contains { $0.sha256 == pack.sha256 && $0.id == pack.id }
+        }
+        start(regions: [region], speeds: packs, automatic: false)
+    }
+
+    func updateSpeeds() { start(regions: [], speeds: speedUpdates, automatic: false) }
+
+    private func start(regions: [OfflineRoadRegion], speeds: [SpeedPack], automatic: Bool) {
+        guard downloadTask == nil, !regions.isEmpty || !speeds.isEmpty else { return }
+        self.automatic = automatic
+        downloadingID = speeds.first?.id ?? regions.first?.id
+        downloadTask = Task {
+            defer { downloadingID = nil; downloadTask = nil; self.automatic = false }
+            var failures: [String] = []
+            for pack in speeds {
+                guard pack.valid, let url = pack.url, !Task.isCancelled else { break }
+                do {
+                    let root = try OfflineRoadFiles.directory()
+                    let old = installedSpeeds.first { $0.id == pack.id }
+                    let file = try await verified(url, id: pack.id, bytes: pack.bytes, hash: pack.sha256)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    try Task.checkCancellation()
+                    try pack.install(file, in: root)
+                    installedSpeeds = SpeedPacks.shared.reload()
+                    if let old, old.sha256 != pack.sha256 {
+                        try? FileManager.default.removeItem(at: old.file(in: root))
+                    }
+                } catch { failures.append("\(pack.id) · \(error.localizedDescription)") }
+            }
+            for region in regions where region.valid {
+                guard !Task.isCancelled else { break }
+                do {
+                    let file = try await verified(region.url, id: region.id, bytes: region.bytes, hash: region.sha256)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    await OnDeviceRouter.shared.close()
+                    try Task.checkCancellation()
+                    try install(region, file: file, select: !automatic)
+                    if !automatic { try await PrivacyRouting.prepareOfflineCameras() }
+                } catch { failures.append("\(region.name) · \(error.localizedDescription)") }
+            }
+            if Task.isCancelled { status = "Download cancelled." }
+            else { status = failures.isEmpty ? "Road data is up to date." : failures.joined(separator: "\n") }
+        }
+    }
+
+    private func verified(_ url: URL, id: String, bytes: Int64, hash: String) async throws -> URL {
+        downloadingID = id; receivedBytes = 0; totalBytes = bytes
+        status = "Downloading \(id)…"
+        let root = try OfflineRoadFiles.directory()
+        let capacity = try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+        if let capacity, capacity < bytes + 100_000_000 { throw RoutingFailure("Free up storage before downloading this update.") }
+        let configuration = URLSessionConfiguration.default
+        configuration.allowsCellularAccess = !automatic
+        configuration.allowsExpensiveNetworkAccess = !automatic
+        configuration.allowsConstrainedNetworkAccess = !automatic
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url); request.timeoutInterval = 3600
+        let (temporary, response) = try await session.download(for: request, delegate: RoadDownloadProgress { count in
+            Task { @MainActor [weak self] in
+                guard self?.downloadingID == id else { return }
+                self?.receivedBytes = count
+            }
+        })
+        do {
+            try Task.checkCancellation()
+            let size = try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? NSNumber
+            guard (response as? HTTPURLResponse)?.statusCode == 200, size?.int64Value == bytes else {
+                throw RoutingFailure("Incomplete download. Please retry.")
+            }
+            status = "Verifying \(id)…"
+            let checksum = try await Task.detached(priority: .utility) { try OfflineRoadFiles.hash(temporary) }.value
+            guard checksum == hash else { throw RoutingFailure("Checksum mismatch. Please retry.") }
+            return temporary
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    private func install(_ region: OfflineRoadRegion, file: URL, select: Bool) throws {
+        let root = try OfflineRoadFiles.directory()
+        var next = region
+        next.versionedFile = true
+        let target = root.appendingPathComponent(next.filename)
+        let old = installed.first { $0.id == region.id }
+        if FileManager.default.fileExists(atPath: target.path) {
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: file)
+        } else { try FileManager.default.moveItem(at: file, to: target) }
+        try JSONEncoder().encode(next).write(to: root.appendingPathComponent("\(region.id).json"), options: .atomic)
+        if let old, old.filename != next.filename {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(old.filename))
+            if old.sha256 != next.sha256 { SpeedPacks.discardCorrections(for: old.sha256) }
+        }
+        if select { UserDefaults.standard.set(region.id, forKey: OfflineRoadFiles.activeKey) }
+        reloadInstalled()
+    }
+
     func cancelDownload() { downloadTask?.cancel() }
+    func stopAutomaticUpdate() { if automatic { cancelDownload() } }
 
     func select(_ region: OfflineRoadRegion) {
         guard downloadingID == nil, installed.contains(where: { $0.id == region.id }) else { return }
@@ -180,8 +292,13 @@ final class OfflineRoadMaps: ObservableObject {
             do {
                 await OnDeviceRouter.shared.close()
                 let root = try OfflineRoadFiles.directory()
-                try FileManager.default.removeItem(at: root.appendingPathComponent("\(region.id).tar"))
+                try FileManager.default.removeItem(at: root.appendingPathComponent(region.filename))
                 try FileManager.default.removeItem(at: root.appendingPathComponent("\(region.id).json"))
+                SpeedPacks.discardCorrections(for: region.sha256)
+                for pack in installedSpeeds where pack.region == region.id {
+                    try? FileManager.default.removeItem(at: root.appendingPathComponent(pack.id + ".speed"))
+                    try? FileManager.default.removeItem(at: pack.file(in: root))
+                }
                 if activeID == region.id { UserDefaults.standard.removeObject(forKey: OfflineRoadFiles.activeKey) }
                 reloadInstalled(); status = "Removed \(region.name) from this phone."
             } catch { status = error.localizedDescription }

@@ -1,0 +1,91 @@
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import shapely as geo
+
+from build_speed_limits import ROOT
+import speed_sources as sources
+from update_regions import refresh
+from urban_defaults import runs, street_key
+
+
+class SpeedSourcesTests(unittest.TestCase):
+    def test_only_unconditional_whole_road_limits(self):
+        rule = {"max_speed": {"value": 35, "unit": "mph"}}
+        self.assertEqual(sources.explicit([rule]), 35)
+        for invalid in [[], None, [rule, rule], [dict(rule, between=[.1, .9])],
+                        [dict(rule, when={"heading": "forward"})], [dict(rule, when={"during": "Mo-Fr"})],
+                        [dict(rule, is_max_speed_variable=True)], [{"max_speed": {"value": 80, "unit": "km/h"}}]]:
+            self.assertIsNone(sources.explicit(invalid))
+
+    def test_urban_spacing_breaks_and_street_identity(self):
+        intervals = [(i, i + 6) for i in range(0, 421, 35)]
+        self.assertEqual(list(runs(intervals, 30, 405)), [(0, 426)])
+        self.assertFalse(list(runs(intervals[1:], 30, 405)))
+        intervals[5] = (176, 181)
+        self.assertFalse(list(runs(intervals, 30, 405)))
+        self.assertEqual(street_key("W. 3rd St."), street_key("West 3rd Street"))
+        self.assertNotEqual(street_key("East 3rd Street"), street_key("West 3rd Street"))
+
+    def test_local_feed_and_state_boundary(self):
+        feature = {"properties": {"street": "Example", "two_way": True, "unconditional": True, "mph": 25},
+                   "geometry": {"type": "LineString", "coordinates": [[-85.97, 31.81], [-85.97, 31.82]]}}
+        invalid = [dict(feature, properties=dict(feature["properties"], **change))
+                   for change in ({"two_way": False}, {"unconditional": False}, {"mph": 999})]
+        features = {"features": [feature, *invalid]}
+        self.assertEqual(len(list(sources.local_rows(features, sources.boundary("01")))), 1)
+        self.assertFalse(list(sources.local_rows(features, geo.box(-85, 32, -84, 33))))
+
+    def test_federal_version_and_text_speed(self):
+        catalog = {"results": [{"resource": {"name": f"HPMS Spatial All Sections - {y}", "id": key}}
+                               for y, key in [(2024, "42um-tgh5"), (2025, "6uzi-vq42")]]}
+        meta = {"columns": [{"fieldName": "speed_limit", "dataTypeName": "text"},
+                            {"fieldName": "line", "dataTypeName": "line"}], "rowsUpdatedAt": 101}
+        with patch("speed_sources.fetch", side_effect=[catalog, meta]), patch("speed_sources.sections") as sections:
+            version, factory = sources.federal()
+            self.assertEqual(version, "2025-6uzi-vq42-101")
+            factory("01", Path("tmp"))
+            self.assertEqual(sections.call_args.args[0], 1)
+            self.assertTrue(sections.call_args.args[-1])
+
+    def test_independent_updates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "region.osm.pbf").write_bytes(b"unchanged")
+            digest = hashlib.sha256(b"unchanged").hexdigest()
+            catalog = {"regions": [{"id": "example", "sourceRevision": digest}]}
+            config = {"extract": "example", "sources": ["local"]}
+            rows = [sources.section("example", 25, [[-86, 32], [-86, 32.001]])]
+            with patch("build_region.download"), patch("build_region.build") as graph, patch("update_regions.revision_for") as source:
+                source.return_value = ("1", "City", lambda: rows)
+                def run():
+                    return refresh("example", config, catalog, work, "owner/repo", "1", False)
+                self.assertEqual(len(run()[1]), 1)
+                self.assertEqual(run()[1:], ([], []))
+                source.return_value = ("2", "City", lambda: rows)
+                self.assertEqual(run()[1:], ([], []))
+                source.return_value = ("3", "City", lambda: [])
+                with patch("traceback.print_exc"):
+                    self.assertEqual(run()[2], ["example-local"])
+                self.assertEqual(catalog["speedPacks"][0]["sourceRevision"], "2")
+                graph.assert_not_called()
+
+    def test_shipped_indexes(self):
+        root = ROOT / "FullyTracked/Resources"
+        for item in json.loads((root / "included-speeds.json").read_bytes()):
+            data = (root / (item["id"] + ".bin")).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), item["sha256"])
+            self.assertEqual(len(data), item["bytes"])
+            magic, count = struct.unpack("<4sI", data[:8])
+            self.assertEqual(magic, b"HPM1")
+            self.assertEqual(len(data), count * 16 + 8)
+            previous = 0
+            for key, _, _, _, _, _, system, mph in struct.iter_unpack("<IhhhhHBB", data[8:]):
+                self.assertGreaterEqual(key, previous)
+                self.assertTrue(1 <= system <= 7 and 5 <= mph <= 85)
+                previous = key

@@ -46,9 +46,23 @@ struct MapSettingsView: View {
                     Text("Cameras refresh automatically while the map is open and as you move. US/Canada indexes and direction details refresh hourly online; saved data remains available offline. Coverage is crowdsourced and may be incomplete. Camera zones estimate 80 m reach and 70° spread; unknown headings use a circular zone.")
                         .font(.footnote)
                 }
-                Section("Learned driving speeds") {
+                Section("Speed limits") {
                     Text(roadMonitor.status).font(.footnote)
-                    Text("FHWA LIMIT shows the daytime limit reported for a road section in the Federal Highway Administration’s 2024 Alabama data. Follow posted signs. These readings do not affect learned speeds.").font(.footnote)
+                    if let reading = roadMonitor.currentReading, let key = reading.correctionKey,
+                       (roadMonitor.speed ?? .infinity) < 1, abs(reading.timestamp.timeIntervalSinceNow) < 30 {
+                        Menu("Save posted limit for this direction") {
+                            ForEach(Array(stride(from: 5, through: 85, by: 5)), id: \.self) { mph in
+                                Button("\(mph) mph") { roadMonitor.saveLimit(mph, key: key) }
+                            }
+                            if reading.source == .saved {
+                                Button("Forget limit", role: .destructive) { roadMonitor.saveLimit(nil, key: key) }
+                            }
+                        }
+                    }
+                    Text("When stopped on a matched road without a mapped sign, you can save a posted limit for that segment and direction. It stays on this phone and expires when the road map changes.").font(.footnote)
+                    Text("FHWA is a daytime section limit. Estimated defaults use mapped building density and never trigger speed warnings. Always follow posted signs.").font(.footnote)
+                }
+                Section("Learned driving speeds") {
                     if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }
                     Text("Your speed and posted limits are read during route navigation and free drive. Accurate moving readings teach your average difference from the limit for each road type, and these averages adjust arrival estimates. Only aggregate averages are saved on this phone.").font(.footnote)
                     ForEach(DriveRoadKind.allCases, id: \.self) { kind in

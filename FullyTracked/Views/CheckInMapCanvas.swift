@@ -9,11 +9,13 @@ import SwiftUI
 final class CheckInMapViewport {
     var region: MKCoordinateRegion?
     var camera: MapCamera?
+    private(set) var zoom = 0.0
     private var pendingAimUpdate = false
 
-    func record(region: MKCoordinateRegion, camera: MapCamera, privacy: PrivacyMapModel) {
+    func record(region: MKCoordinateRegion, camera: MapCamera, zoom: Double, privacy: PrivacyMapModel) {
         self.region = region
         self.camera = camera
+        self.zoom = zoom
         // Coalesce frames without waiting for a continuously moving map to stop.
         guard !pendingAimUpdate else { return }
         pendingAimUpdate = true
@@ -30,13 +32,15 @@ final class CheckInMapViewport {
 /// same polygons. Rebuild when the visible region leaves it or zooms far in.
 struct CheckInCellWindow {
     let id = UUID()
+    let layers: CellLayers
     let region: MKCoordinateRegion
     let cells: [HeatCell]
     let fills: [CheckInCellFill]
 
-    init(region: MKCoordinateRegion, grid: CheckInGrid?) {
+    init(region: MKCoordinateRegion, grid: CheckInGrid, layers: CellLayers = .polygons) {
         self.region = region
-        guard let grid else {
+        self.layers = layers
+        guard !layers.isEmpty else {
             cells = []
             fills = []
             return
@@ -47,7 +51,7 @@ struct CheckInCellWindow {
                 && cell.north >= region.center.latitude - region.span.latitudeDelta
                 && cell.south <= region.center.latitude + region.span.latitudeDelta
         }
-        fills = CheckInCellFill.make(from: cells)
+        fills = layers.contains(.polygons) ? CheckInCellFill.make(from: cells) : []
     }
 
     func covers(_ visible: MKCoordinateRegion) -> Bool {
@@ -85,13 +89,14 @@ struct CheckInMapCanvas: View {
     @State private var level = HeatLevel.cell
     @State private var heat: RegionalHeat?
     @State private var heatFailed = false
+    @State private var prepareRegions = false
 
     private var regionalGridID: UUID? {
-        level == .cell || grid.points.isEmpty ? nil : grid.id
+        prepareRegions && !driveMode && !grid.points.isEmpty ? grid.id : nil
     }
 
     private var layer: RegionalHeat.Layer? {
-        guard let heat, heat.gridID == regionalGridID else { return nil }
+        guard let heat, heat.gridID == grid.id else { return nil }
         return level == .county ? heat.county : heat.state
     }
 
@@ -152,11 +157,9 @@ struct CheckInMapCanvas: View {
             positionRevision: camera.positionRevision,
             location: camera.driver ?? location,
             driveBarTop: driveMode && follow ? driveBarTop : nil,
-            level: level,
+            driveMode: driveMode,
             window: window,
-            heat: layer,
-            heatID: layer == nil ? nil : regionalGridID,
-            dots: layer == nil ? [] : heat?.dots ?? [],
+            heat: !driveMode && heat?.gridID == grid.id ? heat : nil,
             cones: privacy.showCameras && privacy.showCameraAim ? privacy.cameraAimCones : [],
             cameras: privacy.showCameras ? privacy.cameras : [],
             route: displayedRoute,
@@ -203,19 +206,26 @@ struct CheckInMapCanvas: View {
         .onChange(of: privacy.showCameraAim) { _, _ in refreshCameraAim() }
     }
 
-    private func updateViewport(_ region: MKCoordinateRegion, _ pose: MapCamera) {
-        viewport.record(region: region, camera: pose, privacy: privacy)
-        let next = HeatLevel.level(longitudeSpan: region.span.longitudeDelta, driveMode: driveMode)
-        if next != level || window?.covers(region) != true {
-            level = next
-            window = CheckInCellWindow(region: region, grid: next == .cell ? grid : nil)
-        }
+    private func updateViewport(_ region: MKCoordinateRegion, _ pose: MapCamera, _ zoom: Double) {
+        viewport.record(region: region, camera: pose, zoom: zoom, privacy: privacy)
+        updateWindow(region, zoom: zoom, force: false)
     }
 
     private func rebuildWindow() {
         if let region = viewport.region {
-            level = HeatLevel.level(longitudeSpan: region.span.longitudeDelta, driveMode: driveMode)
-            window = CheckInCellWindow(region: region, grid: level == .cell ? grid : nil)
+            updateWindow(region, zoom: viewport.zoom, force: true)
+        }
+    }
+
+    private func updateWindow(_ region: MKCoordinateRegion, zoom: Double, force: Bool) {
+        let next = HeatLevel.level(zoom: zoom, driveMode: driveMode)
+        if next != level { level = next }
+        // Start the background summary well before the first overlap at zoom 9.
+        let preload = !driveMode && zoom <= 11.5
+        if preload != prepareRegions { prepareRegions = preload }
+        let layers = CellLayers.prepare(zoom: zoom, driveMode: driveMode)
+        if force || window?.layers != layers || window?.covers(region) != true {
+            window = CheckInCellWindow(region: region, grid: grid, layers: layers)
         }
     }
 

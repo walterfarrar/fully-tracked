@@ -223,7 +223,7 @@ private struct LiveCheckInMap: View {
                     checkInRing
                     Spacer(minLength: 0)
                     DriveSpeedHUD(speed: roadMonitor.speed, limit: roadMonitor.limit,
-                                  isSectionLimit: roadMonitor.currentReading?.isSectionLimit == true)
+                                  source: roadMonitor.currentReading?.source)
                     Spacer(minLength: 0)
                     VStack(spacing: 4) {
                         settingsButton

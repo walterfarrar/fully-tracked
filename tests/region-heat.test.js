@@ -80,25 +80,34 @@ test('bundled script returns both map layers through the native JSON interface',
   assert.ok(heat.county.parts[0].rings[0].length > 3);
 });
 
-test('zoom swaps layers, keeps deletion at cell level and ignores obsolete boundary loads', async () => {
+test('zoom blends heat panes, keeps deletion at cell level and ignores obsolete boundary loads', async () => {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {});
     return elements.get(id);
   }
-  let zoom = 10, onZoom;
-  const shapes = [];
-  const shape = type => () => ({
-    addTo() { shapes.push(type); },
+  let zoom = 10, onZoom, onPinch, onZoomAnimation;
+  const panes = {}, groups = [];
+  const visible = () => groups.flatMap(group => group.shapes)
+    .filter(shape => Number(panes[shape.pane].style.opacity) > 0)
+    .map(shape => shape.type);
+  const shape = type => (geometry, options) => ({
+    addTo(group) { group.shapes.push({ type: options.pane === 'centersHeat' ? 'center' : type, pane: options.pane, geometry, options }); },
     bindPopup() { assert.equal(type, 'cell'); return this; },
   });
   const map = {
-    getZoom: () => zoom, setView() { return this; }, createPane: () => ({ style: {} }),
-    on(event, callback) { if (event === 'zoomend') onZoom = callback; },
+    getZoom: () => zoom, setView() { return this; }, createPane: key => panes[key] = { style: {} },
+    on(event, callback) {
+      if (event === 'zoomend') onZoom = callback;
+      if (event === 'zoom') onPinch = callback;
+      if (event === 'zoomanim') onZoomAnimation = callback;
+    },
   };
   const L = {
     map: () => map, tileLayer: () => ({ addTo() {} }),
-    layerGroup: () => ({ addTo: () => ({ clearLayers() { shapes.length = 0; } }) }),
+    layerGroup: () => ({
+      shapes: [], addTo() { groups.push(this); return this; }, clearLayers() { this.shapes.length = 0; },
+    }),
     rectangle: shape('cell'), polygon: shape('region'), circleMarker: shape('dot'),
   };
   const pending = Promise.withResolvers();
@@ -111,25 +120,62 @@ test('zoom swaps layers, keeps deletion at cell level and ignores obsolete bound
   vm.runInContext(source.replace(/boot\(\);\s*$/, ''), sandbox);
   const entries = [montgomery, huntsville].map(([latitude, longitude]) => ({ type: 'location', latitude, longitude }));
   sandbox.renderMap([...entries, { type: 'meal', latitude: 1, longitude: 2 }]);
-  assert.deepEqual(shapes, ['cell', 'cell']);
+  assert.deepEqual(visible(), ['cell', 'cell', 'center', 'center']);
+  const [rectangle, , mark] = groups.flatMap(group => group.shapes);
+  const [[south, west], [north, east]] = rectangle.geometry;
+  assert.deepEqual([...mark.geometry], [(south + north) / 2, (west + east) / 2]);
+  assert.equal(mark.options.fillColor, rectangle.options.fillColor);
+  assert.equal(mark.options.radius, 2);
+  assert.equal(mark.options.interactive, false);
+  assert.equal(mark.options.stroke, false);
+  assert.ok(mark.options.fillOpacity > rectangle.options.fillOpacity);
+  zoom = 14; onPinch();
+  assert.deepEqual(visible(), ['cell', 'cell']);
+  zoom = 13.25; onPinch();
+  assert.equal(panes.centersHeat.style.opacity, 0.375);
   zoom = 9; onZoom();
   assert.equal(element('map-clear-hint').hidden, true);
+  assert.equal(panes.cellHeat.inert, true);
+  assert.deepEqual(visible(), ['cell', 'cell', 'center', 'center'], 'keep existing coverage until boundaries arrive');
   zoom = 10; onZoom();
+  sandbox.renderMap(entries.slice(0, 1));
   pending.resolve({ ok: true, json: async () => boundaries });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(shapes, ['cell', 'cell']);
+  assert.deepEqual(visible(), ['cell', 'center']);
+  zoom = 9.75; onPinch();
+  assert.equal(panes.cellHeat.style.opacity, 0.75);
+  assert.equal(panes.countyHeat.style.opacity, 0.25);
+  assert.equal(panes.cellHeat.inert, false);
+  assert.equal(panes.centersHeat.style.opacity, 0.75);
+  assert.deepEqual(visible(), ['region', 'cell', 'center']);
+  zoom = 9.25; onPinch();
+  assert.equal(panes.cellHeat.style.opacity, 0.25);
+  assert.equal(panes.centersHeat.style.opacity, 0.25);
+  assert.equal(panes.countyHeat.style.opacity, 0.75);
+  assert.equal(panes.cellHeat.inert, true);
+  sandbox.renderMap(entries);
   zoom = 6; onZoom();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(shapes, ['region', 'region']);
+  assert.deepEqual(visible(), ['region', 'region']);
   assert.equal(element('region-scale').hidden, true);
   assert.equal(element('region-label').textContent, '1 check-in per visited county');
+  zoom = 5.5; onZoom();
+  assert.equal(panes.countyHeat.style.opacity, 0.5);
+  assert.equal(panes.stateHeat.style.opacity, 0.5);
+  const stateParts = index.summarize([montgomery, huntsville]).state.parts.length;
+  assert.equal(visible().length, 2 + stateParts);
   zoom = 5; onZoom();
   map.setView = () => assert.fail('An automatic update must preserve the regional view');
   sandbox.showDeviceOnMap(...montgomery);
   assert.equal(element('region-scale').hidden, false);
   assert.equal(element('region-cap').textContent, '2');
   assert.equal(element('map-count').textContent, '2 check-ins');
-  assert.ok(shapes.every(type => type === 'region'));
+  assert.deepEqual(visible(), Array(stateParts).fill('region'));
+  onZoomAnimation({ zoom: 6 });
+  assert.equal(panes.countyHeat.style.opacity, 1);
+  assert.equal(panes.stateHeat.style.opacity, 0);
+  assert.match(panes.stateHeat.style.transition, /opacity/);
+  zoom = 6; onZoom();
   zoom = 7; onZoom();
   sandbox.renderMap(Array(8795).fill(entries[0]));
   await new Promise(resolve => setImmediate(resolve));
@@ -137,8 +183,8 @@ test('zoom swaps layers, keeps deletion at cell level and ignores obsolete bound
   sandbox.renderMap(entries);
   zoom = 16; onZoom();
   assert.equal(element('map-clear-hint').hidden, false);
-  assert.deepEqual(shapes, ['cell', 'cell']);
+  assert.deepEqual(visible(), ['cell', 'cell']);
   sandbox.renderMap([]);
-  assert.equal(shapes.length, 0);
+  assert.equal(visible().length, 0);
   assert.equal(element('region-legend').hidden, true);
 });

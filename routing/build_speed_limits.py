@@ -20,16 +20,18 @@ PAGE = 25_000
 CELL = 10_000  # microdegrees
 
 
-def sections():
-    CACHE.mkdir(parents=True, exist_ok=True)
+def sections(state=1, source=SOURCE, cache=CACHE, text_speed=False):
+    cache.mkdir(parents=True, exist_ok=True)
+    speeds = ",".join(f"'{n}'" for n in range(5, 86))
+    valid = f"speed_limit IN ({speeds})" if text_speed else "speed_limit BETWEEN 5 AND 85"
     offset = 0
     while True:
-        path = CACHE / f"alabama-{offset}.json"
+        path = cache / f"{state}-{offset}.json"
         if not path.exists():
             temp = path.with_suffix(".part")
-            subprocess.run(["curl", "-fsSLG", "--retry", "3", "--compressed", SOURCE,
+            subprocess.run(["curl", "-fsSLG", "--retry", "3", "--compressed", source,
                             "--data-urlencode", "$select=route_id,f_system,speed_limit,line",
-                            "--data-urlencode", "$where=stateid=1 AND facility_type=2 AND speed_limit BETWEEN 5 AND 85",
+                            "--data-urlencode", f"$where=stateid={int(state)} AND facility_type=2 AND {valid}",
                             "--data-urlencode", "$order=:id", "--data-urlencode", f"$limit={PAGE}",
                             "--data-urlencode", f"$offset={offset}", "-o", str(temp)], check=True)
             temp.replace(path)
@@ -54,9 +56,9 @@ def segments(a, b):
         a = u, v
 
 
-def build():
+def build(rows=None, output=OUTPUT):
     groups = defaultdict(list)
-    for section in sections():
+    for section in sections() if rows is None else rows:
         line = section["line"]
         if line["type"] != "LineString":
             raise ValueError("Unexpected HPMS geometry")
@@ -75,11 +77,11 @@ def build():
     if not records:
         raise ValueError("No speed limits found")
     # Sorted fixed-size records allow binary search directly in memory-mapped data.
-    with OUTPUT.open("wb") as stream:
+    with output.open("wb") as stream:
         stream.write(struct.pack("<4sI", b"HPM1", len(records)))
         for record in sorted(records):
             stream.write(struct.pack("<IhhhhHBB", *record))
-    print(f"{len(routes)} routes, {len(records)} segments, {OUTPUT.stat().st_size} bytes")
+    print(f"{len(routes)} routes, {len(records)} segments, {output.stat().st_size} bytes")
 
 
 if __name__ == "__main__":

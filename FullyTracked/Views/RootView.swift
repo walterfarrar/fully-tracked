@@ -33,6 +33,14 @@ struct RootView: View {
         .toolbarBackground(.visible, for: .tabBar)
         .background(Theme.background.ignoresSafeArea())
         .environment(navigation)
+        .task(id: scenePhase == .active && !navigation.driveMode) {
+            let maps = OfflineRoadMaps.shared
+            if scenePhase == .active && !navigation.driveMode {
+                await maps.checkForUpdates()
+            } else if navigation.driveMode {
+                maps.stopAutomaticUpdate()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 LocationTracker.shared.start()

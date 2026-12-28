@@ -50,10 +50,55 @@ test('roads stand out on dark land and their outlines stay visible over check-in
 });
 
 test('the iPhone style contains empty local sources for journal and route geometry', () => {
-  for (const name of ['check-ins', 'check-in-dots', 'camera-cones', 'route', 'predicted-cell']) {
+  for (const name of ['check-ins', 'check-in-centers', 'check-in-counties', 'check-in-states', 'check-in-dots', 'camera-cones', 'route', 'predicted-cell']) {
     assert.equal(style.sources[name].type, 'geojson');
     assert.deepEqual(style.sources[name].data, { type: 'FeatureCollection', features: [] });
     assert.ok(style.layers.some(layer => layer.source === name), name);
   }
   assert.equal(style.layers.find(layer => layer.id === 'check-in-fill').paint['fill-antialias'], false);
+});
+
+test('overview cells cover roads and buildings but keep labels, navigation and alerts readable', () => {
+  const overview = style.layers.findIndex(layer => layer.id === 'check-in-overview');
+  assert.equal(style.layers[overview].source, 'check-ins');
+  assert.equal(style.layers[overview].paint['fill-antialias'], false);
+  for (const [i, layer] of style.layers.entries()) {
+    if (['building', 'transportation', 'aeroway'].includes(layer['source-layer'])) assert.ok(i < overview, layer.id);
+    if (layer.type === 'symbol' || ['camera-cones', 'route', 'predicted-cell'].includes(layer.source)) {
+      assert.ok(i > overview, layer.id);
+    }
+  }
+});
+
+test('iPhone heat layers overlap over a full zoom step, including the outlines and fallback dots', () => {
+  const ramp = (id, property = 'fill-opacity') => {
+    const expression = style.layers.find(layer => layer.id === id).paint[property];
+    assert.deepEqual(expression.slice(0, 3), ['interpolate', ['linear'], ['zoom']]);
+    return expression.slice(3);
+  };
+  const under = ramp('check-in-fill');
+  assert.deepEqual(under, [12, ['number', ['get', 'driveOpacity'], 0], 13, ['number', ['get', 'opacity'], 0.65]]);
+  const opacity = ['number', ['get', 'overviewOpacity'], 0];
+  assert.deepEqual(ramp('check-in-overview'), [11, 0, 12, opacity, 13, 0]);
+  assert.deepEqual(ramp('check-in-centers', 'circle-opacity'), [8, 0, 9, 0.96, 11, 0.96, 12, 0.75, 12.5, 0]);
+  assert.deepEqual(ramp('county-heat'), [4, 0, 5, 0.65, 8, 0.65, 9, 0]);
+  assert.deepEqual(ramp('state-heat'), [4, 0.65, 5, 0]);
+  for (const level of ['county', 'state']) {
+    assert.deepEqual(ramp(level + '-boundaries', 'line-opacity'), ramp(level + '-heat'));
+  }
+  for (const key of ['circle-opacity', 'circle-stroke-opacity']) {
+    assert.deepEqual(ramp('check-in-dots', key), [8, 1, 9, 0]);
+  }
+});
+
+test('tiny cells get a solid four-point mark above roads and below navigation', () => {
+  const index = id => style.layers.findIndex(layer => layer.id === id);
+  const marks = style.layers[index('check-in-centers')];
+  assert.ok(index('check-in-overview') < index(marks.id) && index(marks.id) < index('camera-cones'));
+  assert.equal(marks.type, 'circle');
+  assert.equal(marks.paint['circle-radius'], 2);
+  assert.equal(marks.paint['circle-pitch-scale'], 'viewport');
+  assert.deepEqual(marks.paint['circle-color'], ['to-color', ['get', 'color']]);
+  assert.equal(marks.paint['circle-stroke-width'] ?? 0, 0);
+  assert.equal(marks.paint['circle-blur'] ?? 0, 0);
 });

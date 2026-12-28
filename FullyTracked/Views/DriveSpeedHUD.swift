@@ -3,9 +3,11 @@ import SwiftUI
 struct DriveSpeedHUD: View {
     var speed: Double?
     var limit: Double?
-    var isSectionLimit = false
+    var source: LimitSource?
 
-    private var overage: Double? { DriveSpeedWarning.overageMPH(speed: speed, limit: limit) }
+    private var overage: Double? {
+        DriveSpeedWarning.overageMPH(speed: speed, limit: limit, source: source)
+    }
     private var speedColor: Color {
         let rgb = DriveSpeedWarning.color(overageMPH: overage)
         return Color(.sRGB, red: rgb.x, green: rgb.y, blue: rgb.z)
@@ -18,15 +20,15 @@ struct DriveSpeedHUD: View {
         HStack(spacing: 6) {
             tile(title: "YOUR\nSPEED", value: label(speed), background: speedColor)
                 .accessibilityLabel("Your speed: \(label(speed)) miles per hour. \(warningText)")
-            tile(title: isSectionLimit ? "FHWA\nLIMIT" : "SPEED\nLIMIT", value: label(limit), background: .white)
+            tile(title: source == .urban ? "ESTIMATED\nDEFAULT" : "\(source?.label.uppercased() ?? "SPEED")\nLIMIT",
+                 value: label(limit), background: .white)
                 .accessibilityLabel(limitLabel)
         }
     }
 
     private var limitLabel: String {
         guard let limit else { return "Speed limit unavailable" }
-        let source = isSectionLimit ? "FHWA daytime section limit" : "Speed limit"
-        return "\(source): \(label(limit)) miles per hour"
+        return "\(source?.description ?? "Speed limit") \(label(limit)) miles per hour"
     }
 
     private func tile(title: String, value: String, background: Color) -> some View {

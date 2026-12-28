@@ -10,6 +10,9 @@
       "maxzoom": 19,
       "tolerance": 0
     },
+    "check-in-centers": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
+    "check-in-counties": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
+    "check-in-states": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
     "check-in-dots": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
     "camera-cones": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
     "route": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}},
@@ -70,26 +73,54 @@
       "source": "check-ins",
       "paint": {
         "fill-color": ["to-color", ["get", "color"]],
-        "fill-opacity": ["number", ["get", "opacity"], 0.65],
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"],
+          12, ["number", ["get", "driveOpacity"], 0],
+          13, ["number", ["get", "opacity"], 0.65]],
         "fill-antialias": false
       }
     },
     {
-      "id": "check-in-boundaries",
-      "type": "line",
-      "source": "check-ins",
-      "filter": ["==", ["get", "region"], true],
-      "paint": {"line-color": "#a04e4f", "line-width": 0.8, "line-opacity": 0.65}
+      "id": "state-heat",
+      "type": "fill",
+      "source": "check-in-states",
+      "maxzoom": 5,
+      "paint": {
+        "fill-color": ["to-color", ["get", "color"]],
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 4, 0.65, 5, 0],
+        "fill-antialias": false
+      }
     },
     {
-      "id": "check-in-dots",
-      "type": "circle",
-      "source": "check-in-dots",
+      "id": "state-boundaries",
+      "type": "line",
+      "source": "check-in-states",
+      "maxzoom": 5,
       "paint": {
-        "circle-color": "#ffc44c",
-        "circle-stroke-color": "#a04e4f",
-        "circle-radius": 3,
-        "circle-stroke-width": 1
+        "line-color": "#a04e4f", "line-width": 0.8,
+        "line-opacity": ["interpolate", ["linear"], ["zoom"], 4, 0.65, 5, 0]
+      }
+    },
+    {
+      "id": "county-heat",
+      "type": "fill",
+      "source": "check-in-counties",
+      "minzoom": 4,
+      "maxzoom": 9,
+      "paint": {
+        "fill-color": ["to-color", ["get", "color"]],
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 4, 0, 5, 0.65, 8, 0.65, 9, 0],
+        "fill-antialias": false
+      }
+    },
+    {
+      "id": "county-boundaries",
+      "type": "line",
+      "source": "check-in-counties",
+      "minzoom": 4,
+      "maxzoom": 9,
+      "paint": {
+        "line-color": "#a04e4f", "line-width": 0.8,
+        "line-opacity": ["interpolate", ["linear"], ["zoom"], 4, 0, 5, 0.65, 8, 0.65, 9, 0]
       }
     },
     {
@@ -270,6 +301,48 @@
           ["max", ["number", ["get", "render_height"], 5], 0]
         ],
         "fill-extrusion-opacity": 1
+      }
+    },
+    {
+      "id": "check-in-overview",
+      "type": "fill",
+      "source": "check-ins",
+      "minzoom": 11,
+      "maxzoom": 13,
+      "paint": {
+        "fill-color": ["to-color", ["get", "color"]],
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"],
+          11, 0, 12, ["number", ["get", "overviewOpacity"], 0], 13, 0],
+        "fill-antialias": false
+      }
+    },
+    {
+      "id": "check-in-centers",
+      "type": "circle",
+      "source": "check-in-centers",
+      "minzoom": 8,
+      "maxzoom": 12.5,
+      "paint": {
+        "circle-color": ["to-color", ["get", "color"]],
+        "circle-radius": 2,
+        "circle-pitch-scale": "viewport",
+        "circle-pitch-alignment": "viewport",
+        "circle-opacity": ["interpolate", ["linear"], ["zoom"],
+          8, 0, 9, 0.96, 11, 0.96, 12, 0.75, 12.5, 0]
+      }
+    },
+    {
+      "id": "check-in-dots",
+      "type": "circle",
+      "source": "check-in-dots",
+      "maxzoom": 9,
+      "paint": {
+        "circle-color": "#ffc44c",
+        "circle-stroke-color": "#a04e4f",
+        "circle-radius": 3,
+        "circle-stroke-width": 1,
+        "circle-opacity": ["interpolate", ["linear"], ["zoom"], 8, 1, 9, 0],
+        "circle-stroke-opacity": ["interpolate", ["linear"], ["zoom"], 8, 1, 9, 0]
       }
     },
     {

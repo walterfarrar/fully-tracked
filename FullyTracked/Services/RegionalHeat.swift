@@ -5,9 +5,24 @@ import MapKit
 enum HeatLevel {
     case cell, county, state
 
-    static func level(longitudeSpan: Double, driveMode: Bool) -> Self {
-        if driveMode || longitudeSpan < 0.75 { return .cell }
-        return longitudeSpan < 12 ? .county : .state
+    // Midpoints of the native style's opacity ramps. Use the renderer's zoom
+    // so rotating or tilting the map can't switch the legend independently.
+    static func level(zoom: Double, driveMode: Bool) -> Self {
+        if driveMode || zoom > 8.5 { return .cell }
+        return zoom > 4.5 ? .county : .state
+    }
+}
+
+/// Stage geometry half a zoom step before each style layer becomes visible.
+struct CellLayers: OptionSet {
+    let rawValue: Int
+    static let polygons = Self(rawValue: 1)
+    static let centers = Self(rawValue: 2)
+
+    static func prepare(zoom: Double, driveMode: Bool) -> Self {
+        if driveMode || zoom > 13 { return .polygons }
+        if zoom >= 10.5 { return [.polygons, .centers] }
+        return zoom >= 7.5 ? .centers : []
     }
 }
 

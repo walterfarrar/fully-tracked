@@ -33,13 +33,16 @@ def sha256(path):
     return result.hexdigest()
 
 
-def build(region_id, output, repository, tag):
+def build(region_id, output, repository, tag, pbf=None):
     regions = json.loads(Path(__file__).with_name("regions.json").read_text())
     region = regions[region_id]
     output.mkdir(parents=True, exist_ok=True)
     work = output.resolve()
-    pbf = work / "region.osm.pbf"
-    download(f"https://download.geofabrik.de/{region['extract']}-latest.osm.pbf", pbf)
+    if pbf is None:
+        pbf = work / "region.osm.pbf"
+        download(f"https://download.geofabrik.de/{region['extract']}-latest.osm.pbf", pbf)
+    elif pbf.resolve() != work / "region.osm.pbf":
+        raise ValueError("The extract must be staged in the mounted build directory")
     prefix = ["docker", "run", "--rm", "--entrypoint", "", "-v", f"{work}:/work", "-w", "/work", IMAGE]
     config = json.loads(subprocess.check_output(prefix + ["valhalla_build_config"]))
     config["mjolnir"].update({"tile_dir": "/work/tiles", "tile_extract": "/work/roads.tar", "concurrency": 2,

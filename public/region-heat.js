@@ -103,7 +103,14 @@
       const index = createIndex(JSON.parse(text), cellDegrees);
       api.summarizeJSON = points => JSON.stringify(index.summarize(points));
     },
-    level(zoom) { return zoom <= 5 ? 'state' : zoom <= 9 ? 'county' : 'cell'; },
+    level(zoom) { return zoom <= 5.5 ? 'state' : zoom <= 9.5 ? 'county' : 'cell'; },
+    weights(zoom) {
+      const cell = Math.max(0, Math.min(1, zoom - 9));
+      const state = Math.max(0, Math.min(1, 6 - zoom));
+      // A cell is about four CSS pixels wide at Leaflet zoom 13.
+      const centers = cell * Math.max(0, Math.min(1, (13.5 - zoom) * 1.5));
+      return { cell, centers, county: 1 - cell - state, state, dots: 1 - cell };
+    },
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.RegionHeat = api;

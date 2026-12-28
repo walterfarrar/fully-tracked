@@ -26,18 +26,16 @@ struct VectorCheckInMap: UIViewRepresentable {
     let positionRevision: Int
     let location: DrivePoint?
     let driveBarTop: CGFloat?
-    let level: HeatLevel
+    let driveMode: Bool
     let window: CheckInCellWindow?
-    let heat: RegionalHeat.Layer?
-    let heatID: UUID?
-    let dots: [DrivePoint]
+    let heat: RegionalHeat?
     let cones: [CameraAimCone]
     let cameras: [MappedCamera]
     let route: DriveRoute?
     let handles: [DriveRouteHandle]
     let predictedCell: HeatCell?
     let editing: Bool
-    let viewport: (MKCoordinateRegion, MapCamera) -> Void
+    let viewport: (MKCoordinateRegion, MapCamera, Double) -> Void
     let stopFollowing: () -> Void
     let selectCell: (CLLocationCoordinate2D) -> Void
     let beginDrag: () -> Void
@@ -104,7 +102,9 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var drivePadding: UIEdgeInsets?
         private var viewportPending = false
         private var style: MLNStyle?
-        private var layerKey: HeatKey?
+        private var cellWindowID: UUID?
+        private var regionalGridID: UUID?
+        private var driveMode = false
         private var routeID: UUID?
         private var coneIDs: [String] = []
         private var predicted: HeatCell.ID?
@@ -118,11 +118,6 @@ struct VectorCheckInMap: UIViewRepresentable {
         private weak var handlePan: UIPanGestureRecognizer?
         private var selectedHandle: DriveRouteHandle?
         fileprivate var drag: Drag?
-
-        private struct HeatKey: Equatable {
-            let level: HeatLevel
-            let id: UUID?
-        }
 
         fileprivate struct Drag {
             let handle: DriveRouteHandle
@@ -208,7 +203,7 @@ struct VectorCheckInMap: UIViewRepresentable {
                 let camera = map.camera
                 self.positionPuck?.setPitch(camera.pitch)
                 self.input.viewport(region, MapCamera(centerCoordinate: camera.centerCoordinate,
-                    distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)))
+                    distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)), map.zoomLevel)
             }
         }
 
@@ -234,16 +229,24 @@ struct VectorCheckInMap: UIViewRepresentable {
         func updateLayers(in style: MLNStyle) {
             if self.style !== style {
                 self.style = style
-                layerKey = nil
+                cellWindowID = nil
+                regionalGridID = nil
                 routeID = nil
                 coneIDs = []
                 predicted = nil
             }
 
-            let key = HeatKey(level: input.level, id: input.level == .cell ? input.window?.id : input.heatID)
-            if layerKey != key {
-                layerKey = key
-                updateHeat(in: style)
+            // MapLibre blends the layers at fractional zoom levels. A legend
+            // change must never clear or re-encode either side of a fade.
+            let windowID = input.window?.layers.isEmpty == false ? input.window?.id : nil
+            if cellWindowID != windowID || driveMode != input.driveMode {
+                cellWindowID = windowID
+                driveMode = input.driveMode
+                updateCells(in: style)
+            }
+            if regionalGridID != input.heat?.gridID {
+                regionalGridID = input.heat?.gridID
+                updateRegions(in: style)
             }
 
             if routeID != input.route?.id {
@@ -269,31 +272,46 @@ struct VectorCheckInMap: UIViewRepresentable {
             }
         }
 
-        private func updateHeat(in style: MLNStyle) {
-            var fills: [MLNPolygonFeature] = []
-            if input.level == .cell {
-                for fill in input.window?.fills ?? [] {
-                    let feature = polygon(from: fill.polygon)
-                    feature.attributes = [
-                        "color": HeatCell.rgb(count: fill.count).cssColor,
-                        "opacity": HeatCell.opacity(count: fill.count)
-                    ]
-                    fills.append(feature)
-                }
-            } else if let heat = input.heat {
-                for part in heat.parts {
-                    let feature = polygon(from: part.polygon)
-                    feature.attributes = [
-                        "color": MapRGB.regional(part.mix).cssColor,
-                        "opacity": 0.65,
-                        "region": true
-                    ]
-                    fills.append(feature)
-                }
+        private func updateCells(in style: MLNStyle) {
+            let fills = (input.window?.fills ?? []).map { fill in
+                let feature = polygon(from: fill.polygon)
+                let opacity = HeatCell.opacity(count: fill.count)
+                feature.attributes = [
+                    "color": HeatCell.rgb(count: fill.count).cssColor,
+                    "opacity": opacity,
+                    "driveOpacity": driveMode ? opacity : 0,
+                    "overviewOpacity": driveMode ? 0 : max(0.8, opacity)
+                ]
+                return feature
             }
             setFeatures(fills, on: "check-ins", in: style)
 
-            let dots = input.dots.map { point in
+            // Render one fixed-size mark per visited cell. Where marks overlap,
+            // put the most visited cells on top. Taps still use the true bounds.
+            var centers: [MLNPointFeature] = []
+            if !driveMode, let window = input.window, window.layers.contains(.centers) {
+                centers = window.cells.sorted { $0.count < $1.count }.map { cell in
+                    let point = MLNPointFeature()
+                    point.coordinate = CLLocationCoordinate2D(latitude: (cell.south + cell.north) / 2,
+                                                              longitude: (cell.west + cell.east) / 2)
+                    point.attributes = ["color": HeatCell.rgb(count: cell.count).cssColor]
+                    return point
+                }
+            }
+            setFeatures(centers, on: "check-in-centers", in: style)
+        }
+
+        private func updateRegions(in style: MLNStyle) {
+            func features(_ layer: RegionalHeat.Layer?) -> [MLNPolygonFeature] {
+                (layer?.parts ?? []).map { part in
+                    let feature = polygon(from: part.polygon)
+                    feature.attributes = ["color": MapRGB.regional(part.mix).cssColor]
+                    return feature
+                }
+            }
+            setFeatures(features(input.heat?.county), on: "check-in-counties", in: style)
+            setFeatures(features(input.heat?.state), on: "check-in-states", in: style)
+            let dots = (input.heat?.dots ?? []).map { point in
                 let feature = MLNPointFeature()
                 feature.coordinate = point.coordinate
                 return feature

@@ -41,9 +41,12 @@ let listToken = 0;
 let trendsToken = 0;
 let dataToken = 0;
 let map = null;
-let markerLayer = null;
+const heatLayers = {};
 let heatPoints = [];
+let heatCells = null;
 let heatLevel = null;
+let heatZoom = null;
+let loadingHeat = null;
 let boundaryIndex = null;
 let regionalHeat = null;
 let hereMarker = null;
@@ -1607,9 +1610,15 @@ function ensureMap() {
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(map);
-    markerLayer = L.layerGroup().addTo(map);
-    map.createPane('regionalHeat').style.zIndex = 390;
-    map.on('zoomend', drawMapHeat);
+    for (const key of ['state', 'county', 'cell', 'centers', 'dots']) {
+      const pane = map.createPane(key + 'Heat');
+      pane.style.zIndex = 390;
+      pane.style.opacity = 0;
+      heatLayers[key] = { pane, group: L.layerGroup().addTo(map), ready: false };
+    }
+    map.on('zoom', () => drawMapHeat());
+    map.on('zoomanim', event => drawMapHeat(event.zoom));
+    map.on('zoomend', () => drawMapHeat());
     if (window.attachPrivacyMap) privacyMap = window.attachPrivacyMap(map,
       () => Number.isFinite(liveLatitude) && Number.isFinite(liveLongitude) ? { lat: liveLatitude, lon: liveLongitude } : null,
       () => { followMe = false; syncFollowToggle(); });
@@ -1841,10 +1850,16 @@ function heatFill(count) {
 
 function renderMap(entries) {
   heatPoints = locationPoints(entries);
+  heatCells = null;
   heatLevel = null;
+  heatZoom = null;
   regionalHeat = null;
   const count = document.getElementById('map-count');
   if (!ensureMap()) return;
+  for (const layer of Object.values(heatLayers)) {
+    layer.group.clearLayers();
+    layer.ready = false;
+  }
   if (!heatPoints.length) {
     count.textContent = '';
     setMapNote(mapNote || 'Allow location to center this map. Visited cells darken with each check-in.');
@@ -1856,68 +1871,122 @@ function renderMap(entries) {
   window.setTimeout(() => map.invalidateSize(), 0);
 }
 
-function drawMapHeat() {
+function drawMapHeat(zoom = map.getZoom(), dataArrived = false) {
   if (!mapTabOpen()) return;
-  const level = RegionHeat.level(map.getZoom());
-  if (level === heatLevel) return;
-  heatLevel = level;
-  markerLayer.clearLayers();
-  document.getElementById('map-clear-hint').hidden = !heatPoints.length || level !== 'cell';
-  document.getElementById('region-legend').hidden = !heatPoints.length || level === 'cell';
-  if (!heatPoints.length) return;
-  if (level !== 'cell') {
-    void drawRegions(heatPoints, level);
-    return;
+  const level = RegionHeat.level(zoom);
+  if (level !== heatLevel) {
+    if (heatLevel === 'cell' && level !== 'cell') map.closePopup?.();
+    heatLevel = level;
+    document.getElementById('map-clear-hint').hidden = !heatPoints.length || level !== 'cell';
+    document.getElementById('region-legend').hidden = !heatPoints.length || level === 'cell';
+    if (level !== 'cell') updateRegionLegend(level);
   }
-  for (const cell of heatCellsFor(heatPoints)) {
+  if (!heatPoints.length) return;
+  if (zoom <= 11 && !regionalHeat && loadingHeat !== heatPoints) void loadRegions(heatPoints);
+
+  // Pinches deliver fractional zooms. Leaflet's animated zoom buttons deliver
+  // a single destination instead, so let CSS interpolate those jumps.
+  const animate = dataArrived || (heatZoom !== null && Math.abs(zoom - heatZoom) >= 0.5);
+  heatZoom = zoom;
+  const weights = RegionHeat.weights(zoom);
+  for (const [key, layer] of Object.entries(heatLayers)) {
+    const { pane, group } = layer;
+    const isCell = key === 'cell' || key === 'centers';
+    if (!isCell && !regionalHeat) continue;
+    const holdCells = isCell && layer.ready && !regionalHeat && zoom < 10;
+    const opacity = holdCells ? 1 : weights[key];
+    if (!layer.ready && opacity > 0) {
+      if (isCell) drawCells(group, key === 'centers');
+      else drawRegions(key, group);
+      layer.ready = true;
+    }
+    if (key === 'cell') pane.inert = level !== 'cell';
+    if (Number(pane.style.opacity) !== opacity) {
+      pane.style.transition = animate ? 'opacity 200ms ease' : '';
+      pane.style.opacity = opacity;
+    }
+    // Leaflet still projects every hidden path on pan. Retain only layers
+    // within one zoom step of a fade, and never evict during an animation.
+    const distant = isCell ? zoom < 8 || (key === 'centers' && zoom > 14.5)
+      : key === 'state' ? zoom > 7 : zoom > 11;
+    if (layer.ready && !animate && !opacity && distant) {
+      group.clearLayers();
+      layer.ready = false;
+    }
+  }
+}
+
+function drawCells(group, centers) {
+  heatCells ??= heatCellsFor(heatPoints).sort((a, b) => a.count - b.count);
+  for (const cell of heatCells) {
     const fill = heatFill(cell.count);
+    if (centers) {
+      L.circleMarker([(cell.south + cell.north) / 2, (cell.west + cell.east) / 2], {
+        pane: 'centersHeat', interactive: false, radius: 2, stroke: false, fillColor: fill, fillOpacity: 0.96,
+      }).addTo(group);
+      continue;
+    }
     const shape = L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
       className: 'check-in-cell',
+      pane: 'cellHeat',
       stroke: false,
       weight: 0,
       fillColor: fill,
       fillOpacity: 0.82,
     });
-    shape.bindPopup(() => cellPopup(cell)).addTo(markerLayer);
+    shape.bindPopup(() => cellPopup(cell)).addTo(group);
   }
 }
 
-async function drawRegions(points, level) {
+async function loadRegions(points) {
+  loadingHeat = points;
+  try {
+    boundaryIndex ??= fetch('us-boundaries.json?v=2')
+      .then(response => {
+        if (!response.ok) throw new Error('Missing boundaries');
+        return response.json();
+      }).then(data => RegionHeat.createIndex(data, MAP_CELL_DEGREES));
+    const index = await boundaryIndex;
+    if (points !== heatPoints) return;
+    regionalHeat = index.summarize(points.map(p => [p.latitude, p.longitude]));
+  } catch {
+    boundaryIndex = null;
+    if (points === heatPoints) document.getElementById('region-label').textContent = 'Regional map unavailable. Zoom in for cells.';
+    return;
+  } finally {
+    if (loadingHeat === points) loadingHeat = null;
+  }
+  if (heatLevel && heatLevel !== 'cell') updateRegionLegend(heatLevel);
+  drawMapHeat(heatZoom ?? map.getZoom(), true);
+}
+
+function updateRegionLegend(level) {
   const label = document.getElementById('region-label');
   const scale = document.getElementById('region-scale');
   if (!regionalHeat) {
     label.textContent = 'Loading regional map…';
     scale.hidden = true;
-    try {
-      boundaryIndex ??= fetch('us-boundaries.json?v=2')
-        .then(response => {
-          if (!response.ok) throw new Error('Missing boundaries');
-          return response.json();
-        }).then(data => RegionHeat.createIndex(data, MAP_CELL_DEGREES));
-      const index = await boundaryIndex;
-      if (points !== heatPoints || level !== heatLevel || regionalHeat) return;
-      regionalHeat = index.summarize(points.map(p => [p.latitude, p.longitude]));
-    } catch {
-      boundaryIndex = null;
-      if (points === heatPoints && level === heatLevel) {
-        label.textContent = 'Regional map unavailable. Zoom in for cells.';
-      }
-      return;
-    }
+    return;
   }
-  const { cap, maximum, parts } = regionalHeat[level];
+  const { cap, maximum } = regionalHeat[level];
   scale.hidden = maximum < 2;
   if (maximum === 0) label.textContent = 'Check-ins outside U.S. boundaries appear as dots.';
   else if (maximum === 1) label.textContent = `1 check-in per visited ${level}`;
   else label.textContent = level === 'county' ? 'County check-ins' : 'State check-ins';
   document.getElementById('region-cap').textContent = maximum.toLocaleString() + (maximum === cap ? '+' : '');
-  const style = { pane: 'regionalHeat', interactive: false, color: '#b41e3a', weight: 0.8, fillOpacity: 0.65 };
-  for (const { rings, mix } of parts) {
-    const fillColor = `rgb(${255 - 75 * mix}, ${196 - 166 * mix}, ${76 - 18 * mix})`;
-    L.polygon(rings, { ...style, fillColor }).addTo(markerLayer);
+}
+
+function drawRegions(level, group) {
+  const style = { pane: level + 'Heat', interactive: false, color: '#b41e3a', weight: 0.8, fillOpacity: 0.65 };
+  if (level === 'dots') {
+    for (const point of regionalHeat.dots) {
+      L.circleMarker(point, { ...style, radius: 3, fillColor: '#ffc44c' }).addTo(group);
+    }
+    return;
   }
-  for (const point of regionalHeat.dots) {
-    L.circleMarker(point, { ...style, radius: 3, fillColor: '#ffc44c' }).addTo(markerLayer);
+  for (const { rings, mix } of regionalHeat[level].parts) {
+    const fillColor = `rgb(${255 - 75 * mix}, ${196 - 166 * mix}, ${76 - 18 * mix})`;
+    L.polygon(rings, { ...style, fillColor }).addTo(group);
   }
 }
 

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OfflineRoadMapsView: View {
     @ObservedObject private var maps = OfflineRoadMaps.shared
+    @AppStorage("roads.autoUpdate") private var automatic = true
 
     var body: some View {
         List {
@@ -9,6 +10,34 @@ struct OfflineRoadMapsView: View {
                 Text("Download and select one region covering your trip for offline routing and available speed limits. Alabama’s FHWA speed limits are included with the app.")
                 Text("Street lines, labels and buildings load separately over the internet. They may disappear without service, even in a downloaded region.")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Updates") {
+                Toggle("Automatic downloads on Wi-Fi", isOn: $automatic)
+                    .onChange(of: automatic) { _, enabled in
+                        if enabled { Task { await maps.checkForUpdates() } }
+                        else { maps.stopAutomaticUpdate() }
+                    }
+                Text("Checks daily when the app is active outside Drive. Speed limits can update separately from large road maps.")
+                    .font(.footnote)
+                if let date = maps.lastCheck {
+                    Text("Last checked \(date.formatted())").font(.caption).foregroundStyle(.secondary)
+                }
+                Button("Check for updates") { Task { await maps.refreshCatalog() } }
+                    .disabled(maps.loadingCatalog || maps.downloadingID != nil)
+            }
+            Section("Offline speed limits") {
+                ForEach(maps.installedSpeeds) { pack in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(pack.region.capitalized) · \(pack.kind == .urban ? "Estimated urban defaults" : pack.kind.label)")
+                        Text("\(String(pack.builtAt.prefix(10))) · \(pack.attribution)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !maps.speedUpdates.isEmpty {
+                    Button("Update speed limits") { maps.updateSpeeds() }.disabled(maps.downloadingID != nil)
+                }
+                Link("Speed and building data · Overture Maps", destination: URL(string: "https://docs.overturemaps.org/attribution/")!)
+                Link("Federal highway data · US DOT", destination: URL(string: "https://datahub.transportation.gov/d/6uzi-vq42")!)
             }
             if !maps.installed.isEmpty {
                 Section("On this iPhone") {
@@ -39,13 +68,11 @@ struct OfflineRoadMapsView: View {
                 ForEach(maps.available) { region in
                     downloadRow(region)
                 }
-                Button("Refresh available regions") { Task { await maps.refreshCatalog() } }
-                    .disabled(maps.loadingCatalog)
             }
-            if let regionID = maps.downloadingID, let region = maps.available.first(where: { $0.id == regionID }) {
-                Section("Downloading \(region.name)") {
-                    ProgressView(value: min(1, Double(maps.receivedBytes) / Double(region.bytes)))
-                    Text("\(ByteCountFormatter.string(fromByteCount: maps.receivedBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: region.bytes, countStyle: .file))")
+            if let id = maps.downloadingID {
+                Section("Downloading \(id)") {
+                    ProgressView(value: min(1, Double(maps.receivedBytes) / Double(max(1, maps.totalBytes))))
+                    Text("\(ByteCountFormatter.string(fromByteCount: maps.receivedBytes, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: maps.totalBytes, countStyle: .file))")
                         .font(.caption)
                     Button("Cancel download", role: .cancel) { maps.cancelDownload() }
                 }
@@ -60,7 +87,7 @@ struct OfflineRoadMapsView: View {
             }.font(.footnote)
         }
         .navigationTitle("Road maps")
-        .task { await maps.refreshCatalog() }
+        .task { if maps.available.isEmpty { await maps.refreshCatalog() } }
     }
 
     private func downloadRow(_ region: OfflineRoadRegion) -> some View {
