@@ -349,6 +349,80 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertEqual(DriveFollowCamera.blendHeading(from: 350, to: 10, fraction: 0.5), 0, accuracy: 0.001)
     }
 
+    func testDriveZoomClosesInAtLowSpeedsButNotJustForANearbyTurn() {
+        func distance(_ speed: Double, ahead: DrivePoint? = nil) -> Double {
+            DriveFollowCamera.pose(user: point(0), ahead: ahead, fallbackHeading: 90, speed: speed).distance
+        }
+        XCTAssertEqual(distance(0), 150)
+        XCTAssertEqual(distance(1), distance(0))
+        XCTAssertGreaterThan(distance(3), distance(0))
+        XCTAssertLessThan(distance(3), distance(5))
+        XCTAssertLessThan(distance(5), 480)
+        XCTAssertEqual(distance(15, ahead: point(40)), 480)
+        XCTAssertEqual(distance(15), 900 * 1.28, accuracy: 0.01)
+    }
+
+    func testGhostEasesAlongBendsAndBackAsSpeedChangesAtBothFrameRates() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        let road = DriveRoadAhead(shape: [point(0), point(300), point(300, north: 600)], roadIDs: [])
+        let pose = DriveFollowCamera.pose(user: point(0), ahead: point(120), fallbackHeading: 90, speed: 2)
+        for rate in [30, 60] {
+            var motion = DriveFollowMotion(start: pose, now: 0)
+            // Isolate the speed correction from between-fix travel.
+            func changeSpeed(_ speed: Double, at time: Double) {
+                var sample = fix(0, at: now.addingTimeInterval(time), speed: speed)
+                sample.course = nil
+                let preview = navigation.cameraPreview(fix: sample, roadAhead: road)
+                motion.update(target: pose, preview: preview, fix: sample, age: 0, now: time)
+            }
+            changeSpeed(2, at: 0)
+            _ = motion.step(at: 0)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 120, accuracy: 0.01)
+            for second in 0...1 {
+                changeSpeed(second == 0 ? 10 : 2, at: Double(second))
+                var previous = try XCTUnwrap(motion.ghost)
+                for frame in 1...rate {
+                    _ = motion.step(at: Double(second) + Double(frame) / Double(rate))
+                    let current = try XCTUnwrap(motion.ghost)
+                    let x = current.lon * 111_320, y = current.lat * 111_320
+                    XCTAssertTrue(abs(x - 300) < 0.01 || abs(y) < 0.01)
+                    XCTAssertLessThan(LocalRouteRefinement.distance(previous, current), 900 / Double(rate))
+                    if second == 0 { XCTAssertGreaterThan(x + y, (previous.lon + previous.lat) * 111_320) }
+                    else { XCTAssertLessThan(x + y, (previous.lon + previous.lat) * 111_320) }
+                    previous = current
+                }
+                if second == 0 {
+                    let expected = 300 - 480 * exp(-1 / DriveFollowCamera.blendSeconds)
+                    XCTAssertEqual(previous.lat * 111_320, expected, accuracy: 0.01)
+                } else {
+                    XCTAssertLessThan(previous.lon, point(300).lon)
+                }
+            }
+            changeSpeed(0, at: 2)
+            XCTAssertTrue(motion.step(at: 2.05))
+            XCTAssertNotNil(motion.ghost)
+            for frame in 1...(rate * 5) { _ = motion.step(at: 2.05 + Double(frame) / Double(rate)) }
+            XCTAssertNil(motion.ghost)
+            XCTAssertFalse(motion.step(at: 8))
+        }
+    }
+
+    func testGhostCoastsWithDriverButNeverPastTheVerifiedEnd() throws {
+        let now = Date(), navigation = DriveNavigation(profile: profile)
+        let pose = DriveFollowCamera.pose(user: point(0), ahead: point(600), fallbackHeading: 90, speed: 10)
+        let sample = fix(0, at: now, speed: 10)
+        let road = DriveRoadAhead(shape: [point(0), point(605)], roadIDs: [])
+        for path: DriveRoadAhead? in [nil, road] {
+            var motion = DriveFollowMotion(start: pose, now: 0)
+            let preview = navigation.cameraPreview(fix: sample, roadAhead: path)
+            motion.update(target: pose, preview: preview, fix: sample, age: 0.3, now: 0)
+            XCTAssertTrue(motion.step(at: 0.5))
+            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, path == nil ? 608 : 605, accuracy: 0.01)
+            _ = motion.step(at: 2)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, path == nil ? 612.5 : 605, accuracy: 0.01)
+        }
+    }
+
     func testDriveAnchorKeepsTheDotAboveTheMeasuredDestinationPanel() throws {
         let driver = point(20)
         let layouts: [(CGFloat, CGFloat)] = [(844, 660), (844, 533), (667, 346), (932, 738)]
@@ -465,6 +539,8 @@ final class DriveNavigationTests: XCTestCase {
         navigation.update(beforeTurn, now: later)
         let target = try XCTUnwrap(navigation.cameraTarget(fix: beforeTurn, roadAhead: nil))
         XCTAssertLessThan(LocalRouteRefinement.distance(target, shape[1]), 0.01)
+        let preview = try XCTUnwrap(navigation.cameraPreview(fix: beforeTurn, roadAhead: nil))
+        XCTAssertEqual(preview.point(preview.meters + 10), target)
         let timer = CheckInTimerState(anchor: later, intervalMinutes: 1, now: later)
         let checkIn = try XCTUnwrap(navigation.checkInProjection(fix: beforeTurn, timer: timer, now: later))
         XCTAssertLessThan(LocalRouteRefinement.distance(checkIn, point(800, north: 100)), 0.01)

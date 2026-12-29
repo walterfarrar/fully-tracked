@@ -25,6 +25,7 @@ struct VectorCheckInMap: UIViewRepresentable {
     let position: MapCameraPosition
     let positionRevision: Int
     let location: DrivePoint?
+    let ghost: DrivePoint?
     let driveBarTop: CGFloat?
     let driveMode: Bool
     let window: CheckInCellWindow?
@@ -113,6 +114,8 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var previousHandles: [DriveRouteHandle] = []
         private var locationPin: MapPin?
         private weak var positionPuck: PositionPuck?
+        private var ghostPin: MapPin?
+        private weak var ghostPuck: PositionPuck?
         private var cameraPins: [String: MapPin] = [:]
         private var routePins: [String: MapPin] = [:]
         private weak var handlePan: UIPanGestureRecognizer?
@@ -202,6 +205,7 @@ struct VectorCheckInMap: UIViewRepresentable {
                                            longitudeDelta: min(360, longitudeSpan)))
                 let camera = map.camera
                 self.positionPuck?.setPitch(camera.pitch)
+                self.ghostPuck?.setPitch(camera.pitch)
                 self.input.viewport(region, MapCamera(centerCoordinate: camera.centerCoordinate,
                     distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)), map.zoomLevel)
             }
@@ -352,13 +356,25 @@ struct VectorCheckInMap: UIViewRepresentable {
             if let point = input.location, point.valid {
                 if let pin = locationPin { pin.move(to: point.coordinate) }
                 else {
-                    let pin = MapPin(kind: .location, coordinate: point.coordinate)
+                    let pin = MapPin(kind: .puck(ghost: false), coordinate: point.coordinate)
                     locationPin = pin
                     map.addAnnotation(pin)
                 }
             } else if let pin = locationPin {
                 map.removeAnnotation(pin)
                 locationPin = nil
+            }
+
+            if let point = input.ghost, point.valid {
+                if let pin = ghostPin { pin.move(to: point.coordinate) }
+                else {
+                    let pin = MapPin(kind: .puck(ghost: true), coordinate: point.coordinate)
+                    ghostPin = pin
+                    map.addAnnotation(pin)
+                }
+            } else if let pin = ghostPin {
+                map.removeAnnotation(pin)
+                ghostPin = nil
             }
 
             if previousCameras != input.cameras || cameraWindowID != input.window?.id {
@@ -405,7 +421,8 @@ struct VectorCheckInMap: UIViewRepresentable {
             guard let pin = annotation as? MapPin else { return nil }
             let view = MapBadgeView(pin: pin) { [weak self] index in self?.input.removeVia(index) }
             if let puck = view.puck {
-                positionPuck = puck
+                if case .puck(ghost: true) = pin.kind { ghostPuck = puck }
+                else { positionPuck = puck }
                 puck.setPitch(mapView.camera.pitch)
             }
             return view
@@ -492,7 +509,7 @@ struct VectorCheckInMap: UIViewRepresentable {
 
 private final class MapPin: MLNPointAnnotation {
     enum Kind {
-        case location
+        case puck(ghost: Bool)
         case camera(MappedCamera)
         case handle(DriveRouteHandle)
     }
@@ -527,13 +544,16 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
         super.init(annotation: pin, reuseIdentifier: nil)
         let size: CGFloat
         switch pin.kind {
-        case .location:
-            let marker = PositionPuck(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
+        case .puck(let ghost):
+            size = ghost ? 22 : 28
+            let marker = PositionPuck(frame: CGRect(x: 0, y: 0, width: size, height: size))
+            marker.alpha = ghost ? 0.6 : 1
             frame.size = marker.bounds.size
             addSubview(marker)
             puck = marker
-            layer.zPosition = 1
-            accessibilityLabel = "Current position"
+            layer.zPosition = ghost ? 0.5 : 1
+            isUserInteractionEnabled = !ghost
+            accessibilityLabel = ghost ? "Drive target, up to 60 seconds ahead" : "Current position"
             isAccessibilityElement = true
             return
         case .camera(let camera):
@@ -625,7 +645,7 @@ private final class PositionPuck: UIView {
         guard degrees != lastPitch else { return }
         lastPitch = degrees
         let angle = degrees * .pi / 180
-        let rise = 6 * sin(angle)
+        let rise = bounds.width * (6.0 / 28) * sin(angle)
         let radius = face.bounds.width / 2
         let base = CGRect(x: bounds.midX - radius, y: bounds.midY - radius * cos(angle),
                           width: 2 * radius, height: 2 * radius * cos(angle))

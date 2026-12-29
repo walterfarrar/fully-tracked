@@ -153,6 +153,7 @@ actor CameraAimTiles {
             do {
                 let url = URL(string: "https://tiles.dontgetflocked.com/cameras-\(tile.country)-hourly/\(tile.z)/\(tile.x)/\(tile.y).mvt")!
                 var request = URLRequest(url: url); request.timeoutInterval = 8
+                if refresh { request.cachePolicy = .reloadIgnoringLocalCacheData }
                 let (data, response) = try await URLSession.shared.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard [200, 204, 404].contains(status), data.count <= 6_000_000 else { throw RoutingFailure("Camera direction details are temporarily unavailable.") }

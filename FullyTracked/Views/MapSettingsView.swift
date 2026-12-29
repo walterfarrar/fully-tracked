@@ -16,6 +16,8 @@ struct MapSettingsView: View {
             Form {
                 Section("Driving") {
                     Toggle("Drive mode", isOn: $driveMode)
+                    Text("The smaller blue puck shows where Drive is looking up to 60 seconds ahead. It stops at the next instruction or the end of the known road.")
+                        .font(.footnote)
                     Toggle("Spoken directions", isOn: $guidance.voiceEnabled)
                     Toggle("Camera warning and shutter sounds", isOn: $cameraSounds)
                     Text("A chime warns of a mapped camera ahead. A shutter sound means you entered its approximate mapped zone; actual capture cannot be detected. Alerts work even when camera markers are hidden.")
@@ -43,8 +45,9 @@ struct MapSettingsView: View {
                     .onChange(of: model.radiusMiles) { _, _ in model.nearby(current) }
                     Text(model.cameraStatus).font(.footnote)
                     Button("Refresh cameras now") { model.nearby(current, force: true) }
-                    Text("Cameras refresh automatically while the map is open and as you move. US/Canada indexes and direction details refresh hourly online; saved data remains available offline. Coverage is crowdsourced and may be incomplete. Camera zones estimate 80 m reach and 70° spread; unknown headings use a circular zone.")
+                    Text("Nearby cameras refresh as you move and every ten minutes while the map is open. US and Canadian camera data refreshes hourly online. The download time shows when this phone saved the data. Crowdsourced maps can miss new cameras. Camera zones estimate 80 m reach and 70° spread. Unknown headings use a circular zone.")
                         .font(.footnote)
+                    Link("Check camera coverage on DeFlock", destination: URL(string: "https://deflock.org")!)
                 }
                 Section("Speed limits") {
                     Text(roadMonitor.status).font(.footnote)

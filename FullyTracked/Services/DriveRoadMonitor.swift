@@ -217,7 +217,7 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     private func refreshPreview(road: DriveRoadReading, fix: LocationFix) {
-        guard let lookAheadSeconds, let speed = fix.speed, (2...70).contains(speed),
+        guard let lookAheadSeconds, let speed = fix.speed, (DriveFollowCamera.minimumMovingSpeed...70).contains(speed),
               (0...3).contains(fix.timestamp.timeIntervalSince(road.timestamp)) else { return }
         let meters = speed * lookAheadSeconds
         if let roadAhead {

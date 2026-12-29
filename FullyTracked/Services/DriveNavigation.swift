@@ -188,21 +188,43 @@ enum DriveGeometry {
     }
 }
 
+/// Match once per fix. The ghost can then move along the same bends as the
+/// camera target without running navigation or road matching on every frame.
+struct DriveCameraPreview {
+    let meters: Double
+    let point: (Double) -> DrivePoint?
+    var target: DrivePoint? { point(meters) }
+
+    init(meters: Double, shape: [DrivePoint], distances: [Double], progress: Double, limit: Double) {
+        let available = max(0, min(limit, (distances.last ?? 0) - progress))
+        self.meters = min(meters, available)
+        point = { distance in
+            DriveGeometry.point(at: progress + min(distance, available), shape: shape, distances: distances)
+        }
+    }
+
+    init(meters: Double, origin: DrivePoint, course: Double) {
+        self.meters = meters
+        point = { DriveGeometry.advance(origin, heading: course, meters: $0) }
+    }
+}
+
 /// Drive-mode follow camera. Frame the next direction or up to a minute of road.
 enum DriveFollowCamera {
     // Keep the horizon above the map even with the driver low in the viewport.
     static let pitch = 60.0
     static let lookAheadSeconds: TimeInterval = 60
+    static let minimumMovingSpeed = 1.0
     static let lookAtFraction = 0.34
     static let lookAheadFraction = 0.22
     static let blendSeconds = 0.55
-    static let minDistance = 480.0
+    static let minDistance = 150.0
+    static let cruisingMinDistance = 480.0
     static let maxDistance = 3000.0
     static let distancePerMeter = 1.28
-    static let stoppedSpan = 90.0
 
     static func distance(forSpan span: Double) -> Double {
-        min(maxDistance, max(minDistance, max(stoppedSpan, span) * distancePerMeter))
+        min(maxDistance, max(minDistance, span * distancePerMeter))
     }
 
     static func lookAt(from point: DrivePoint, heading: Double, distance: Double) -> DrivePoint {
@@ -215,17 +237,20 @@ enum DriveFollowCamera {
     static func pose(user: DrivePoint, ahead: DrivePoint?, fallbackHeading: Double, speed: Double?) -> DriveFollowPose {
         let fallback = normalizedHeading(fallbackHeading)
         var heading = fallback
-        var span = max(stoppedSpan, max(0, speed ?? 0) * lookAheadSeconds)
+        let minute = max(0, speed ?? 0) * lookAheadSeconds
+        var span = minute
         var target: DrivePoint?
         if let ahead, ahead.valid {
             let measured = LocalRouteRefinement.distance(user, ahead)
-            span = max(stoppedSpan, measured)
+            span = measured
             if measured >= 12 {
                 heading = bearing(from: user, to: ahead)
                 target = ahead
             }
         }
-        let distance = distance(forSpan: span)
+        // A nearby instruction alone shouldn't trigger the stopped zoom at speed.
+        let floor = min(cruisingMinDistance, distance(forSpan: minute))
+        let distance = max(floor, distance(forSpan: span))
         let lookAt: DrivePoint
         if let target {
             lookAt = interpolate(user, target, lookAtFraction)
@@ -453,17 +478,23 @@ final class DriveNavigation: ObservableObject {
         return projectedPoint(fix: fix, now: now, seconds: timer.remaining, roadAhead: roadAhead)
     }
 
-    /// Aim at the same instruction as the banner. A check-in can be beyond
-    /// that turn, so only the camera stops there. Motion handles GPS latency.
     func cameraTarget(fix: LocationFix, roadAhead: DriveRoadAhead?) -> DrivePoint? {
-        guard let speed = fix.speed, speed.isFinite, speed >= 2, usable(fix, now: fix.timestamp) else { return nil }
+        cameraPreview(fix: fix, roadAhead: roadAhead)?.target
+    }
+
+    /// Aim at the same instruction as the banner. A check-in can be beyond
+    /// that turn, so only the camera and ghost stop there.
+    func cameraPreview(fix: LocationFix, roadAhead: DriveRoadAhead?) -> DriveCameraPreview? {
+        guard let speed = fix.speed, (DriveFollowCamera.minimumMovingSpeed...70).contains(speed),
+              usable(fix, now: fix.timestamp) else { return nil }
         let meters = speed * DriveFollowCamera.lookAheadSeconds
         if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0 {
-            return DriveGeometry.point(at: progress + min(meters, turnMeters), shape: route.shape, distances: distances)
+            return DriveCameraPreview(meters: meters, shape: route.shape, distances: distances,
+                                      progress: progress, limit: turnMeters)
         }
-        if !active, let target = roadAhead?.cameraTarget(fix, meters: meters) { return target }
-        guard let course = fix.course else { return nil }
-        return DriveGeometry.advance(DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: course, meters: meters)
+        if !active, let preview = roadAhead?.cameraPreview(fix, meters: meters) { return preview }
+        guard let course = fix.course, (0..<360).contains(course) else { return nil }
+        return DriveCameraPreview(meters: meters, origin: DrivePoint(lat: fix.latitude, lon: fix.longitude), course: course)
     }
 
     func projectedPoint(fix: LocationFix?, now: Date, seconds: TimeInterval,

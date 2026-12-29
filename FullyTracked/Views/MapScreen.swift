@@ -146,7 +146,10 @@ private struct LiveCheckInMap: View {
             .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
             .onReceive(signalTimer) { now in
                 if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
-                if navigation.driveMode, scenePhase == .active { roadMonitor.checkSignal(now: now) }
+                if navigation.driveMode, scenePhase == .active {
+                    roadMonitor.checkSignal(now: now)
+                    if now.timeIntervalSince(liveLocation.fix?.timestamp ?? .distantPast) > 10 { camera.stop() }
+                }
             }
             .onReceive(cameraTimer) { _ in
                 guard scenePhase == .active, navigation.screen == .map else { return }
@@ -532,12 +535,15 @@ private struct LiveCheckInMap: View {
         let now = Date()
         let age = now.timeIntervalSince(fix.timestamp)
         guard scenePhase == .active, navigation.screen == .map,
-              fix.isRecordable(now: now), fix.accuracy <= 35, (-2...10).contains(age) else { return }
+              fix.isRecordable(now: now), fix.accuracy <= 35, (-2...10).contains(age) else {
+            camera.stop()
+            return
+        }
         let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
-        let ahead = guidance.cameraTarget(fix: fix, roadAhead: road)
-        let target = DriveFollowCamera.pose(user: user, ahead: ahead, fallbackHeading: heading, speed: fix.speed)
-        camera.follow(target, fix: fix, age: age, current: viewport.camera)
+        let preview = guidance.cameraPreview(fix: fix, roadAhead: road)
+        let target = DriveFollowCamera.pose(user: user, ahead: preview?.target, fallbackHeading: heading, speed: fix.speed)
+        camera.follow(target, preview: preview, fix: fix, age: age, current: viewport.camera)
     }
 
     private var navigationBanner: some View {

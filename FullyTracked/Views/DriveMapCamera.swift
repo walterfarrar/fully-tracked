@@ -3,12 +3,58 @@ import MapKit
 import SwiftUI
 import QuartzCore
 
-/// Display-only motion between GPS readings. The route and 60-second point
-/// are evaluated per sample, never in the frame loop.
+/// Ease distance along the road, so a speed change follows the bend instead
+/// of cutting across it. Also ease any residual shift when the path changes.
+private struct DriveGhostMotion {
+    private var preview: DriveCameraPreview?
+    private var meters = 0.0
+    private var correction = DrivePoint(lat: 0, lon: 0)
+    private(set) var point: DrivePoint?
+
+    mutating func update(_ next: DriveCameraPreview?, origin: DrivePoint, travel: Double, stopped: Bool) {
+        if next == nil && !stopped {
+            self = DriveGhostMotion()
+            return
+        }
+        preview = next
+        guard let point else {
+            meters = stopped ? 0 : next?.meters ?? 0
+            return
+        }
+        let start = next?.point(meters + travel) ?? origin
+        correction = DrivePoint(lat: point.lat - start.lat, lon: point.lon - start.lon)
+    }
+
+    mutating func step(origin: DrivePoint, travel: Double, elapsed: Double) -> Bool {
+        guard preview != nil || point != nil else { return false }
+        let goal = preview?.meters ?? 0
+        let decay = exp(-elapsed / DriveFollowCamera.blendSeconds)
+        meters = goal + (meters - goal) * decay
+        correction.lat *= decay
+        correction.lon *= decay
+        let settled = abs(meters - goal) < 0.25 && hypot(correction.lat, correction.lon) < 0.000002
+        if settled {
+            meters = goal
+            correction = DrivePoint(lat: 0, lon: 0)
+        }
+        guard let preview else {
+            point = settled ? nil : DrivePoint(lat: origin.lat + correction.lat, lon: origin.lon + correction.lon)
+            return !settled
+        }
+        point = preview.point(meters + travel).map {
+            DrivePoint(lat: $0.lat + correction.lat, lon: $0.lon + correction.lon)
+        }
+        return !settled
+    }
+}
+
+/// Display-only motion between GPS readings.
 struct DriveFollowMotion {
     static let horizon = 1.25
     private(set) var pose: DriveFollowPose
     private(set) var driver: DrivePoint?
+    private var ghostMotion = DriveGhostMotion()
+    var ghost: DrivePoint? { ghostMotion.point }
     private var target: DriveFollowPose
     private var turnHeading: Double
     private var origin: DrivePoint
@@ -28,11 +74,13 @@ struct DriveFollowMotion {
     }
 
     @discardableResult
-    mutating func update(target: DriveFollowPose, fix: LocationFix, age: TimeInterval, now: TimeInterval) -> Bool {
+    mutating func update(target: DriveFollowPose, preview: DriveCameraPreview? = nil,
+                         fix: LocationFix, age: TimeInterval, now: TimeInterval) -> Bool {
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
-        let moving = (fix.speed ?? 0) >= 2
+        let moving = (fix.speed ?? 0) >= DriveFollowCamera.minimumMovingSpeed
         // Hold the camera still when successive stopped fixes wander within GPS noise.
         if !moving, stopped, LocalRouteRefinement.distance(origin, point) < 4 { return false }
+        let wasStopped = stopped
         stopped = !moving
         if speed == 0 || now - previousFrame > Self.horizon { previousFrame = now }
         origin = point
@@ -49,6 +97,7 @@ struct DriveFollowMotion {
             speed = 0
             driver = nil
         }
+        ghostMotion.update(preview, origin: point, travel: speed * max(0, age), stopped: stopped || wasStopped)
         return true
     }
 
@@ -86,7 +135,8 @@ struct DriveFollowMotion {
                 translated(current, seconds: delta), translated(origin, seconds: travel),
                 1 - exp(-elapsed / 0.18))
         }
-        return driver != nil || pose != goal || turnHeading != target.heading
+        let ghostMoving = ghostMotion.step(origin: origin, travel: speed * travel, elapsed: dt)
+        return driver != nil || ghostMoving || pose != goal || turnHeading != target.heading
     }
 }
 
@@ -100,6 +150,7 @@ final class DriveMapCamera: ObservableObject {
     private(set) var positionRevision = 0
     // Publish one change per frame, with the marker and camera in sync.
     private(set) var driver: DrivePoint?
+    private(set) var ghost: DrivePoint?
     private var motion: DriveFollowMotion?
     private var link: CADisplayLink?
 
@@ -111,7 +162,7 @@ final class DriveMapCamera: ObservableObject {
         }
     }
 
-    func follow(_ target: DriveFollowPose, fix: LocationFix, age: TimeInterval, current: MapCamera?) {
+    func follow(_ target: DriveFollowPose, preview: DriveCameraPreview?, fix: LocationFix, age: TimeInterval, current: MapCamera?) {
         let now = CACurrentMediaTime()
         if motion == nil {
             let start = current.map {
@@ -120,7 +171,7 @@ final class DriveMapCamera: ObservableObject {
             } ?? target
             motion = DriveFollowMotion(start: start, now: now)
         }
-        guard motion?.update(target: target, fix: fix, age: age, now: now) == true, link == nil else { return }
+        guard motion?.update(target: target, preview: preview, fix: fix, age: age, now: now) == true, link == nil else { return }
         let tick = Tick()
         tick.owner = self
         let display = CADisplayLink(target: tick, selector: #selector(Tick.frame(_:)))
@@ -133,7 +184,11 @@ final class DriveMapCamera: ObservableObject {
         link?.invalidate()
         link = nil
         motion = nil
-        if driver != nil { objectWillChange.send(); driver = nil }
+        if driver != nil || ghost != nil {
+            objectWillChange.send()
+            driver = nil
+            ghost = nil
+        }
     }
 
     private func frame(_ time: TimeInterval) {
@@ -142,6 +197,7 @@ final class DriveMapCamera: ObservableObject {
         self.motion = motion
         let pose = motion.pose
         driver = motion.driver
+        ghost = motion.ghost
         position = .camera(MapCamera(centerCoordinate: pose.point.coordinate, distance: pose.distance,
                                      heading: pose.heading, pitch: pose.pitch))
         if !running {

@@ -156,6 +156,7 @@ struct CheckInMapCanvas: View {
             position: camera.position,
             positionRevision: camera.positionRevision,
             location: camera.driver ?? location,
+            ghost: driveMode && follow ? camera.ghost : nil,
             driveBarTop: driveMode && follow ? driveBarTop : nil,
             driveMode: driveMode,
             window: window,

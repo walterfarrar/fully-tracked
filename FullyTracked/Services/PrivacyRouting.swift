@@ -25,29 +25,39 @@ struct CameraLoad: Sendable {
     var source = "OpenStreetMap / Overpass"
 }
 
+struct CameraIndexFreshness {
+    let checkedAt: Date
+    let savedAt: Date
+    let fallback: Bool
+
+    func canReuse(at now: Date) -> Bool {
+        // An offline lookup should not delay recovery for a full hour.
+        now.timeIntervalSince(checkedAt) < (fallback ? 300 : 3600)
+    }
+}
+
 private actor CameraSnapshots {
     static let shared = CameraSnapshots()
-    private struct CachedIndex { var checkedAt: Date; var savedAt: Date; var points: [MappedCamera] }
+    private struct CachedIndex { var freshness: CameraIndexFreshness; var points: [MappedCamera] }
     private var cache: [String: CachedIndex] = [:]
     private struct Metadata: Decodable { var version: Int; var count: Int; var build: String; var brands: [String] }
     private struct SavedIndex: Codable { var savedAt: Date; var metadata: Data; var index: Data }
 
     func cameras(in bounds: CameraBounds, refresh: Bool = false) async throws -> CameraLoad {
         var points: [MappedCamera] = []
-        var oldest = Date()
+        var downloads: [CameraIndexFreshness] = []
         for country in ["us", "ca"] {
-            let all: [MappedCamera]
-            if !refresh, let cached = cache[country], Date().timeIntervalSince(cached.checkedAt) < 3600 {
-                all = cached.points; oldest = min(oldest, cached.savedAt)
-            }
-            else {
+            let index: CachedIndex
+            if !refresh, let cached = cache[country], cached.freshness.canReuse(at: Date()) {
+                index = cached
+            } else {
                 let base = "https://tiles.dontgetflocked.com/cameras-\(country)-hourly-index"
                 var request = URLRequest(url: URL(string: "\(base).json")!)
+                if refresh { request.cachePolicy = .reloadIgnoringLocalCacheData }
                 request.timeoutInterval = 8
                 let folder = try OfflineRoadFiles.directory().appendingPathComponent("Cameras", isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let disk = folder.appendingPathComponent("\(country).json")
-                var saved: SavedIndex
                 do {
                     let (metadataData, metadataResponse) = try await URLSession.shared.data(for: request)
                     guard (metadataResponse as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable.") }
@@ -58,25 +68,28 @@ private actor CameraSnapshots {
                     request.url = components.url!
                     let (data, response) = try await URLSession.shared.data(for: request)
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RoutingFailure("Camera services unavailable.") }
-                    _ = try PrivacyRouting.decodeCameraIndex(data, count: metadata.count, brands: metadata.brands, country: country)
-                    saved = SavedIndex(savedAt: Date(), metadata: metadataData, index: data)
+                    let all = try PrivacyRouting.decodeCameraIndex(data, count: metadata.count, brands: metadata.brands, country: country)
+                    let saved = SavedIndex(savedAt: Date(), metadata: metadataData, index: data)
                     try JSONEncoder().encode(saved).write(to: disk, options: .atomic)
+                    index = CachedIndex(freshness: CameraIndexFreshness(checkedAt: saved.savedAt, savedAt: saved.savedAt, fallback: false), points: all)
                 } catch {
                     try Task.checkCancellation()
                     guard let previous = try? JSONDecoder().decode(SavedIndex.self, from: Data(contentsOf: disk)) else {
                         throw RoutingFailure("Connect to the internet once to download camera data before using camera avoidance offline.")
                     }
-                    saved = previous
+                    let metadata = try JSONDecoder().decode(Metadata.self, from: previous.metadata)
+                    guard metadata.version == 1 else { throw RoutingFailure("Saved camera data is incompatible. Connect to refresh it.") }
+                    let all = try PrivacyRouting.decodeCameraIndex(previous.index, count: metadata.count, brands: metadata.brands, country: country)
+                    index = CachedIndex(freshness: CameraIndexFreshness(checkedAt: Date(), savedAt: previous.savedAt, fallback: true), points: all)
                 }
-                let metadata = try JSONDecoder().decode(Metadata.self, from: saved.metadata)
-                guard metadata.version == 1 else { throw RoutingFailure("Saved camera data is incompatible. Connect to refresh it.") }
-                all = try PrivacyRouting.decodeCameraIndex(saved.index, count: metadata.count, brands: metadata.brands, country: country)
-                cache[country] = CachedIndex(checkedAt: Date(), savedAt: saved.savedAt, points: all)
-                oldest = min(oldest, saved.savedAt)
+                cache[country] = index
             }
-            points += all.filter { bounds.contains($0.point) }
+            downloads.append(index.freshness)
+            points += index.points.filter { bounds.contains($0.point) }
         }
-        return CameraLoad(points: points, source: "Saved US/Canada cameras via FlockHopper · \(oldest.formatted(date: .abbreviated, time: .omitted))")
+        let oldest = downloads.map(\.savedAt).min() ?? Date()
+        let status = downloads.contains(where: \.fallback) ? "Refresh failed · Using data saved" : "Downloaded"
+        return CameraLoad(points: points, source: "FlockHopper US/Canada · \(status) \(oldest.formatted(date: .abbreviated, time: .shortened))")
     }
 }
 

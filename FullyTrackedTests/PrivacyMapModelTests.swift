@@ -46,6 +46,16 @@ final class PrivacyMapModelTests: XCTestCase {
         observation.cancel()
     }
 
+    func testOfflineFallbackDoesNotSuppressCameraDownloadsForAnHour() {
+        let now = Date()
+        let online = CameraIndexFreshness(checkedAt: now, savedAt: now, fallback: false)
+        let offline = CameraIndexFreshness(checkedAt: now, savedAt: now.addingTimeInterval(-86400), fallback: true)
+        XCTAssertTrue(online.canReuse(at: now.addingTimeInterval(3599)))
+        XCTAssertFalse(online.canReuse(at: now.addingTimeInterval(3600)))
+        XCTAssertTrue(offline.canReuse(at: now.addingTimeInterval(299)))
+        XCTAssertFalse(offline.canReuse(at: now.addingTimeInterval(300)))
+    }
+
     func testStationaryDriveRefreshesCamerasAndHiddenMarkersStillAllowMonitoring() async {
         let point = DrivePoint(lat: 41, lon: -87), now = Date()
         let first = MappedCamera(id: "one", point: point, brand: "Flock", operatorName: "")

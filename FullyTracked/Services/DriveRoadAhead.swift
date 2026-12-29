@@ -28,8 +28,13 @@ struct DriveRoadAhead {
     /// The camera may use the last verified point on a short road. A partial
     /// path is not evidence that a future check-in will be at that point.
     func cameraTarget(_ fix: LocationFix, meters: Double) -> DrivePoint? {
+        cameraPreview(fix, meters: meters)?.target
+    }
+
+    func cameraPreview(_ fix: LocationFix, meters: Double) -> DriveCameraPreview? {
         guard meters > 0, let match = alignment(fix) else { return nil }
-        return DriveGeometry.point(at: match.progress + meters, shape: shape, distances: distances)
+        return DriveCameraPreview(meters: meters, shape: shape, distances: distances,
+                                  progress: match.progress, limit: .infinity)
     }
 
     func remaining(_ fix: LocationFix) -> Double? {
