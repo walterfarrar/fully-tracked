@@ -407,19 +407,125 @@ final class DriveNavigationTests: XCTestCase {
         }
     }
 
+    func testRoadLockCarriesBothPucksAroundCurveThroughWeakGPSAndFreezes() throws {
+        let now = Date()
+        let road = DriveRoadAhead(shape: [point(0), point(15), point(15, north: 1000)], roadIDs: ["bend"])
+        let initial = fix(0, at: now, speed: 10)
+        var track = try XCTUnwrap(DriveRoadTrack(path: road, fix: initial))
+        let pose = DriveFollowCamera.pose(user: point(0), ahead: point(15, north: 585), fallbackHeading: 90, speed: 10)
+        var motion = DriveFollowMotion(start: pose, now: 0)
+        motion.update(target: pose, preview: track.cameraPreview(at: now, seconds: 60), fix: initial, age: 0, now: 0)
+        _ = motion.step(at: 2)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.driver), point(15, north: 5)), 0.01)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost), point(15, north: 605)), 0.01)
+
+        for second in [2.0, 4.0, 7.0] {
+            let weak = fix(100, at: now.addingTimeInterval(second), accuracy: 90, speed: 0)
+            XCTAssertTrue(track.advance(weak))
+            let preview = try XCTUnwrap(track.cameraPreview(at: weak.timestamp, seconds: 60))
+            motion.update(target: pose, preview: preview, fix: weak, age: 0, now: second)
+            _ = motion.step(at: second + 1)
+            XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.driver), point(15, north: 15)), 0.01)
+            XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost), point(15, north: 615)), 0.01)
+        }
+        let recovered = fix(15, at: now.addingTimeInterval(8), north: 65, speed: 10, course: 0)
+        XCTAssertTrue(track.advance(recovered))
+        XCTAssertEqual(track.progress, 80, accuracy: 0.01)
+        XCTAssertEqual(track.departures, 0)
+    }
+
+    func testRoadLockOnlyAcceptsExtensionsFollowingTheExistingBend() throws {
+        let now = Date()
+        let initial = fix(0, at: now, speed: 10)
+        func lock(_ shape: [DrivePoint]) throws -> DriveRoadTrack {
+            try XCTUnwrap(DriveRoadTrack(path: DriveRoadAhead(shape: shape, roadIDs: ["same"]), fix: initial))
+        }
+        let bend = [point(0), point(100), point(100, north: 100)]
+        var track = try lock(bend)
+        XCTAssertTrue(try lock(bend + [point(100, north: 200)]).extends(track))
+        XCTAssertFalse(try lock([point(0), point(300)]).extends(track))
+        XCTAssertFalse(try lock([point(0, north: 8), point(100, north: 8), point(100, north: 200)]).extends(track))
+
+        XCTAssertTrue(track.advance(fix(100, at: now.addingTimeInterval(10), accuracy: 80)))
+        XCTAssertEqual(track.progress, 30, accuracy: 0.01)
+        XCTAssertFalse(track.advance(fix(100, at: now.addingTimeInterval(11), accuracy: 80)))
+    }
+
+    func testRoadLockRejectsLoopShortcutAndReleasesAfterSustainedDeparture() throws {
+        let now = Date()
+        let path = DriveRoadAhead(shape: [point(0), point(200), point(200, north: 6), point(0, north: 6)],
+                                  roadIDs: ["loop"])
+        var track = try XCTUnwrap(DriveRoadTrack(path: path, fix: fix(10, at: now, speed: 10)))
+        let jitter = fix(20, at: now.addingTimeInterval(1), north: 6, speed: 10)
+        XCTAssertTrue(track.advance(jitter))
+        XCTAssertEqual(track.progress, 20, accuracy: 0.01)
+        let spike = fix(300, at: now.addingTimeInterval(2), north: 90, speed: 10)
+        XCTAssertTrue(track.advance(spike))
+        XCTAssertTrue(track.advance(spike))
+        XCTAssertEqual(track.departures, 1)
+        XCTAssertTrue(track.advance(fix(40, at: now.addingTimeInterval(3), speed: 10)))
+        XCTAssertEqual(track.departures, 0)
+        for second in 4...6 {
+            let outside = fix(40, at: now.addingTimeInterval(Double(second)), north: Double(second * 15),
+                              speed: 15, course: 0)
+            XCTAssertEqual(track.advance(outside), second < 6)
+        }
+    }
+
     func testGhostCoastsWithDriverButNeverPastTheVerifiedEnd() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         let pose = DriveFollowCamera.pose(user: point(0), ahead: point(600), fallbackHeading: 90, speed: 10)
         let sample = fix(0, at: now, speed: 10)
         let road = DriveRoadAhead(shape: [point(0), point(605)], roadIDs: [])
-        for path: DriveRoadAhead? in [nil, road] {
-            var motion = DriveFollowMotion(start: pose, now: 0)
-            let preview = navigation.cameraPreview(fix: sample, roadAhead: path)
-            motion.update(target: pose, preview: preview, fix: sample, age: 0.3, now: 0)
-            XCTAssertTrue(motion.step(at: 0.5))
-            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, path == nil ? 608 : 605, accuracy: 0.01)
-            _ = motion.step(at: 2)
-            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, path == nil ? 612.5 : 605, accuracy: 0.01)
+        XCTAssertNil(navigation.cameraPreview(fix: sample, roadAhead: nil))
+        var motion = DriveFollowMotion(start: pose, now: 0)
+        let preview = navigation.cameraPreview(fix: sample, roadAhead: road)
+        motion.update(target: pose, preview: preview, fix: sample, age: 0.3, now: 0)
+        XCTAssertTrue(motion.step(at: 0.5))
+        XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 605, accuracy: 0.01)
+        _ = motion.step(at: 2)
+        XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 605, accuracy: 0.01)
+    }
+
+    func testChangedRoadSnapsBothPucksWithoutCrossingTheField() throws {
+        let navigation = DriveNavigation(profile: profile), now = Date()
+        let east = DriveRoadAhead(shape: [point(0), point(900)], roadIDs: ["main"])
+        let north = DriveRoadAhead(shape: [point(0), point(0, north: 800)], roadIDs: ["turn"])
+        let pose = DriveFollowCamera.pose(user: point(0), ahead: point(600), fallbackHeading: 90, speed: 10)
+        var motion = DriveFollowMotion(start: pose, now: 0)
+        let first = fix(0, at: now, speed: 10)
+        motion.update(target: pose, preview: navigation.cameraPreview(fix: first, roadAhead: east),
+                      fix: first, age: 0, now: 0)
+        _ = motion.step(at: 0.5)
+        let turn = fix(6, at: now.addingTimeInterval(1), north: 12, speed: 8, course: 0)
+        XCTAssertNil(navigation.cameraPreview(fix: turn, roadAhead: east))
+        motion.update(target: pose, preview: navigation.cameraPreview(fix: turn, roadAhead: north),
+                      fix: turn, age: 0, now: 1)
+        for frame in 1...60 {
+            _ = motion.step(at: 1 + Double(frame) / 60)
+            XCTAssertEqual(try XCTUnwrap(motion.driver).lon, 0, accuracy: 1e-9)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon, 0, accuracy: 1e-9)
+        }
+        let field = fix(80, at: now.addingTimeInterval(2), north: 100, speed: 8, course: 0)
+        let lost = navigation.cameraPreview(fix: field, roadAhead: north)
+        XCTAssertNil(lost)
+        motion.update(target: pose, preview: lost, fix: field, age: 0, now: 2)
+        _ = motion.step(at: 2.1)
+        XCTAssertNil(motion.ghost)
+    }
+
+    func testDownloadedRampAndTrackAreUsableWithoutSpeedLearning() throws {
+        let shape = [point(0), point(100), point(140, north: 80)]
+        for use in ["ramp", "turn_channel", "track", "living_street", "service_road"] {
+            let edges: [[String: Any]] = (0...1).map { i in
+                ["id": i + 1, "way_id": 11, "use": use, "end_node": ["intersecting_edges": [Int]()],
+                 "begin_shape_index": i, "end_shape_index": i + 1]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["shape": encode(shape), "edges": edges])
+            let road = DriveRoadReading(point: point(0), timestamp: Date(), id: "1", kind: .local,
+                                        limit: nil, heading: 90, learnable: false)
+            let path = try XCTUnwrap(DriveRoadAhead.continuation(data, road: road))
+            XCTAssertEqual(path.roadIDs, ["1", "2"])
         }
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 enum LimitSource: String, Codable, Sendable {
-    case fhwa, overture, local, urban, saved
+    case fhwa, overture, local, urban, saved, osm
 
     var label: String {
         switch self {
@@ -10,6 +10,7 @@ enum LimitSource: String, Codable, Sendable {
         case .local: "Local"
         case .urban: "Urban"
         case .saved: "Saved"
+        case .osm: "OSM"
         }
     }
 
@@ -20,6 +21,7 @@ enum LimitSource: String, Codable, Sendable {
         case .local: "Local road authority speed limit."
         case .urban: "Estimated urban default based on mapped buildings. Local limits may differ."
         case .saved: "Your saved limit for this direction of travel."
+        case .osm: "Mapped speed limit from OpenStreetMap."
         }
     }
 }
@@ -35,8 +37,21 @@ struct SpeedPack: Codable, Identifiable, Equatable, Sendable {
     let attribution: String
     let url: URL?
 
+    func improves(_ installed: SpeedPack?) -> Bool {
+        guard let installed else { return true }
+        guard sha256 != installed.sha256 else { return false }
+        // Downloads and the app bundle are built independently. Avoid
+        // replacing a newer included pack with last week's catalog entry.
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let candidate = format.date(from: builtAt), let current = format.date(from: installed.builtAt) else {
+            return builtAt >= installed.builtAt
+        }
+        return candidate >= current
+    }
+
     var valid: Bool {
-        format == 1 && kind != .saved && id == "\(region)-\(kind.rawValue)" && !region.isEmpty &&
+        format == 1 && kind != .saved && kind != .osm && id == "\(region)-\(kind.rawValue)" && !region.isEmpty &&
         region.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) || $0 == 45 } &&
         bytes > 8 && bytes <= 100_000_000 && (bytes - 8) % 16 == 0 &&
         sha256.count == 64 && sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
@@ -97,7 +112,7 @@ final class SpeedPacks: @unchecked Sendable {
             for file in files where file.pathExtension == "speed" {
                 guard let data = try? Data(contentsOf: file),
                       let pack = try? JSONDecoder().decode(SpeedPack.self, from: data), pack.valid,
-                      pack.id == file.deletingPathExtension().lastPathComponent,
+                      pack.id == file.deletingPathExtension().lastPathComponent, pack.improves(loaded[pack.id]?.pack),
                       let index = pack.load(pack.file(in: root)) else { continue }
                 loaded[pack.id] = (pack, index)
             }
@@ -123,10 +138,9 @@ final class SpeedPacks: @unchecked Sendable {
     func reading(fixes: [LocationFix], road: DriveRoadReading? = nil, missing: Bool = true) -> DriveRoadReading? {
         let (indexes, checksum) = lock.withLock { (entries, graph) }
         let legacy = HighwaySpeedLimits.bundled?.reading(fixes: fixes, road: road, allowSectionLimit: missing)
-        guard missing, road?.learnable != false, road?.limit == nil,
-              road?.kind != .service, road?.kind != .dirt else { return legacy ?? road }
+        guard missing, road?.learnable != false, road?.limit == nil else { return legacy ?? road }
         var base = legacy ?? road
-        if let road, let checksum {
+        if let road, let checksum, !road.id.hasPrefix("osm-") {
             // Directed edge IDs can be reused by another graph. Never carry a
             // correction across graph revisions or to the opposite direction.
             let key = "\(checksum):\(road.id)"
@@ -136,6 +150,14 @@ final class SpeedPacks: @unchecked Sendable {
                 return base
             }
         }
+        if let road, !road.id.hasPrefix("osm-"), let way = road.wayID,
+           let mph = DriveRoadIndex.bundled?.postedMPH(fixes: fixes, way: way) {
+            base?.useSupplement(Double(mph) * 0.44704, source: .osm)
+            return base
+        }
+        // Dirt and service roads can have their own saved sign. Do not
+        // transfer an adjacent paved road's section limit or default to them.
+        if road?.kind == .service || road?.kind == .dirt { return base }
         for source in [LimitSource.local, .overture, .fhwa, .urban] {
             if source == .urban && (base?.limit != nil || !(road?.kind == .neighborhood || road?.kind == .local)) { continue }
             if source != .fhwa, let road, road.kind != .local && road.kind != .neighborhood { continue }

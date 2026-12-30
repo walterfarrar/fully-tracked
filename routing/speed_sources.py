@@ -121,13 +121,15 @@ def partitions(release, area, theme, collection, columns, predicate=None):
 def overture(release, state):
     import pyarrow.dataset as ds
     area = boundary(state)
-    classes = {"residential": 7, "unclassified": 7, "tertiary": 6, "secondary": 5}
+    classes = {"residential": 7, "unclassified": 7, "living_street": 7, "tertiary": 6, "secondary": 5}
     predicate = (ds.field("class").isin(list(classes)) & ds.field("speed_limits").is_valid()
                  & (ds.field("subtype") == "road"))
-    columns = ["names", "geometry", "speed_limits", "class", "subclass"]
+    columns = ["id", "names", "geometry", "speed_limits", "class", "subclass"]
     for batch in partitions(release, area, "transportation", "segment", columns, predicate):
         for row in batch.to_pylist():
-            name = (row["names"] or {}).get("primary")
+            # Keep unnamed streets separate. A common placeholder would
+            # incorrectly join nearby roads with different posted limits.
+            name = (row["names"] or {}).get("primary") or row["id"]
             speed = explicit(row["speed_limits"])
             if not name or not speed or row["subclass"] in ("link", "alley", "parking_aisle", "driveway"):
                 continue

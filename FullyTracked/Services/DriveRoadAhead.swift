@@ -6,15 +6,22 @@ struct DriveRoadAhead {
     let shape: [DrivePoint]
     let distances: [Double]
     let roadIDs: Set<String>
+    let wayIDs: Set<UInt32>
 
-    init(shape: [DrivePoint], roadIDs: Set<String>) {
+    init(shape: [DrivePoint], roadIDs: Set<String>, wayIDs: Set<UInt32> = []) {
         self.shape = shape
         distances = DriveGeometry.distances(shape)
         self.roadIDs = roadIDs
+        self.wayIDs = wayIDs
     }
 
     func matches(_ road: DriveRoadReading) -> Bool {
-        roadIDs.contains(road.id) || road.sectionRoute.map { roadIDs.contains("hpms-\($0)") } == true
+        roadIDs.contains(road.id) || road.wayID.map { wayIDs.contains($0) } == true
+            || road.sectionRoute.map { roadIDs.contains("hpms-\($0)") } == true
+    }
+
+    fileprivate func point(at progress: Double) -> DrivePoint? {
+        DriveGeometry.point(at: progress, shape: shape, distances: distances)
     }
 
     func project(_ fix: LocationFix, meters: Double) -> DrivePoint? {
@@ -32,7 +39,7 @@ struct DriveRoadAhead {
     }
 
     func cameraPreview(_ fix: LocationFix, meters: Double) -> DriveCameraPreview? {
-        guard meters > 0, let match = alignment(fix) else { return nil }
+        guard meters >= 0, let match = alignment(fix) else { return nil }
         return DriveCameraPreview(meters: meters, shape: shape, distances: distances,
                                   progress: match.progress, limit: .infinity)
     }
@@ -42,25 +49,26 @@ struct DriveRoadAhead {
         return length - match.progress
     }
 
-    private func alignment(_ fix: LocationFix) -> DriveGeometry.Match? {
+    fileprivate func alignment(_ fix: LocationFix) -> DriveGeometry.Match? {
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         guard point.valid, (0...35).contains(fix.accuracy),
               let match = DriveGeometry.match(point, shape: shape, distances: distances, near: nil, course: fix.course),
               match.separation <= min(30, max(18, fix.accuracy)) else { return nil }
         if match.progress >= (distances.last ?? 0), match.separation >= 12 { return nil }
-        if let course = fix.course {
+        if let course = fix.course, (fix.speed ?? 0) >= DriveFollowCamera.minimumMovingSpeed {
             guard (0..<360).contains(course), DriveRoadReading.headingDifference(course, match.heading) <= 55 else { return nil }
         }
         return match
     }
 
     static func load(road: DriveRoadReading, meters: Double) async throws -> DriveRoadAhead? {
-        // Prefer street names and drivable exits from the downloaded graph.
-        // The source of the speed limit shouldn't decide where the camera looks.
+        // Follow connected geometry directly when the matched OSM way is
+        // available. A destination on the tangent can miss an entire ramp.
+        if let path = DriveRoadIndex.bundled?.continuation(road: road, meters: meters) { return path }
         func bundledPath() -> DriveRoadAhead? {
             road.sectionRoute.flatMap { HighwaySpeedLimits.bundled?.continuation(road: road, route: $0) }
         }
-        guard !road.id.hasPrefix("hpms-"), road.learnable || road.isSectionLimit else { return bundledPath() }
+        guard !road.id.hasPrefix("hpms-"), !road.id.hasPrefix("osm-") else { return bundledPath() }
 
         // A point a minute down the current tangent can land far off a winding
         // road. Retry closer to the car if the long probe cannot find our edge.
@@ -68,7 +76,9 @@ struct DriveRoadAhead {
         if let path = try? await probe(road: road, reach: reach) { return path }
         try Task.checkCancellation()
         if let section = bundledPath() { return section }
-        return try await probe(road: road, reach: min(350, reach * 0.5))
+        if let path = try? await probe(road: road, reach: min(350, reach * 0.5)) { return path }
+        try Task.checkCancellation()
+        return try await probe(road: road, reach: 80)
     }
 
     /// Compare the direction immediately before and after a junction. Bends
@@ -77,14 +87,16 @@ struct DriveRoadAhead {
         let turn: Double
         var sameStreet = false
         var sameRoute = false
+        var enteringRamp = false
 
         // A street name helps at a shallow fork. An inventory number alone
         // must never break a tie between two plausible directions.
-        private var cost: Double { turn - (sameStreet ? 12 : sameRoute ? 3 : 0) }
+        private var cost: Double { turn - (sameStreet ? 12 : sameRoute ? 3 : 0) + (enteringRamp ? 25 : 0) }
 
         static func preferred(in exits: [Exit]) -> Int? {
             guard let best = exits.indices.min(by: { exits[$0].cost < exits[$1].cost }) else { return nil }
             let choice = exits[best]
+            guard !choice.enteringRamp else { return nil }
             if exits.count == 1 {
                 // A lone sharp turn can be a T with incomplete map coverage.
                 let followsBend = (choice.sameStreet || choice.sameRoute) && choice.turn < 60
@@ -134,6 +146,9 @@ struct DriveRoadAhead {
         return try continuation(details, road: road)
     }
 
+    private static let roadUses: Set<String> = ["road", "ramp", "turn_channel", "track", "living_street", "service_road"]
+    private static let rampUses: Set<String> = ["ramp", "turn_channel"]
+
     static func continuation(_ data: Data, road: DriveRoadReading) throws -> DriveRoadAhead? {
         guard let response = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let encoded = response["shape"] as? String,
@@ -146,7 +161,7 @@ struct DriveRoadAhead {
         var ids = Set<String>()
         var end = 0
         for (index, edge) in edges.enumerated() {
-            guard let id = edge["id"] as? NSNumber, edge["use"] as? String == "road",
+            guard let id = edge["id"] as? NSNumber, let use = edge["use"] as? String, roadUses.contains(use),
                   edge["roundabout"] as? Bool != true, edge["begin_shape_index"] as? Int == end,
                   let next = edge["end_shape_index"] as? Int, next > end, next < shape.count else { break }
             let nextWay = edge["way_id"] as? NSNumber
@@ -159,21 +174,25 @@ struct DriveRoadAhead {
                 let sameWay = (way?.uint64Value ?? 0) != 0 && nextWay == way
                 let shared = names.intersection(nextNames)
                 let sameStreet = shared.contains { !isRouteReference($0) }
-                var exits = [Exit(turn: turn, sameStreet: sameStreet || sameWay, sameRoute: !shared.isEmpty)]
+                let onRamp = rampUses.contains(previous["use"] as? String ?? "")
+                var exits = [Exit(turn: turn, sameStreet: sameStreet || sameWay, sameRoute: !shared.isEmpty,
+                                  enteringRamp: !onRamp && rampUses.contains(use))]
                 let node = previous["end_node"] as? [String: Any]
                 let alternatives = node?["intersecting_edges"] as? [[String: Any]] ?? []
                 for other in alternatives {
-                    guard other["use"] as? String == "road", let direction = other["driveability"] as? String,
+                    guard let otherUse = other["use"] as? String, roadUses.contains(otherUse),
+                          let direction = other["driveability"] as? String,
                           direction == "both" || direction == "forward",
                           let heading = other["begin_heading"] as? Double else { continue }
                     let consistent = other["from_edge_name_consistency"] as? Bool == true
                     exits.append(Exit(turn: DriveRoadReading.headingDifference(incoming, heading),
                                       sameStreet: consistent && !names.contains(where: isRouteReference),
-                                      sameRoute: consistent))
+                                      sameRoute: consistent, enteringRamp: !onRamp && rampUses.contains(otherUse)))
                 }
                 // Only the probed exit has verified geometry. Stop here when
                 // a different street is straighter or a fork is ambiguous.
-                let unbranchedBend = sameWay && node != nil && alternatives.isEmpty && turn < 120
+                let unbranchedBend = (sameWay || (onRamp && rampUses.contains(use))) &&
+                    node != nil && exits.count == 1 && turn < 120 && !exits[0].enteringRamp
                 guard unbranchedBend || Exit.preferred(in: exits) == 0 else { break }
             }
             guard ids.insert(id.stringValue).inserted else { break }
@@ -183,5 +202,95 @@ struct DriveRoadAhead {
         }
         guard end > 0 else { return nil }
         return DriveRoadAhead(shape: Array(shape[...end]), roadIDs: ids)
+    }
+}
+
+/// A free-drive match lives across GPS samples and asynchronous road lookups.
+/// Only the map uses its progress. Speed signs, learning and check-ins use GPS.
+struct DriveRoadTrack {
+    private static let coastLimit: TimeInterval = 3
+    let path: DriveRoadAhead
+    private(set) var progress: Double
+    private(set) var timestamp: Date
+    private(set) var departures = 0
+    private var confirmedAt: Date
+    private var confirmedProgress: Double
+    private var speed: Double
+
+    var remaining: Double { max(0, (path.distances.last ?? 0) - progress) }
+
+    init?(path: DriveRoadAhead, fix: LocationFix) {
+        guard let match = path.alignment(fix) else { return nil }
+        self.path = path
+        progress = match.progress
+        confirmedProgress = match.progress
+        timestamp = fix.timestamp
+        confirmedAt = fix.timestamp
+        speed = Self.validSpeed(fix) ?? 0
+    }
+
+    private static func validSpeed(_ fix: LocationFix) -> Double? {
+        guard let speed = fix.speed, (0...70).contains(speed) else { return nil }
+        return speed >= DriveFollowCamera.minimumMovingSpeed ? speed : 0
+    }
+
+    /// Advance before starting a lookup. Search locally in distance along the
+    /// road, so a noisy fix can't jump to a later pass of a winding ramp.
+    mutating func advance(_ fix: LocationFix) -> Bool {
+        guard fix.timestamp > timestamp else { return true }
+        let elapsed = fix.timestamp.timeIntervalSince(confirmedAt)
+        guard elapsed <= 10 else { return false }
+        timestamp = fix.timestamp
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        let measured = Self.validSpeed(fix) ?? speed
+        let travel = (speed + measured) * 0.5 * elapsed
+        let tolerance = max(18, min(30, fix.accuracy))
+        let forward = travel + max(tolerance, travel * 0.5)
+        if point.valid, (0...35).contains(fix.accuracy),
+           let match = DriveGeometry.match(point, shape: path.shape, distances: path.distances,
+                                          near: confirmedProgress, forward: forward,
+                                          expected: confirmedProgress + travel) {
+            let delta = match.progress - confirmedProgress
+            let turn = fix.course.map { DriveRoadReading.headingDifference($0, match.heading) } ?? 0
+            let aligned = measured == 0 || turn <= 55
+            // At a bend GPS course can still describe the previous segment.
+            // Forward travel on the actual shape outweighs that stale bearing.
+            let followsBend = delta >= 5 && match.separation <= 6 && abs(delta - travel) <= tolerance
+            if match.separation <= tolerance, delta >= -tolerance, delta <= forward,
+               aligned || followsBend {
+                if measured > 0 || speed > 0 { confirmedProgress = max(confirmedProgress, match.progress) }
+                progress = confirmedProgress
+                confirmedAt = timestamp
+                speed = measured
+                departures = 0
+                return true
+            }
+        }
+
+        // Integrate from the last confirmed fix, never from another prediction.
+        // Clamp at a T or the verified end and freeze during longer GPS gaps.
+        progress = min(path.distances.last ?? 0, confirmedProgress + speed * min(elapsed, Self.coastLimit))
+        if point.valid, (0...20).contains(fix.accuracy) { departures += 1 }
+        return departures < 3
+    }
+
+    /// A longer result may fill in missing geometry, but must not pull the
+    /// camera onto a parallel street or select a different branch ahead.
+    func extends(_ current: DriveRoadTrack) -> Bool {
+        guard remaining > current.remaining, current.remaining > 0 else { return false }
+        func agrees(at distance: Double) -> Bool {
+            guard let a = path.point(at: progress + distance),
+                  let b = current.path.point(at: current.progress + distance) else { return false }
+            return LocalRouteRefinement.distance(a, b) <= 2
+        }
+        return stride(from: 0.0, to: current.remaining, by: 25).allSatisfy { agrees(at: $0) }
+            && agrees(at: current.remaining)
+    }
+
+    func cameraPreview(at time: Date, seconds: TimeInterval) -> DriveCameraPreview? {
+        guard time == timestamp else { return nil }
+        return DriveCameraPreview(meters: speed * seconds, shape: path.shape, distances: path.distances,
+                                  progress: progress, limit: .infinity, trackedSpeed: speed,
+                                  coastSeconds: max(0, Self.coastLimit - timestamp.timeIntervalSince(confirmedAt)))
     }
 }

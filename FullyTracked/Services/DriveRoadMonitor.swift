@@ -13,6 +13,8 @@ struct DriveRoadReading {
     var sectionRoute: UInt16? = nil
     var supplement: LimitSource?
     var correctionKey: String?
+    var wayID: UInt32?
+    var isRamp = false
     var source: LimitSource? { supplement ?? (isSectionLimit ? .fhwa : nil) }
 
     static func headingDifference(_ a: Double, _ b: Double) -> Double {
@@ -93,7 +95,20 @@ final class DriveRoadMonitor: ObservableObject {
     private var lookAheadSeconds: TimeInterval?
     private var previewTask: Task<Void, Never>?
     private var lastPreviewAttempt = Date.distantPast
-    private var possibleRoadChange: Date?
+    private var possibleRoadChange: DriveRoadReading?
+    private var track: DriveRoadTrack?
+
+    func cameraPreview(for fix: LocationFix) -> DriveCameraPreview? {
+        guard let lookAheadSeconds else { return nil }
+        return track?.cameraPreview(at: fix.timestamp, seconds: lookAheadSeconds)
+    }
+
+    private func setTrack(_ next: DriveRoadTrack?) {
+        possibleRoadChange = nil
+        track = next
+        // Publish after installing progress so the first frame uses the new road.
+        if next != nil || roadAhead != nil { roadAhead = next?.path }
+    }
 
     init(profile: DriveSpeedProfile = .shared,
          loadAhead: @escaping (DriveRoadReading, Double) async throws -> DriveRoadAhead? = DriveRoadAhead.load,
@@ -102,6 +117,13 @@ final class DriveRoadMonitor: ObservableObject {
     }
 
     func update(_ fix: LocationFix, plannedRoad: DriveRoadSpan? = nil, now: Date = Date()) {
+        // Update the lock even if the metadata engine is busy or offline.
+        // Never count the same GPS sample twice as evidence for a turn.
+        if let time = track?.timestamp, fix.timestamp <= time { return }
+        if (-2...10).contains(now.timeIntervalSince(fix.timestamp)), track?.advance(fix) == false {
+            setTrack(nil)
+            lastPreviewAttempt = .distantPast
+        }
         guard fix.isRecordable(now: now), fix.accuracy <= 35,
               now.timeIntervalSince(fix.timestamp) >= -2, now.timeIntervalSince(fix.timestamp) <= 10 else {
             // Don't throw out the last good trace for one noisy GPS sample.
@@ -210,7 +232,7 @@ final class DriveRoadMonitor: ObservableObject {
         previewTask = nil
         lastPreviewAttempt = .distantPast
         possibleRoadChange = nil
-        if value == nil, roadAhead != nil { roadAhead = nil }
+        if value == nil { setTrack(nil) }
         if let currentReading, let fix = fixes.last, currentReading.applies(to: fix) {
             refreshPreview(road: currentReading, fix: fix)
         }
@@ -220,42 +242,52 @@ final class DriveRoadMonitor: ObservableObject {
         guard let lookAheadSeconds, let speed = fix.speed, (DriveFollowCamera.minimumMovingSpeed...70).contains(speed),
               (0...3).contains(fix.timestamp.timeIntervalSince(road.timestamp)) else { return }
         let meters = speed * lookAheadSeconds
-        if let roadAhead {
-            let remaining = roadAhead.remaining(fix)
-            // A highway can turn onto another street without changing IDs.
-            // Once the trace confirms the turn, bypass the refresh cooldown.
-            let turned = remaining == nil && road.applies(to: fix) && travelAgrees(with: road, at: fix)
-            if remaining == nil || !roadAhead.matches(road) {
-                // Wait for another observation if the map match alone changed.
-                if !turned, possibleRoadChange == nil {
-                    possibleRoadChange = road.timestamp
-                    return
-                }
-                if !turned, possibleRoadChange == road.timestamp { return }
-                self.roadAhead = nil
+        if let track {
+            if track.departures > 0 {
+                // An edge ID can change on the same street, or stay the same
+                // through a turn. Require actual movement away from the path.
+                guard track.departures >= 2, road.applies(to: fix),
+                      travelAgrees(with: road, at: fix) else { return }
+                // A pending extension of the old road must not delay a turn.
                 previewTask?.cancel()
                 previewTask = nil
                 lastPreviewAttempt = .distantPast
-            } else if let remaining, remaining > meters + speed * 6 {
+            } else if track.remaining > meters + speed * 6 {
+                // Even repeated nearby edge IDs are not a reason to take an
+                // exit while the trace continues down the current road.
                 possibleRoadChange = nil
                 return
+            } else if !track.path.matches(road) {
+                // A new edge may extend a short path. Confirm its identity
+                // first, then verify its actual geometry before swapping.
+                let prior = possibleRoadChange
+                possibleRoadChange = road
+                guard let prior, road.timestamp > prior.timestamp,
+                      road.timestamp.timeIntervalSince(prior.timestamp) <= 4,
+                      prior.id == road.id || (road.wayID != nil && prior.wayID == road.wayID) else { return }
+                lastPreviewAttempt = .distantPast
             }
         }
         possibleRoadChange = nil
         // Refresh before the horizon runs out. Keep the usable portion on
         // screen until a longer continuation is ready, even on lookup failure.
-        guard previewTask == nil, fix.timestamp.timeIntervalSince(lastPreviewAttempt) >= 4 else { return }
+        let cooldown: TimeInterval = track == nil ? 1 : 4
+        guard previewTask == nil, fix.timestamp.timeIntervalSince(lastPreviewAttempt) >= cooldown else { return }
         lastPreviewAttempt = fix.timestamp
         previewTask = Task {
             let result = try? await loadAhead(road, meters)
             guard !Task.isCancelled else { return }
             previewTask = nil
             guard let result, let latest = fixes.last, let reading, result.matches(reading),
-                  let remaining = result.remaining(latest), remaining > 0 else { return }
-            if let roadAhead, roadAhead.matches(reading), let old = roadAhead.remaining(latest),
-               old >= remaining { return }
-            possibleRoadChange = nil
-            roadAhead = result
+                  let candidate = DriveRoadTrack(path: result, fix: latest) else { return }
+            if let track {
+                if track.departures == 0 {
+                    guard candidate.extends(track) else { return }
+                } else {
+                    guard track.departures >= 2, travelAgrees(with: reading, at: latest) else { return }
+                }
+            }
+            setTrack(candidate)
         }
     }
 
@@ -294,7 +326,7 @@ final class DriveRoadMonitor: ObservableObject {
         previewTask?.cancel(); previewTask = nil; lastPreviewAttempt = .distantPast
         if !keepTrace {
             fixes = []
-            if roadAhead != nil { roadAhead = nil }
+            setTrack(nil)
         }
         generation = UUID(); task?.cancel(); task = nil
         reading = nil; previous = nil; lastAttempt = .distantPast; usesPlannedLimit = false

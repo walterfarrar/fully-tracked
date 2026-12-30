@@ -3,47 +3,45 @@ import MapKit
 import SwiftUI
 import QuartzCore
 
-/// Ease distance along the road, so a speed change follows the bend instead
-/// of cutting across it. Also ease any residual shift when the path changes.
+/// Ease only distance. Every displayed frame samples the matched geometry.
 private struct DriveGhostMotion {
     private var preview: DriveCameraPreview?
     private var meters = 0.0
-    private var correction = DrivePoint(lat: 0, lon: 0)
+    private var returning = false
     private(set) var point: DrivePoint?
 
-    mutating func update(_ next: DriveCameraPreview?, origin: DrivePoint, travel: Double, stopped: Bool) {
-        if next == nil && !stopped {
-            self = DriveGhostMotion()
+    mutating func update(_ next: DriveCameraPreview?, travel: Double, stopped: Bool, wasStopped: Bool) {
+        guard let next else {
+            if stopped { returning = true }
+            else { self = DriveGhostMotion() }
             return
+        }
+        if let point {
+            if let along = next.offset(point, meters + travel) {
+                meters = max(0, along - travel)
+            } else {
+                // A new branch has no valid interpolation from the old one.
+                meters = min(meters, next.meters)
+            }
+        } else {
+            meters = wasStopped ? 0 : next.meters
         }
         preview = next
-        guard let point else {
-            meters = stopped ? 0 : next?.meters ?? 0
-            return
-        }
-        let start = next?.point(meters + travel) ?? origin
-        correction = DrivePoint(lat: point.lat - start.lat, lon: point.lon - start.lon)
+        returning = stopped
     }
 
-    mutating func step(origin: DrivePoint, travel: Double, elapsed: Double) -> Bool {
-        guard preview != nil || point != nil else { return false }
-        let goal = preview?.meters ?? 0
+    mutating func step(travel: Double, elapsed: Double) -> Bool {
+        guard let preview else { return false }
+        let goal = returning ? 0 : preview.meters
         let decay = exp(-elapsed / DriveFollowCamera.blendSeconds)
         meters = goal + (meters - goal) * decay
-        correction.lat *= decay
-        correction.lon *= decay
-        let settled = abs(meters - goal) < 0.25 && hypot(correction.lat, correction.lon) < 0.000002
-        if settled {
-            meters = goal
-            correction = DrivePoint(lat: 0, lon: 0)
+        if returning && meters < 5 {
+            self = DriveGhostMotion()
+            return false
         }
-        guard let preview else {
-            point = settled ? nil : DrivePoint(lat: origin.lat + correction.lat, lon: origin.lon + correction.lon)
-            return !settled
-        }
-        point = preview.point(meters + travel).map {
-            DrivePoint(lat: $0.lat + correction.lat, lon: $0.lon + correction.lon)
-        }
+        let settled = abs(meters - goal) < 0.25
+        if settled { meters = goal }
+        point = preview.point(meters + travel)
         return !settled
     }
 }
@@ -54,6 +52,8 @@ struct DriveFollowMotion {
     private(set) var pose: DriveFollowPose
     private(set) var driver: DrivePoint?
     private var ghostMotion = DriveGhostMotion()
+    private var driverPath: DriveCameraPreview?
+    private var coastHorizon = Self.horizon
     var ghost: DrivePoint? { ghostMotion.point }
     private var target: DriveFollowPose
     private var turnHeading: Double
@@ -76,17 +76,27 @@ struct DriveFollowMotion {
     @discardableResult
     mutating func update(target: DriveFollowPose, preview: DriveCameraPreview? = nil,
                          fix: LocationFix, age: TimeInterval, now: TimeInterval) -> Bool {
-        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
-        let moving = (fix.speed ?? 0) >= DriveFollowCamera.minimumMovingSpeed
+        let locked = preview?.trackedSpeed != nil
+        let measured = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+        let point = locked ? (preview?.point(0) ?? measured) : measured
+        let displaySpeed = preview?.trackedSpeed ?? fix.speed
+        let moving = (displaySpeed ?? 0) >= DriveFollowCamera.minimumMovingSpeed
         // Hold the camera still when successive stopped fixes wander within GPS noise.
-        if !moving, stopped, LocalRouteRefinement.distance(origin, point) < 4 { return false }
+        if !moving, stopped, locked == (driverPath?.trackedSpeed != nil),
+           LocalRouteRefinement.distance(origin, point) < 4 { return false }
         let wasStopped = stopped
         stopped = !moving
         if speed == 0 || now - previousFrame > Self.horizon { previousFrame = now }
         origin = point
         self.target = target
         sampleTime = now - max(0, age)
-        if moving, let speed = fix.speed, speed <= 70, fix.accuracy <= 20,
+        coastHorizon = preview?.coastSeconds ?? Self.horizon
+        if locked {
+            // A tracked path supplies its own direction, even through a bad
+            // GPS heading. Never carry the raw tangent across a curve.
+            speed = displaySpeed ?? 0
+            course = target.heading
+        } else if moving, let speed = fix.speed, speed <= 70, fix.accuracy <= 20,
            let course = fix.course, (0..<360).contains(course), age < Self.horizon {
             self.speed = speed
             self.course = course
@@ -97,7 +107,14 @@ struct DriveFollowMotion {
             speed = 0
             driver = nil
         }
-        ghostMotion.update(preview, origin: point, travel: speed * max(0, age), stopped: stopped || wasStopped)
+        // The snap is display-only. Guidance, speed learning and check-ins
+        // continue to receive the original fix, even during a turn.
+        driverPath = nil
+        if let preview, let snapped = preview.point(0),
+           LocalRouteRefinement.distance(point, snapped) <= min(20, max(12, fix.accuracy)) {
+            driverPath = preview
+        }
+        ghostMotion.update(preview, travel: speed * min(coastHorizon, max(0, age)), stopped: stopped, wasStopped: wasStopped)
         return true
     }
 
@@ -111,8 +128,8 @@ struct DriveFollowMotion {
     mutating func step(at time: TimeInterval) -> Bool {
         let elapsed = max(0, time - previousFrame)
         let age = max(0, time - sampleTime)
-        let travel = min(age, Self.horizon)
-        let delta = min(elapsed, max(0, Self.horizon - max(0, previousFrame - sampleTime)))
+        let travel = min(age, coastHorizon)
+        let delta = min(elapsed, max(0, coastHorizon - max(0, previousFrame - sampleTime)))
         previousFrame = time
         var goal = target
         goal.point = translated(goal.point, seconds: travel)
@@ -130,13 +147,15 @@ struct DriveFollowMotion {
         }
         goal.heading = turnHeading
         pose = DriveFollowCamera.blend(pose, toward: goal, elapsed: dt)
-        if let current = driver {
+        if let driverPath {
+            driver = driverPath.point(speed * travel)
+        } else if let current = driver {
             driver = age >= Self.horizon ? nil : DriveFollowCamera.interpolate(
                 translated(current, seconds: delta), translated(origin, seconds: travel),
                 1 - exp(-elapsed / 0.18))
         }
-        let ghostMoving = ghostMotion.step(origin: origin, travel: speed * travel, elapsed: dt)
-        return driver != nil || ghostMoving || pose != goal || turnHeading != target.heading
+        let ghostMoving = ghostMotion.step(travel: speed * travel, elapsed: dt)
+        return (speed > 0 && age < coastHorizon) || ghostMoving || pose != goal || turnHeading != target.heading
     }
 }
 

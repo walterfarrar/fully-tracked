@@ -189,6 +189,91 @@ final class DriveRoadMonitorTests: XCTestCase {
         monitor.suspend()
     }
 
+    func testLockAdvancesThroughFailedLookupsAndWaitsAtJunction() async throws {
+        let monitor = DriveRoadMonitor(loadAhead: { road, _ in
+            DriveRoadAhead(shape: [road.point, DrivePoint(lat: 0, lon: 24 / 111_320),
+                                  DrivePoint(lat: 48 / 111_320, lon: 24 / 111_320)], roadIDs: [road.id])
+        }, lookup: { samples in
+            guard samples.last?.timestamp == self.start.addingTimeInterval(1) else {
+                throw RoutingFailure("Lookup unavailable")
+            }
+            return self.reading(samples[1])
+        })
+        monitor.setLookAheadSeconds(60)
+        let ready = expectation(description: "Street acquired")
+        let observation = monitor.$roadAhead.compactMap { $0 }.prefix(1).sink { _ in ready.fulfill() }
+        monitor.update(fix(0), now: start)
+        monitor.update(fix(1), now: start.addingTimeInterval(1))
+        await fulfillment(of: [ready], timeout: 2)
+        observation.cancel()
+
+        for second in 2...6 {
+            var sample = fix(Double(second))
+            sample.longitude = 24 / 111_320
+            sample.latitude = Double(second - 2) * 12 / 111_320
+            sample.course = second <= 3 ? 90 : 0 // delayed heading through the bend
+            if second == 4 {
+                sample.longitude += 90 / 111_320
+                sample.accuracy = 65
+                sample.speed = nil
+            }
+            let failed = second == 4 ? nil : expectation(description: "Lookup finished \(second)")
+            let status = monitor.$status.dropFirst().first { $0.contains("Lookup unavailable") }
+                .sink { _ in failed?.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            let preview = try XCTUnwrap(monitor.cameraPreview(for: sample))
+            let driver = try XCTUnwrap(preview.point(0))
+            XCTAssertEqual(driver.lon * 111_320, 24, accuracy: 0.01)
+            XCTAssertEqual(driver.lat * 111_320, Double(second - 2) * 12, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(preview.target).lat * 111_320, 48, accuracy: 0.01)
+            if let failed { await fulfillment(of: [failed], timeout: 2) }
+            status.cancel()
+            XCTAssertNotNil(monitor.cameraPreview(for: sample))
+            if second >= 4 { XCTAssertNil(monitor.limit, "The road lock cannot extend the life of a speed sign") }
+        }
+        monitor.setLookAheadSeconds(nil)
+        XCTAssertNil(monitor.roadAhead)
+        XCTAssertNil(monitor.cameraPreview(for: fix(6)))
+        monitor.suspend()
+    }
+
+    func testParallelRampReadingsCannotStealAMatchedThroughRoad() async throws {
+        var loads = 0
+        let monitor = DriveRoadMonitor(loadAhead: { road, _ in
+            loads += 1
+            return DriveRoadAhead(shape: [road.point, DrivePoint(lat: road.point.lat, lon: 2000 / 111_320)],
+                                  roadIDs: [road.id])
+        }, lookup: { samples in
+            let sample = samples[samples.count - 1]
+            var value = self.reading(sample)
+            if samples.count > 2 {
+                value.id = "ramp"
+                value.isRamp = true
+                value.point.lat = 8 / 111_320
+            }
+            return value
+        })
+        monitor.setLookAheadSeconds(60)
+        let ready = expectation(description: "Main road locked")
+        let observation = monitor.$roadAhead.compactMap { $0 }.prefix(1).sink { _ in ready.fulfill() }
+        monitor.update(fix(0), now: start)
+        monitor.update(fix(1), now: start.addingTimeInterval(1))
+        await fulfillment(of: [ready], timeout: 2)
+        observation.cancel()
+        for second in 2...5 {
+            let sample = fix(Double(second))
+            let processed = expectation(description: "Ramp candidate \(second)")
+            let watch = monitor.$currentReading.first { $0?.timestamp == sample.timestamp }.sink { _ in processed.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            await fulfillment(of: [processed], timeout: 2)
+            watch.cancel()
+            XCTAssertEqual(monitor.roadAhead?.roadIDs, ["road"])
+            XCTAssertEqual(monitor.cameraPreview(for: sample)?.target?.lat, 0)
+        }
+        XCTAssertEqual(loads, 1)
+        monitor.suspend()
+    }
+
     func testConfirmedTurnOnSameHighwayRefreshesImmediately() async {
         let monitor = DriveRoadMonitor(loadAhead: { road, _ in
             guard let end = DriveGeometry.advance(road.point, heading: road.heading, meters: 1500) else { return nil }
@@ -210,6 +295,17 @@ final class DriveRoadMonitorTests: XCTestCase {
         monitor.update(fix(0), now: start)
         monitor.update(fix(1), now: start.addingTimeInterval(1))
         await fulfillment(of: [east], timeout: 2)
+        var first = fix(2)
+        first.longitude = fix(1).longitude
+        first.latitude = -12 / 111_320.0
+        first.course = 180
+        let processed = expectation(description: "First southbound fix")
+        let sample = monitor.$currentReading.first { $0?.timestamp == first.timestamp }.sink { _ in processed.fulfill() }
+        monitor.update(first, now: first.timestamp)
+        await fulfillment(of: [processed], timeout: 2)
+        sample.cancel()
+        monitor.update(first, now: first.timestamp)
+        XCTAssertEqual(monitor.cameraPreview(for: first)?.target?.lat, 0, "A repeated fix is not a second vote")
         var turn = fix(3)
         turn.longitude = fix(1).longitude
         turn.latitude = -24 / 111_320.0

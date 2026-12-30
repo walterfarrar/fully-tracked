@@ -3,6 +3,17 @@ import XCTest
 @testable import FullyTracked
 
 final class SpeedPackTests: XCTestCase {
+    func testOlderDownloadCannotUndoNewBundledCoverage() {
+        func pack(_ day: String, hash: String) -> SpeedPack {
+            SpeedPack(id: "alabama-overture", region: "alabama", kind: .overture, format: 1, bytes: 24,
+                      sha256: hash, builtAt: "2026-12-\(day)T12:00:00.000000+00:00", attribution: "", url: nil)
+        }
+        let old = pack("27", hash: "a"), updated = pack("30", hash: "b")
+        XCTAssertFalse(old.improves(updated))
+        XCTAssertTrue(updated.improves(old))
+        XCTAssertFalse(updated.improves(updated))
+    }
+
     func testBundledAlabamaSourcesMatchMetadata() throws {
         let url = try XCTUnwrap(Bundle.main.url(forResource: "included-speeds", withExtension: "json"))
         let packs = try JSONDecoder().decode([SpeedPack].self, from: Data(contentsOf: url))

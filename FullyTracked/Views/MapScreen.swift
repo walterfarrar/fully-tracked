@@ -160,10 +160,9 @@ private struct LiveCheckInMap: View {
             .onChange(of: roadMonitor.currentReading?.timestamp) { _, _ in
                 if let reading = roadMonitor.currentReading { guidance.acceptLiveRoadLimit(reading) }
             }
-            .onReceive(roadMonitor.$roadAhead) { road in
-                // @Published emits before roadMonitor.roadAhead has been updated.
+            .onReceive(roadMonitor.$roadAhead) { _ in
                 if follow, navigation.driveMode, !guidance.active, let fix = liveLocation.fix {
-                    followDrive(fix, road: road)
+                    followDrive(fix)
                 }
             }
     }
@@ -518,7 +517,7 @@ private struct LiveCheckInMap: View {
 
     private func followLatestLocation() {
         if navigation.driveMode || guidance.active {
-            if let fix = liveLocation.fix { followDrive(fix, road: roadMonitor.roadAhead) }
+            if let fix = liveLocation.fix { followDrive(fix) }
             return
         }
         camera.stop()
@@ -531,18 +530,21 @@ private struct LiveCheckInMap: View {
         }
     }
 
-    private func followDrive(_ fix: LocationFix, road: DriveRoadAhead?) {
+    private func followDrive(_ fix: LocationFix) {
         let now = Date()
         let age = now.timeIntervalSince(fix.timestamp)
+        let preview = guidance.active ? guidance.cameraPreview(fix: fix, roadAhead: nil)
+            : roadMonitor.cameraPreview(for: fix)
         guard scenePhase == .active, navigation.screen == .map,
-              fix.isRecordable(now: now), fix.accuracy <= 35, (-2...10).contains(age) else {
+              (-2...10).contains(age),
+              preview?.trackedSpeed != nil || (fix.isRecordable(now: now) && fix.accuracy <= 35) else {
             camera.stop()
             return
         }
         let user = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let heading = guidance.active && !guidance.arrived ? guidance.heading : driveHeading
-        let preview = guidance.cameraPreview(fix: fix, roadAhead: road)
-        let target = DriveFollowCamera.pose(user: user, ahead: preview?.target, fallbackHeading: heading, speed: fix.speed)
+        let target = DriveFollowCamera.pose(user: preview?.point(0) ?? user, ahead: preview?.target,
+                                            fallbackHeading: heading, speed: preview?.trackedSpeed ?? fix.speed)
         camera.follow(target, preview: preview, fix: fix, age: age, current: viewport.camera)
     }
 

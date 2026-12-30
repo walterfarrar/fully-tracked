@@ -159,7 +159,8 @@ enum DriveGeometry {
     }
 
     static func match(_ point: DrivePoint, shape: [DrivePoint], distances: [Double],
-                      near progress: Double?, forward: Double = 500, course: Double? = nil) -> Match? {
+                      near progress: Double?, forward: Double = 500, course: Double? = nil,
+                      expected: Double? = nil) -> Match? {
         guard shape.count >= 2, distances.count == shape.count else { return nil }
         let scale = max(0.01, cos(point.lat * .pi / 180))
         var best: Match?
@@ -177,11 +178,13 @@ enum DriveGeometry {
             let separation = hypot(ax + t * dx, ay + t * dy)
             let heading = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
             let difference = course.map { abs(($0 - heading + 540).truncatingRemainder(dividingBy: 360) - 180) } ?? 0
-            let score = separation + (difference > 90 ? 50 : 0)
+            let along = distances[i] + t * (distances[i + 1] - distances[i])
+            // Prefer the expected part of a loop when it passes the same spot twice.
+            let continuity = expected.map { abs(along - $0) * 0.25 } ?? 0
+            let score = separation + (difference > 90 ? 50 : 0) + continuity
             if score < bestScore {
                 bestScore = score
-                best = Match(progress: distances[i] + t * (distances[i + 1] - distances[i]),
-                             separation: separation, heading: heading, segment: i)
+                best = Match(progress: along, separation: separation, heading: heading, segment: i)
             }
         }
         return best
@@ -193,19 +196,28 @@ enum DriveGeometry {
 struct DriveCameraPreview {
     let meters: Double
     let point: (Double) -> DrivePoint?
+    let offset: (DrivePoint, Double) -> Double?
+    let trackedSpeed: Double?
+    let coastSeconds: TimeInterval
     var target: DrivePoint? { point(meters) }
 
-    init(meters: Double, shape: [DrivePoint], distances: [Double], progress: Double, limit: Double) {
+    init(meters: Double, shape: [DrivePoint], distances: [Double], progress: Double, limit: Double,
+         trackedSpeed: Double? = nil, coastSeconds: TimeInterval = 1.25) {
+        self.trackedSpeed = trackedSpeed
+        self.coastSeconds = coastSeconds
         let available = max(0, min(limit, (distances.last ?? 0) - progress))
         self.meters = min(meters, available)
         point = { distance in
-            DriveGeometry.point(at: progress + min(distance, available), shape: shape, distances: distances)
+            DriveGeometry.point(at: progress + min(max(0, distance), available), shape: shape, distances: distances)
         }
-    }
-
-    init(meters: Double, origin: DrivePoint, course: Double) {
-        self.meters = meters
-        point = { DriveGeometry.advance(origin, heading: course, meters: $0) }
+        // Re-anchor the old ghost by distance on the new path. Blending
+        // latitude/longitude across different paths cuts through the bend.
+        offset = { previous, expected in
+            guard let match = DriveGeometry.match(previous, shape: shape, distances: distances,
+                    near: progress + min(expected, available), forward: 80),
+                  match.separation <= 5 else { return nil }
+            return max(0, min(available, match.progress - progress))
+        }
     }
 }
 
@@ -485,16 +497,16 @@ final class DriveNavigation: ObservableObject {
     /// Aim at the same instruction as the banner. A check-in can be beyond
     /// that turn, so only the camera and ghost stop there.
     func cameraPreview(fix: LocationFix, roadAhead: DriveRoadAhead?) -> DriveCameraPreview? {
-        guard let speed = fix.speed, (DriveFollowCamera.minimumMovingSpeed...70).contains(speed),
-              usable(fix, now: fix.timestamp) else { return nil }
-        let meters = speed * DriveFollowCamera.lookAheadSeconds
+        let speed = fix.speed ?? 0
+        guard (0...70).contains(speed), usable(fix, now: fix.timestamp) else { return nil }
+        // Keep the car anchored to an already matched street at a light.
+        let meters = speed >= DriveFollowCamera.minimumMovingSpeed ? speed * DriveFollowCamera.lookAheadSeconds : 0
         if let route, lastFixAt == fix.timestamp, !arrived, !rerouting, offRouteCount == 0 {
             return DriveCameraPreview(meters: meters, shape: route.shape, distances: distances,
                                       progress: progress, limit: turnMeters)
         }
-        if !active, let preview = roadAhead?.cameraPreview(fix, meters: meters) { return preview }
-        guard let course = fix.course, (0..<360).contains(course) else { return nil }
-        return DriveCameraPreview(meters: meters, origin: DrivePoint(lat: fix.latitude, lon: fix.longitude), course: course)
+        // An unverified GPS tangent is not a road. Wait for the next match.
+        return active ? nil : roadAhead?.cameraPreview(fix, meters: meters)
     }
 
     func projectedPoint(fix: LocationFix?, now: Date, seconds: TimeInterval,

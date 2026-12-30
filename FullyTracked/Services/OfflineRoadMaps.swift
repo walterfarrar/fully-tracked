@@ -156,7 +156,7 @@ final class OfflineRoadMaps: ObservableObject {
     var speedUpdates: [SpeedPack] {
         speedPacks.filter { pack in
             let current = installedSpeeds.first { $0.id == pack.id }
-            return current?.sha256 != pack.sha256 && (installedSpeeds.contains { $0.region == pack.region }
+            return pack.improves(current) && (installedSpeeds.contains { $0.region == pack.region }
                 || installed.contains { $0.id == pack.region })
         }
     }
@@ -175,7 +175,7 @@ final class OfflineRoadMaps: ObservableObject {
 
     func download(_ region: OfflineRoadRegion) {
         let packs = speedPacks.filter { pack in
-            pack.region == region.id && !installedSpeeds.contains { $0.sha256 == pack.sha256 && $0.id == pack.id }
+            pack.region == region.id && pack.improves(installedSpeeds.first { $0.id == pack.id })
         }
         start(regions: [region], speeds: packs, automatic: false)
     }

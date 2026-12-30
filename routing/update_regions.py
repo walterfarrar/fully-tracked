@@ -22,7 +22,7 @@ def revision_for(kind, config, pbf, digest, work):
         return version, "US DOT / FHWA HPMS " + version[:4], lambda: rows(state, work)
     if kind == "overture":
         release = sources.overture_release()
-        return release, "Overture Maps Foundation, OpenStreetMap contributors · ODbL", lambda: sources.overture(release, state)
+        return release + "-v2", "Overture Maps Foundation, OpenStreetMap contributors · ODbL", lambda: sources.overture(release, state)
     if kind == "urban":
         rule = config["urban"]
         release = sources.overture_release()

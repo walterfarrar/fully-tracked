@@ -39,12 +39,15 @@ targets:
           - Info.plist
           - FullyTracked.entitlements
           - Resources/alabama-hpms-2024.bin
+          - Resources/alabama-drive.bin
           - Resources/alabama-fhwa.bin
           - Resources/alabama-overture.bin
           - Resources/alabama-urban.bin
           - Resources/included-speeds.json
           - Resources/check-in-map-style.json
       - path: FullyTracked/Resources/alabama-hpms-2024.bin
+        buildPhase: resources
+      - path: FullyTracked/Resources/alabama-drive.bin
         buildPhase: resources
       - path: FullyTracked/Resources/alabama-fhwa.bin
         buildPhase: resources

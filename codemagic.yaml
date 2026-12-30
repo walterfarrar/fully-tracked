@@ -14,6 +14,9 @@ workflows:
     instance_type: mac_mini_m2
     environment:
       xcode: latest
+    cache:
+      cache_paths:
+        - ~/Library/Caches/org.swift.swiftpm
     triggering:
       events:
         - push
@@ -36,6 +39,7 @@ workflows:
             -scheme FullyTracked \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            -showBuildTimingSummary \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             2>&1 | tee build/logs/ios-verify-build.log
@@ -53,6 +57,9 @@ workflows:
     name: iOS TestFlight Build
     max_build_duration: 60
     instance_type: mac_mini_m2
+    cache:
+      cache_paths:
+        - ~/Library/Caches/org.swift.swiftpm
     integrations:
       app_store_connect: Codemagic
     environment:
