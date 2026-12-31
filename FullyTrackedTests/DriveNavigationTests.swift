@@ -480,6 +480,53 @@ final class DriveNavigationTests: XCTestCase {
         }
     }
 
+    func testSphereSpectrumFollowsRoadTimeToAFork() throws {
+        let now = Date()
+        // The fork is only 100 m away across the field, but 700 m by road.
+        let shape = [point(0), point(300), point(300, north: 100), point(0, north: 100)]
+        let distances = DriveGeometry.distances(shape)
+        let pose = DriveFollowCamera.pose(user: point(0), ahead: shape.last, fallbackHeading: 90, speed: 10)
+        let sample = fix(0, at: now, speed: 10)
+        for seconds in [70.0, 60, 50, 40, 30, 20, 10, 0] {
+            let preview = DriveCameraPreview(meters: 600, shape: shape, distances: distances,
+                                            progress: 700 - 10 * seconds, limit: .infinity, trackedSpeed: 10)
+            var motion = DriveFollowMotion(start: pose, now: 0)
+            motion.update(target: pose, preview: preview, fix: sample, age: 0, now: 0)
+            _ = motion.step(at: 0)
+            XCTAssertEqual(motion.secondsToEnd, seconds, accuracy: 0.001)
+            let far = DriveHorizon.sixty.secondsAhead(untilEnd: motion.secondsToEnd)
+            let near = DriveHorizon.thirty.secondsAhead(untilEnd: motion.secondsToEnd)
+            XCTAssertEqual(far, min(60, seconds), accuracy: 0.001)
+            XCTAssertEqual(near, min(30, seconds), accuracy: 0.001)
+            if seconds <= 60 {
+                XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost60), shape[3]), 0.01)
+            }
+            if seconds <= 30 {
+                XCTAssertEqual(motion.ghost30, motion.ghost60)
+                XCTAssertEqual(DriveHorizon.color(at: near), DriveHorizon.color(at: far))
+            }
+        }
+    }
+
+    func testSphereColorsBlendBetweenTenSecondStops() {
+        let red = DriveHorizon.color(at: 0)
+        let green = DriveHorizon.color(at: 30)
+        let violet = DriveHorizon.color(at: 60)
+        XCTAssertGreaterThan(red.x, max(red.y, red.z))
+        XCTAssertGreaterThan(green.y, max(green.x, green.z))
+        XCTAssertGreaterThan(violet.z, violet.x)
+        XCTAssertGreaterThan(violet.x, violet.y)
+        for start in stride(from: 0.0, to: 60, by: 10) {
+            let a = DriveHorizon.color(at: start)
+            let b = DriveHorizon.color(at: start + 10)
+            XCTAssertNotEqual(a, b)
+            let middle = DriveHorizon.color(at: start + 5)
+            for channel in 0..<3 {
+                XCTAssertEqual(middle[channel], (a[channel] + b[channel]) / 2, accuracy: 0.0001)
+            }
+        }
+    }
+
     func testGhostCoastsWithDriverButNeverPastTheVerifiedEnd() throws {
         let now = Date(), navigation = DriveNavigation(profile: profile)
         let pose = DriveFollowCamera.pose(user: point(0), ahead: point(600), fallbackHeading: 90, speed: 10)
@@ -490,8 +537,10 @@ final class DriveNavigationTests: XCTestCase {
         let preview = navigation.cameraPreview(fix: sample, roadAhead: road)
         motion.update(target: pose, preview: preview, fix: sample, age: 0.3, now: 0)
         XCTAssertTrue(motion.step(at: 0.5))
+        XCTAssertEqual(motion.secondsToEnd, 59.7, accuracy: 0.001)
         XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon * 111_320, 605, accuracy: 0.01)
         _ = motion.step(at: 2)
+        XCTAssertEqual(motion.secondsToEnd, 59.25, accuracy: 0.001)
         XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon * 111_320, 605, accuracy: 0.01)
     }
 
@@ -667,6 +716,7 @@ final class DriveNavigationTests: XCTestCase {
         _ = motion.step(at: 0)
         XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), point(600)), 0.01)
         XCTAssertEqual(motion.ghost60, target)
+        XCTAssertEqual(motion.secondsToEnd, 50, accuracy: 0.01)
         let timer = CheckInTimerState(anchor: later, intervalMinutes: 1, now: later)
         let checkIn = try XCTUnwrap(navigation.checkInProjection(fix: beforeTurn, timer: timer, now: later))
         XCTAssertLessThan(LocalRouteRefinement.distance(checkIn, point(800, north: 100)), 0.01)
@@ -677,6 +727,7 @@ final class DriveNavigationTests: XCTestCase {
         motion.update(target: pose, preview: close, fix: approaching, age: 0, now: 30)
         for frame in 1...180 { _ = motion.step(at: 30 + Double(frame) / 30) }
         XCTAssertEqual(motion.ghost30, motion.ghost60)
+        XCTAssertEqual(motion.secondsToEnd, 18.75, accuracy: 0.01)
         XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), shape[1]), 0.01)
         let afterTurn = fix(800, at: later.addingTimeInterval(55), north: 50, speed: 10, course: 0)
         navigation.update(afterTurn, now: afterTurn.timestamp)

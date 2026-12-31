@@ -54,6 +54,12 @@ final class DriveSpeedProfile: ObservableObject {
         var delta: Double // m/s above/below the posted limit
         var seconds: Double
     }
+    enum Context: String, CaseIterable {
+        case day = "Day", night = "Night", wetDay = "Wet day", dryDay = "Dry day"
+        case wetNight = "Wet night", dryNight = "Dry night"
+        func key(_ kind: DriveRoadKind) -> String { kind.rawValue + "." + rawValue }
+    }
+    @Published var weather = DriveWeather()
     @Published private(set) var averages: [String: Average] = [:]
     private let preferences: UserDefaults
     private var unsavedSeconds = 0.0
@@ -62,38 +68,107 @@ final class DriveSpeedProfile: ObservableObject {
         self.preferences = preferences
         if let data = preferences.data(forKey: Self.key),
            let saved = try? JSONDecoder().decode([String: Average].self, from: data) {
-            averages = saved.filter { DriveRoadKind(rawValue: $0.key) != nil && $0.value.delta.isFinite
+            let keys = Set(DriveRoadKind.allCases.flatMap { kind in
+                [kind.rawValue] + Context.allCases.map { $0.key(kind) }
+            })
+            averages = saved.filter { keys.contains($0.key) && $0.value.delta.isFinite
                 && abs($0.value.delta) <= 40 && $0.value.seconds.isFinite && $0.value.seconds > 0 }
         }
     }
 
-    func record(kind: DriveRoadKind, speed: Double, limit: Double, seconds: Double) {
+    func record(kind: DriveRoadKind, speed: Double, limit: Double, seconds: Double, fix: LocationFix? = nil) {
         guard speed.isFinite, limit.isFinite, seconds.isFinite,
               speed >= 2, speed <= 70, limit > 0, limit <= 70, seconds >= 1, seconds <= 10,
               abs(speed - limit) <= 40 else { return }
-        let old = averages[kind.rawValue] ?? Average(delta: 0, seconds: 0)
-        // Keep adapting after ten hours of samples in a category.
-        let weight = min(old.seconds, 36_000)
-        averages[kind.rawValue] = Average(delta: (old.delta * weight + (speed - limit) * seconds) / (weight + seconds),
-                                          seconds: weight + seconds)
+        var keys = [kind.rawValue]
+        if let fix {
+            let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
+            let day = DriveWeather.daylight(at: point, time: fix.timestamp)
+            keys.append((day ? Context.day : .night).key(kind))
+            // Never train a dry sample from missing radar or a forecast.
+            if let wet = weather.observation(at: point, time: fix.timestamp) {
+                let context: Context = day ? (wet ? .wetDay : .dryDay) : (wet ? .wetNight : .dryNight)
+                keys.append(context.key(kind))
+            }
+        }
+        var updated = averages
+        for key in keys {
+            let old = updated[key] ?? Average(delta: 0, seconds: 0)
+            let weight = min(old.seconds, 36_000)
+            updated[key] = Average(delta: (old.delta * weight + (speed - limit) * seconds) / (weight + seconds),
+                                   seconds: weight + seconds)
+        }
+        averages = updated
         unsavedSeconds += seconds
         if unsavedSeconds >= 30 { flush() }
     }
 
-    func expectedSpeed(for span: DriveRoadSpan) -> Double {
+    func expectedSpeed(for span: DriveRoadSpan, day: Bool? = nil, wetChance: Double? = nil) -> Double {
         guard let limit = span.limit else { return span.routerSpeed }
-        return max(2, min(70, limit + (averages[span.kind.rawValue]?.delta ?? 0)))
+        var delta = averages[span.kind.rawValue]?.delta ?? 0
+        // Ease in a more specific average over its first minute of observations.
+        func blended(_ context: Context, fallback: Double) -> Double {
+            guard let sample = averages[context.key(span.kind)] else { return fallback }
+            return fallback + (sample.delta - fallback) * min(1, sample.seconds / 60)
+        }
+        if let day {
+            delta = blended(day ? .day : .night, fallback: delta)
+            if let wetChance {
+                let wet = blended(day ? .wetDay : .wetNight, fallback: delta)
+                let dry = blended(day ? .dryDay : .dryNight, fallback: delta)
+                delta = dry + (wet - dry) * wetChance
+            }
+        }
+        return max(2, min(70, limit + delta))
     }
 
-    func estimatedSeconds(for route: DriveRoute, after progress: Double = 0, totalMeters: Double? = nil) -> Double {
-        let total = totalMeters ?? DriveGeometry.distances(route.shape).last ?? 0
+    func estimatedSeconds(for route: DriveRoute, after progress: Double = 0, totalMeters: Double? = nil,
+                          distances known: [Double]? = nil, departure: Date = Date()) -> Double {
+        let distances = known ?? DriveGeometry.distances(route.shape)
+        let total = totalMeters ?? distances.last ?? 0
         guard total > 0 else { return route.seconds }
         let remaining = max(0, total - progress)
         var seconds = route.seconds * remaining / total
+        let hasConditions = averages.keys.contains { $0.contains(".") }
+        if !hasConditions {
+            for span in route.roads where span.routerSpeed > 0 && span.limit != nil {
+                let length = max(0, span.end - max(progress, span.start))
+                seconds += length / expectedSpeed(for: span) - length / span.routerSpeed
+            }
+            return max(0, seconds)
+        }
+        var elapsed = 0.0, cursor = progress, sampleEnd = progress
+        var day: Bool?, wet: Double?
+        let cruise = route.roads.reduce(0.0) { sum, span in
+            sum + (span.routerSpeed > 0 ? max(0, span.end - span.start) / span.routerSpeed : 0)
+        }
+        let delayPerMeter = max(0, route.seconds - cruise) / total
         for span in route.roads {
-            let length = max(0, span.end - max(span.start, progress))
-            guard length > 0, span.routerSpeed > 0, span.limit != nil else { continue }
-            seconds += length / expectedSpeed(for: span) - length / span.routerSpeed
+            var start = max(span.start, progress)
+            guard span.end.isFinite, span.end > start, span.routerSpeed > 0 else { continue }
+            elapsed += max(0, start - cursor) * route.seconds / total
+            while start < span.end {
+                // Share a condition sample across short edges, but split long
+                // highway stretches so one storm doesn't affect the whole trip.
+                if start >= sampleEnd {
+                    sampleEnd = start + 2_000
+                    let mid = (start + min(total, sampleEnd)) / 2
+                    day = nil
+                    wet = nil
+                    if let point = DriveGeometry.point(at: mid, shape: route.shape, distances: distances) {
+                        let arrival = departure.addingTimeInterval(elapsed + (mid - start) / span.routerSpeed)
+                        day = DriveWeather.daylight(at: point, time: arrival)
+                        wet = weather.wetChance(at: point, arrival: arrival, departure: departure)
+                    }
+                }
+                let end = min(span.end, sampleEnd)
+                let length = end - start
+                let travel = length / expectedSpeed(for: span, day: day, wetChance: wet)
+                seconds += travel - length / span.routerSpeed
+                elapsed += travel + length * delayPerMeter
+                start = end
+            }
+            cursor = span.end
         }
         // Preserve the engine's modeled turn/delay time while replacing only
         // known-limit cruising times. Unknown limits retain the engine estimate.
@@ -195,6 +270,7 @@ enum DriveGeometry {
 /// camera target without running navigation or road matching on every frame.
 struct DriveCameraPreview {
     let meters: Double
+    let availableMeters: Double
     let point: (Double) -> DrivePoint?
     let offset: (DrivePoint, Double) -> Double?
     let trackedSpeed: Double?
@@ -206,6 +282,7 @@ struct DriveCameraPreview {
         self.trackedSpeed = trackedSpeed
         self.coastSeconds = coastSeconds
         let available = max(0, min(limit, (distances.last ?? 0) - progress))
+        availableMeters = available
         self.meters = min(meters, available)
         point = { distance in
             DriveGeometry.point(at: progress + min(max(0, distance), available), shape: shape, distances: distances)
@@ -398,7 +475,7 @@ final class DriveNavigation: ObservableObject {
             return (points[index + 1], offset)
         }
         remainingMeters = distances.last ?? 0
-        remainingSeconds = profile.estimatedSeconds(for: value, totalMeters: distances.last)
+        remainingSeconds = profile.estimatedSeconds(for: value, distances: distances)
         let next = value.maneuvers.first { $0.distance > 8 }
         instruction = next?.instruction ?? "Continue to your destination"
         turnMeters = next?.distance ?? remainingMeters
@@ -444,7 +521,7 @@ final class DriveNavigation: ObservableObject {
         limit = spanIndex.flatMap { route.roads[$0].limit }
         if match.separation <= 15 { learn(fix, spanIndex: spanIndex, route: route) }
         else { previous = nil }
-        remainingSeconds = profile.estimatedSeconds(for: route, after: progress, totalMeters: distances.last)
+        refreshEstimate(now: now)
         if remainingMeters <= 35, let end = route.shape.last, LocalRouteRefinement.distance(point, end) <= 35 {
             arrived = true; remainingMeters = 0; remainingSeconds = 0; instruction = "You have arrived"; status = ""
             profile.flush(); if voiceEnabled { voice.say(instruction) }; return
@@ -464,6 +541,11 @@ final class DriveNavigation: ObservableObject {
         }
     }
 
+    func refreshEstimate(now: Date = Date()) {
+        guard let route, !arrived else { return }
+        remainingSeconds = profile.estimatedSeconds(for: route, after: progress, distances: distances, departure: now)
+    }
+
     func checkSignal(now: Date = Date()) {
         guard active, !arrived, let lastFixAt, now.timeIntervalSince(lastFixAt) > 10 else { return }
         previous = nil; speed = nil; limit = nil; voice.stop()
@@ -479,7 +561,7 @@ final class DriveNavigation: ObservableObject {
         // Do not spread a nearby road's sign across another road or the trip.
         route.roads[index].limit = posted
         self.route = route; limit = posted
-        remainingSeconds = profile.estimatedSeconds(for: route, after: progress, totalMeters: distances.last)
+        refreshEstimate(now: reading.timestamp)
     }
 
     /// Project from the time of the fix so a delayed sample doesn't pull the
@@ -562,7 +644,7 @@ final class DriveNavigation: ObservableObject {
               speed >= 2, previousSpeed >= 2,
               !route.maneuvers.contains(where: { abs($0.distance - progress) < 40 }) else { return }
         profile.record(kind: route.roads[spanIndex].kind, speed: (speed + previousSpeed) / 2, limit: limit,
-                       seconds: fix.timestamp.timeIntervalSince(previous.fix.timestamp))
+                       seconds: fix.timestamp.timeIntervalSince(previous.fix.timestamp), fix: fix)
     }
 
     private func recalculate(from point: DrivePoint, now: Date) {

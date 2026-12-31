@@ -7,6 +7,9 @@ struct MapSettingsView: View {
     @Binding var driveMode: Bool
     var current: DrivePoint?
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
+    @AppStorage("map.rain") private var showRain = false
+    @AppStorage("drive.weatherEstimates") private var useWeather = true
+    @ObservedObject private var tracker = LocationTracker.shared
     @ObservedObject private var speedProfile = DriveSpeedProfile.shared
     @ObservedObject private var roadMaps = OfflineRoadMaps.shared
     @Environment(\.dismiss) private var dismiss
@@ -14,9 +17,15 @@ struct MapSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Check-ins") {
+                    Text(tracker.statusLine).font(.footnote)
+                    if !tracker.lastEvent.isEmpty { Text(tracker.lastEvent).font(.footnote) }
+                    Text("Tap the countdown to check in now. Tap a cell at street zoom to review or clear it. Darker counties and states have more check-ins.").font(.footnote)
+                }
+                weatherSettings
                 Section("Driving") {
                     Toggle("Drive mode", isOn: $driveMode)
-                    Text("The teal sphere looks up to 30 seconds ahead and the violet sphere up to 60 seconds. They wait at the next turn or the end of the known road.")
+                    Text("Green shows 30 seconds ahead and violet shows 60. At a turn or fork the spheres wait, shifting through the rainbow toward red as you approach.")
                         .font(.footnote)
                     Toggle("Spoken directions", isOn: $guidance.voiceEnabled)
                     Toggle("Camera warning and shutter sounds", isOn: $cameraSounds)
@@ -44,6 +53,7 @@ struct MapSettingsView: View {
                     }
                     .onChange(of: model.radiusMiles) { _, _ in model.nearby(current) }
                     Text(model.cameraStatus).font(.footnote)
+                    if model.showCameras && model.showCameraAim { Text(model.cameraAimStatus).font(.footnote) }
                     Button("Refresh cameras now") { model.nearby(current, force: true) }
                     Text("Nearby cameras refresh as you move and every ten minutes while the map is open. US and Canadian camera data refreshes hourly online. The download time shows when this phone saved the data. Crowdsourced maps can miss new cameras. Camera zones estimate 80 m reach and 70° spread. Unknown headings use a circular zone.")
                         .font(.footnote)
@@ -67,14 +77,14 @@ struct MapSettingsView: View {
                 }
                 Section("Learned driving speeds") {
                     if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }
-                    Text("Your speed and posted limits are read during route navigation and free drive. Accurate moving readings teach your average difference from the limit for each road type, and these averages adjust arrival estimates. Only aggregate averages are saved on this phone.").font(.footnote)
+                    Text("Drive learns your difference from posted limits by road type, daylight and precipitation. Only averages and sample durations are saved on this phone.").font(.footnote)
                     ForEach(DriveRoadKind.allCases, id: \.self) { kind in
-                        HStack {
-                            Text(kind.title)
-                            Spacer()
-                            if let average = speedProfile.averages[kind.rawValue] {
-                                Text(String(format: "%+.1f mph", average.delta * 2.23694))
-                            } else { Text("Posted limit").foregroundStyle(Theme.muted) }
+                        DisclosureGroup {
+                            ForEach(DriveSpeedProfile.Context.allCases, id: \.self) { context in
+                                LabeledContent(context.rawValue, value: difference(context.key(kind)))
+                            }
+                        } label: {
+                            LabeledContent(kind.title, value: difference(kind.rawValue))
                         }
                     }
                     Button("Reset learned speeds", role: .destructive) { speedProfile.reset() }
@@ -88,6 +98,22 @@ struct MapSettingsView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onChange(of: roadMaps.activeID) { _, _ in model.invalidate(clearPoints: true); roadMonitor.suspend() }
         }
+    }
+
+    private var weatherSettings: some View {
+        Section("Weather") {
+            Toggle("Show rain radar", isOn: $showRain)
+            Text("The cloud button shows the latest US precipitation scan in local time. Blue through red indicates increasing precipitation. Gray means coverage is missing. Radar can include snow or ice.").font(.footnote)
+            Link("NOAA MRMS via Iowa Environmental Mesonet", destination: URL(string: "https://mesonet.agron.iastate.edu/ogc/")!)
+            Toggle("Use weather for driving estimates", isOn: $useWeather)
+            Text("Drive can use radar even when the overlay is hidden. For hourly forecasts, it requests areas along the route from Apple Weather, rounded to a tenth of a degree. Day and night work offline.").font(.footnote)
+            WeatherAttributionView()
+        }
+    }
+
+    private func difference(_ key: String) -> String {
+        guard let average = speedProfile.averages[key] else { return "—" }
+        return String(format: "%+.1f mph", average.delta * 2.23694)
     }
 
     private func optionBinding(_ keyPath: WritableKeyPath<DriveOptions, Bool>) -> Binding<Bool> {

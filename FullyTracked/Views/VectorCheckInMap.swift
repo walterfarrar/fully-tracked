@@ -27,8 +27,10 @@ struct VectorCheckInMap: UIViewRepresentable {
     let location: DrivePoint?
     let ghost30: DrivePoint?
     let ghost60: DrivePoint?
+    let secondsToEnd: TimeInterval
     let driveBarTop: CGFloat?
     let driveMode: Bool
+    let rainScan: RainScan?
     let window: CheckInCellWindow?
     let heat: RegionalHeat?
     let cones: [CameraAimCone]
@@ -104,6 +106,7 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var drivePadding: UIEdgeInsets?
         private var viewportPending = false
         private var style: MLNStyle?
+        private var rainScan: RainScan?
         private var cellWindowID: UUID?
         private var regionalGridID: UUID?
         private var driveMode = false
@@ -115,7 +118,7 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var previousHandles: [DriveRouteHandle] = []
         private var locationPin: MapPin?
         private weak var positionPuck: PositionPuck?
-        private var spherePins: [DriveSphere: MapPin] = [:]
+        private var spherePins: [DriveHorizon: MapPin] = [:]
         private var cameraPins: [String: MapPin] = [:]
         private var routePins: [String: MapPin] = [:]
         private weak var handlePan: UIPanGestureRecognizer?
@@ -232,15 +235,19 @@ struct VectorCheckInMap: UIViewRepresentable {
         func updateLayers(in style: MLNStyle) {
             if self.style !== style {
                 self.style = style
+                rainScan = nil
                 cellWindowID = nil
                 regionalGridID = nil
                 routeID = nil
                 coneIDs = []
                 predicted = nil
             }
+            // The bundled layers may still be loading during updateUIView.
+            if rainScan != input.rainScan, let cones = style.layer(withIdentifier: "camera-cones") {
+                updateRain(in: style, below: cones)
+            }
 
-            // MapLibre blends the layers at fractional zoom levels. A legend
-            // change must never clear or re-encode either side of a fade.
+            // Keep both sides of the fractional zoom fade loaded.
             let windowID = input.window?.layers.isEmpty == false ? input.window?.id : nil
             if cellWindowID != windowID || driveMode != input.driveMode {
                 cellWindowID = windowID
@@ -273,6 +280,21 @@ struct VectorCheckInMap: UIViewRepresentable {
                 let features = input.predictedCell.map { [polygon(coordinates: $0.coordinates)] } ?? []
                 setFeatures(features, on: "predicted-cell", in: style)
             }
+        }
+
+        private func updateRain(in style: MLNStyle, below cones: MLNStyleLayer) {
+            if let layer = style.layer(withIdentifier: "rain-radar") { style.removeLayer(layer) }
+            if let source = style.source(withIdentifier: "rain-radar") { style.removeSource(source) }
+            rainScan = input.rainScan
+            guard let rainScan else { return }
+            // Reuse each timestamped mosaic at street zoom. The source grid
+            // is about 1 km, so more detailed tiles add no radar resolution.
+            let source = MLNRasterTileSource(identifier: "rain-radar", tileURLTemplates: [rainScan.template],
+                                             options: [.tileSize: 256, .maximumZoomLevel: 8])
+            style.addSource(source)
+            let layer = MLNRasterStyleLayer(identifier: "rain-radar", source: source)
+            layer.rasterOpacity = NSExpression(forConstantValue: 0.52)
+            style.insertLayer(layer, below: cones)
         }
 
         private func updateCells(in style: MLNStyle) {
@@ -353,16 +375,19 @@ struct VectorCheckInMap: UIViewRepresentable {
 
         private func updateSpheres(on map: MLNMapView) {
             guard input.ghost30 != nil || input.ghost60 != nil || !spherePins.isEmpty else { return }
-            func place(_ sphere: DriveSphere, at point: DrivePoint?) {
+            func place(_ horizon: DriveHorizon, at point: DrivePoint?) {
                 guard let point else {
-                    if let pin = spherePins.removeValue(forKey: sphere) { map.removeAnnotation(pin) }
+                    if let pin = spherePins.removeValue(forKey: horizon) { map.removeAnnotation(pin) }
                     return
                 }
-                if let pin = spherePins[sphere] {
+                let seconds = horizon.secondsAhead(untilEnd: input.secondsToEnd)
+                if let pin = spherePins[horizon], case .sphere(let sphere) = pin.kind {
+                    // A sphere waiting at a turn changes color in place.
+                    sphere.update(seconds: seconds)
                     pin.move(to: point.coordinate)
                 } else {
-                    let pin = MapPin(kind: .sphere(sphere), coordinate: point.coordinate)
-                    spherePins[sphere] = pin
+                    let pin = MapPin(kind: .sphere(DriveSphere(seconds: seconds)), coordinate: point.coordinate)
+                    spherePins[horizon] = pin
                     map.addAnnotation(pin)
                 }
             }
@@ -529,27 +554,50 @@ struct VectorCheckInMap: UIViewRepresentable {
 }
 
 /// Fixed-size, front-facing markers. Only the driver's puck tilts with the map.
-private enum DriveSphere {
-    case thirty, sixty
+@MainActor
+private final class DriveSphere {
     static let size: CGFloat = 14
+    private weak var globe: CAGradientLayer?
+    private weak var view: UIView?
+    private var seconds: TimeInterval
 
-    @MainActor func configure(_ view: UIView) {
-        // Broad, colored light across the face and soft falloff at the rim.
-        let colors: [UIColor] = self == .thirty
-            ? [UIColor(red: 0.27, green: 0.81, blue: 0.74, alpha: 1),
-               UIColor(red: 0.04, green: 0.59, blue: 0.56, alpha: 1),
-               UIColor(red: 0.01, green: 0.29, blue: 0.32, alpha: 1)]
-            : [UIColor(red: 0.69, green: 0.57, blue: 0.96, alpha: 1),
-               UIColor(red: 0.49, green: 0.33, blue: 0.81, alpha: 1),
-               UIColor(red: 0.26, green: 0.15, blue: 0.51, alpha: 1)]
+    init(seconds: TimeInterval) { self.seconds = seconds }
+
+    func update(seconds: TimeInterval) {
+        guard seconds != self.seconds else { return }
+        let updateLabel = seconds.rounded() != self.seconds.rounded()
+        self.seconds = seconds
+        if updateLabel { view?.accessibilityLabel = label }
+        if let globe { shade(globe) }
+    }
+
+    private var label: String { "Drive forecast, \(Int(seconds.rounded())) seconds ahead" }
+
+    private func shade(_ globe: CAGradientLayer) {
+        let base = DriveHorizon.color(at: seconds)
+        let light = base + (SIMD3<Double>(repeating: 1) - base) * 0.31
+        let colors = [light, base, base * 0.52].map {
+            UIColor(red: CGFloat($0.x), green: CGFloat($0.y), blue: CGFloat($0.z), alpha: 1).cgColor
+        }
+        // The display link already interpolates time. Avoid a second layer
+        // animation that would leave the color lagging behind the driver.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        globe.colors = colors
+        CATransaction.commit()
+    }
+
+    func configure(_ view: UIView) {
+        self.view = view
         let globe = CAGradientLayer()
+        self.globe = globe
         globe.frame = view.bounds
         globe.cornerRadius = Self.size / 2
         globe.masksToBounds = true
         globe.type = .radial
         globe.startPoint = CGPoint(x: 0.34, y: 0.28)
         globe.endPoint = CGPoint(x: 1, y: 0.94)
-        globe.colors = colors.map(\.cgColor)
+        shade(globe)
         globe.locations = [0, 0.55, 1]
         let falloff = CAGradientLayer()
         falloff.frame = globe.bounds
@@ -567,8 +615,7 @@ private enum DriveSphere {
         view.layer.shadowRadius = 1.5
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = true
-        let seconds = self == .thirty ? 30 : 60
-        view.accessibilityLabel = "Drive forecast, up to \(seconds) seconds ahead"
+        view.accessibilityLabel = label
     }
 }
 

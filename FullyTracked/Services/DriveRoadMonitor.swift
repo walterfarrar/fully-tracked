@@ -217,7 +217,7 @@ final class DriveRoadMonitor: ObservableObject {
               fix.course.flatMap({ course in old.fix.course.map { DriveRoadReading.headingDifference(course, $0) <= 20 } }) == true
         else { return }
         profile.record(kind: value.kind, speed: (speed + oldSpeed) / 2, limit: limit,
-                       seconds: fix.timestamp.timeIntervalSince(old.fix.timestamp))
+                       seconds: fix.timestamp.timeIntervalSince(old.fix.timestamp), fix: fix)
     }
 
     func setPreviewDeadline(_ deadline: Date?) {

@@ -70,7 +70,7 @@ struct CheckInCellWindow {
     }
 }
 
-/// SwiftUI owns the legend, viewport window and journal selection.
+/// SwiftUI owns the viewport window and journal selection.
 struct CheckInMapCanvas: View {
     @ObservedObject var camera: DriveMapCamera
     let viewport: CheckInMapViewport
@@ -80,6 +80,7 @@ struct CheckInMapCanvas: View {
     @ObservedObject var privacy: PrivacyMapModel
     var navigationRoute: DriveRoute? = nil
     var driveMode = false
+    var rainScan: RainScan?
     var driveBarTop: CGFloat?
     var location: DrivePoint?
     var accessibilityLabel: String
@@ -88,16 +89,10 @@ struct CheckInMapCanvas: View {
     @State private var mapFailed = false
     @State private var level = HeatLevel.cell
     @State private var heat: RegionalHeat?
-    @State private var heatFailed = false
     @State private var prepareRegions = false
 
     private var regionalGridID: UUID? {
         prepareRegions && !driveMode && !grid.points.isEmpty ? grid.id : nil
-    }
-
-    private var layer: RegionalHeat.Layer? {
-        guard let heat, heat.gridID == grid.id else { return nil }
-        return level == .county ? heat.county : heat.state
     }
 
     private var displayedRoute: DriveRoute? {
@@ -105,49 +100,10 @@ struct CheckInMapCanvas: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            canvas
-            if !driveMode, !grid.cells.isEmpty {
-                legend.font(Theme.font(14)).foregroundStyle(Theme.muted)
-            }
-        }
-        .task(id: regionalGridID) {
+        canvas.task(id: regionalGridID) {
             guard let id = regionalGridID, heat?.gridID != id else { return }
-            heatFailed = false
-            do {
-                let result = try await RegionalHeatIndex.shared.summarize(gridID: id, points: grid.points)
-                if !Task.isCancelled { heat = result }
-            } catch {
-                if !Task.isCancelled { heatFailed = true }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var legend: some View {
-        if level == .cell {
-            Text("Tap a cell to clear its check-ins.")
-        } else if let layer {
-            let title = level == .county ? "County" : "State"
-            if layer.maximum == 0 {
-                Text("Check-ins outside U.S. boundaries appear as dots.")
-            } else if layer.maximum == 1 {
-                Text(level == .county ? "1 check-in per visited county" : "1 check-in per visited state")
-            } else {
-                let capped = layer.maximum == layer.cap
-                HStack(spacing: 8) {
-                    Text("\(title) check-ins")
-                    Text("1")
-                    LinearGradient(colors: [MapRGB.regional(0).color, MapRGB.regional(1).color],
-                                   startPoint: .leading, endPoint: .trailing)
-                        .frame(maxWidth: 90).frame(height: 9).clipShape(Capsule())
-                    Text("\(layer.maximum)\(capped ? "+" : "")")
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(title) heat map. Darkest shade at \(layer.maximum)\(capped ? " or more" : "") check-ins.")
-            }
-        } else {
-            Text(heatFailed ? "Regional map unavailable. Zoom in for cells." : "Loading regional map…")
+            let result = try? await RegionalHeatIndex.shared.summarize(gridID: id, points: grid.points)
+            if !Task.isCancelled { heat = result }
         }
     }
 
@@ -158,8 +114,10 @@ struct CheckInMapCanvas: View {
             location: camera.driver ?? location,
             ghost30: driveMode && follow ? camera.ghost30 : nil,
             ghost60: driveMode && follow ? camera.ghost60 : nil,
+            secondsToEnd: camera.secondsToEnd,
             driveBarTop: driveMode && follow ? driveBarTop : nil,
             driveMode: driveMode,
+            rainScan: rainScan,
             window: window,
             heat: !driveMode && heat?.gridID == grid.id ? heat : nil,
             cones: privacy.showCameras && privacy.showCameraAim ? privacy.cameraAimCones : [],

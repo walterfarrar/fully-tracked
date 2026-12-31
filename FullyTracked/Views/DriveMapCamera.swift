@@ -3,6 +3,27 @@ import MapKit
 import SwiftUI
 import QuartzCore
 
+enum DriveHorizon: Int {
+    case thirty = 30, sixty = 60
+
+    func secondsAhead(untilEnd seconds: TimeInterval) -> TimeInterval {
+        min(Double(rawValue), max(0, seconds))
+    }
+
+    // Ten seconds per interval, from arrival to a full minute of open road.
+    private static let spectrum: [SIMD3<Double>] = [
+        SIMD3(0.90, 0.12, 0.12), SIMD3(0.99, 0.44, 0.05), SIMD3(0.98, 0.81, 0.04),
+        SIMD3(0.10, 0.70, 0.24), SIMD3(0.06, 0.49, 0.95), SIMD3(0.27, 0.22, 0.76),
+        SIMD3(0.63, 0.25, 0.88)
+    ]
+
+    static func color(at seconds: TimeInterval) -> SIMD3<Double> {
+        let position = DriveHorizon.sixty.secondsAhead(untilEnd: seconds) / 10
+        let i = min(Int(position), spectrum.count - 2)
+        return spectrum[i] + (spectrum[i + 1] - spectrum[i]) * (position - Double(i))
+    }
+}
+
 /// Ease only distance. Every displayed frame samples the matched geometry.
 private struct DriveGhostMotion {
     private var preview: DriveCameraPreview?
@@ -58,6 +79,8 @@ struct DriveFollowMotion {
     private var farMotion = DriveGhostMotion()
     private var driverPath: DriveCameraPreview?
     private var coastHorizon = Self.horizon
+    private var secondsAtFix = TimeInterval.infinity
+    private(set) var secondsToEnd = TimeInterval.infinity
     var ghost30: DrivePoint? { nearMotion.point }
     var ghost60: DrivePoint? { farMotion.point }
     private var target: DriveFollowPose
@@ -86,6 +109,13 @@ struct DriveFollowMotion {
         let point = locked ? (preview?.point(0) ?? measured) : measured
         let displaySpeed = preview?.trackedSpeed ?? fix.speed
         let moving = (displaySpeed ?? 0) >= DriveFollowCamera.minimumMovingSpeed
+        // Both spheres share the same road endpoint or next maneuver. Use
+        // its full along-road distance, before capping either forecast.
+        if moving, let preview, let displaySpeed {
+            secondsAtFix = preview.availableMeters / displaySpeed
+        } else {
+            secondsAtFix = secondsToEnd
+        }
         // Hold the camera still when successive stopped fixes wander within GPS noise.
         if !moving, stopped, locked == (driverPath?.trackedSpeed != nil),
            LocalRouteRefinement.distance(origin, point) < 4 { return false }
@@ -123,7 +153,7 @@ struct DriveFollowMotion {
         // the nearer sphere at 30 seconds, not halfway to the turn.
         let travel = speed * min(coastHorizon, max(0, age))
         nearMotion.update(preview, travel: travel, stopped: stopped, wasStopped: wasStopped,
-                          maxMeters: max(0, displaySpeed ?? 0) * 30)
+                          maxMeters: max(0, displaySpeed ?? 0) * Double(DriveHorizon.thirty.rawValue))
         farMotion.update(preview, travel: travel, stopped: stopped, wasStopped: wasStopped)
         return true
     }
@@ -139,6 +169,9 @@ struct DriveFollowMotion {
         let elapsed = max(0, time - previousFrame)
         let age = max(0, time - sampleTime)
         let travel = min(age, coastHorizon)
+        // Count down only while the displayed driver is advancing. A GPS
+        // outage must freeze the colors along with the markers.
+        secondsToEnd = max(0, secondsAtFix - (speed > 0 ? travel : 0))
         let delta = min(elapsed, max(0, coastHorizon - max(0, previousFrame - sampleTime)))
         previousFrame = time
         var goal = target
@@ -182,6 +215,7 @@ final class DriveMapCamera: ObservableObject {
     private(set) var driver: DrivePoint?
     private(set) var ghost30: DrivePoint?
     private(set) var ghost60: DrivePoint?
+    var secondsToEnd: TimeInterval { motion?.secondsToEnd ?? .infinity }
     private var motion: DriveFollowMotion?
     private var link: CADisplayLink?
 

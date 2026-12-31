@@ -15,8 +15,7 @@ struct MapScreen: View {
                   let latitude = entry.latitude, let longitude = entry.longitude else { return false }
             return latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
         }
-        LiveCheckInMap(entries: points, grid: CheckInGrid.make(from: points),
-                       lastCheckInAt: points.lazy.map(\.occurredAt).max())
+        LiveCheckInMap(entries: points, grid: CheckInGrid.make(from: points))
     }
 }
 
@@ -28,7 +27,6 @@ private struct LiveCheckInMap: View {
     @ObservedObject private var liveLocation = LocationTracker.shared.liveMapLocation
     let entries: [JournalEntry]
     let grid: CheckInGrid
-    let lastCheckInAt: Date?
     @State private var follow = true
     @State private var camera = DriveMapCamera()
     @State private var viewport = CheckInMapViewport()
@@ -45,6 +43,10 @@ private struct LiveCheckInMap: View {
     @StateObject private var roadMonitor = DriveRoadMonitor()
     @StateObject private var cameraAlerts = DriveCameraAlerts()
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
+    @AppStorage("map.rain") private var showRain = false
+    @AppStorage("drive.weatherEstimates") private var useWeather = true
+    @State private var rainScan: RainScan?
+    @State private var radarUnavailable = false
     @State private var driveHeading = 0.0
     @State private var driveMapTop: CGFloat = 0
     @State private var destinationTop: CGFloat?
@@ -58,17 +60,12 @@ private struct LiveCheckInMap: View {
 
     private var checkInCount: Int { entries.count }
 
-    private var countLabel: String {
-        switch checkInCount {
-        case 0: ""
-        case 1: "1 check-in"
-        default: "\(checkInCount) check-ins"
-        }
-    }
-
     var body: some View {
-        mapLayout
+        weatherMap
             .toolbarVisibility(navigation.driveMode ? .hidden : .visible, for: .tabBar)
+            .alert("Unable to clear check-ins", isPresented: Binding(
+                get: { !clearError.isEmpty }, set: { if !$0 { clearError = "" } }
+            )) { Button("OK", role: .cancel) {} } message: { Text(clearError) }
             .confirmationDialog(
                 clearTitle,
                 isPresented: Binding(
@@ -98,6 +95,8 @@ private struct LiveCheckInMap: View {
             .onAppear(perform: appeared)
             .onDisappear {
                 guidance.stop(); cameraAlerts.stop(); roadMonitor.suspend(); privacy.monitorCameras = false
+                rainScan = nil
+                speedProfile.weather = DriveWeather()
                 projectedCell = nil
                 camera.stop()
                 navigation.driveMode = false; tracker.setMapVisible(false)
@@ -167,6 +166,77 @@ private struct LiveCheckInMap: View {
             }
     }
 
+    private struct TileRequest: Equatable {
+        let scan: RainScan
+        let key: RainTile.Key
+    }
+
+    // SwiftUI cancels the work on tab changes, backgrounding and reroutes.
+    // Neither the camera display link nor individual GPS fixes poll a server.
+    private var weatherMap: some View {
+        let visible = scenePhase == .active && navigation.screen == .map
+        let routes = guidance.route.map { [$0] } ?? privacy.routes
+        let drivingWeather = visible && useWeather && (navigation.driveMode || !routes.isEmpty)
+        let polling = visible && (showRain || drivingWeather)
+        let tile: TileRequest? = {
+            guard drivingWeather, let rainScan, let point = currentDrivePoint ?? routes.first?.shape.first,
+                  let key = RainTile.Key(point) else { return nil }
+            return TileRequest(scan: rainScan, key: key)
+        }()
+        let forecastRoutes = drivingWeather ? routes : []
+        return mapLayout
+            .task(id: polling) {
+                guard polling else { rainScan = nil; radarUnavailable = false; return }
+                if rainScan?.fresh(at: Date()) == false { rainScan = nil }
+                while !Task.isCancelled {
+                    let latest = try? await RainScan.latest()
+                    guard !Task.isCancelled else { return }
+                    if let latest, latest.date >= (rainScan?.date ?? .distantPast) {
+                        if latest != rainScan { rainScan = latest }
+                    } else if rainScan?.fresh(at: Date()) != true { rainScan = nil }
+                    radarUnavailable = rainScan == nil
+                    try? await Task.sleep(for: .seconds(90))
+                }
+            }
+            .task(id: tile) {
+                guard let tile else {
+                    if !speedProfile.weather.tiles.isEmpty {
+                        speedProfile.weather.tiles = []
+                        guidance.refreshEstimate()
+                    }
+                    return
+                }
+                for delay in [0, 20, 45] {
+                    if delay != 0 { try? await Task.sleep(for: .seconds(delay)) }
+                    guard !Task.isCancelled else { return }
+                    if let result = try? await RainTile.load(key: tile.key, scan: tile.scan) {
+                        guard !Task.isCancelled else { return }
+                        speedProfile.weather.tiles = [result]
+                        guidance.refreshEstimate()
+                        return
+                    }
+                }
+            }
+            .task(id: forecastRoutes.map(\.id)) {
+                repeat {
+                    let progress = guidance.active ? guidance.progress : 0
+                    let points = DriveForecast.samples(for: forecastRoutes, after: progress)
+                    var forecasts = speedProfile.weather.forecasts.filter {
+                        points.contains($0.point) && Date().timeIntervalSince($0.fetched) < 1800
+                    }
+                    for point in points where !forecasts.contains(where: { $0.point == point }) {
+                        guard !Task.isCancelled else { return }
+                        if let forecast = try? await DriveForecast.fetch(point) { forecasts.append(forecast) }
+                    }
+                    guard !Task.isCancelled else { return }
+                    speedProfile.weather.forecasts = forecasts
+                    guidance.refreshEstimate()
+                    if points.isEmpty { return }
+                    try? await Task.sleep(for: .seconds(forecasts.count == points.count ? 1800 : 300))
+                } while !Task.isCancelled
+            }
+    }
+
     @ViewBuilder
     private var mapLayout: some View {
         if navigation.driveMode { driveLayout }
@@ -174,29 +244,39 @@ private struct LiveCheckInMap: View {
     }
 
     private var standardLayout: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            if checkInCount == 0 && !guidance.active {
-                Text("Allow location to center this map. Visited cells darken with each check-in.")
-                    .font(Theme.font(15))
-                    .foregroundStyle(Theme.muted)
+        VStack(spacing: 8) {
+            ZStack(alignment: .top) {
+                mapCanvas
+                HStack(alignment: .top, spacing: 6) {
+                    checkInRing
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Button { navigation.driveMode = true } label: {
+                                Label("Drive", systemImage: "car.fill")
+                                    .font(Theme.font(15, weight: .medium))
+                                    .padding(.horizontal, 14).frame(height: 48)
+                                    .foregroundStyle(Theme.background)
+                                    .background(Theme.accent, in: Capsule())
+                            }
+                            settingsButton
+                        }
+                        Button(action: toggleFollow) {
+                            Image(systemName: follow ? "location.fill" : "location")
+                                .font(.system(size: 20)).frame(width: 48, height: 48)
+                                .foregroundStyle(follow ? Theme.accent : Theme.ink)
+                                .background(Theme.surface, in: Circle())
+                        }
+                        .accessibilityLabel(follow ? "Stop following location" : "Follow my location")
+                        rainButton
+                    }
+                }
+                .padding(12)
             }
-            controls
-            if !guidance.active {
-                Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
-                    .font(Theme.font(12)).foregroundStyle(Theme.muted)
-            }
-            mapCanvas
-            routeSummary
-            if privacy.showCameras && privacy.showCameraAim {
-                Text(privacy.cameraAimStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
-            }
-            if !guidance.active { checkInStatus }
-            WeatherAttributionView()
+            if privacy.activeRoute != nil { routeSummary.padding(.horizontal, 12) }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 18)
-        .padding(.bottom, 8)
+        .padding(8)
+        .foregroundStyle(Theme.ink)
         .background(Theme.background)
     }
 
@@ -204,6 +284,7 @@ private struct LiveCheckInMap: View {
         CheckInMapCanvas(camera: camera, viewport: viewport, follow: $follow,
             grid: grid, projectedCell: projectedCell, privacy: privacy, navigationRoute: guidance.route,
             driveMode: navigation.driveMode,
+            rainScan: showRain ? rainScan : nil,
             driveBarTop: destinationTop.map { $0 - driveMapTop },
             location: liveLocation.fix?.isRecordable() == true ? currentDrivePoint : nil,
             accessibilityLabel: mapAccessLabel) { cell in
@@ -248,6 +329,7 @@ private struct LiveCheckInMap: View {
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 HStack {
+                    rainButton
                     Spacer()
                     Button { follow = true; followLatestLocation(); tracker.refreshMapLocation() } label: {
                         Label("Recenter", systemImage: "location.fill")
@@ -286,13 +368,6 @@ private struct LiveCheckInMap: View {
                 .accessibilityLabel("Search destinations and navigation")
                 if privacy.activeRoute != nil { routeSummary }
             }
-            HStack(spacing: 8) {
-                if guidance.active, let strategy = guidance.route?.cameraStrategy {
-                    Text(strategy.title).foregroundStyle(Theme.accent).fixedSize()
-                }
-                Text(privacy.cameraStatus).foregroundStyle(Theme.muted).lineLimit(2)
-            }
-            .font(Theme.font(11))
         }
         .padding(.horizontal, 16).padding(.vertical, guidance.active ? 12 : 16)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
@@ -346,40 +421,30 @@ private struct LiveCheckInMap: View {
         .accessibilityLabel("Map settings")
     }
 
-    private var header: some View {
-        HStack(alignment: .lastTextBaseline) {
-            Text("Map")
-                .font(Theme.font(28, weight: .medium))
-                .foregroundStyle(Theme.ink)
-            Spacer()
-            settingsButton
-            Text(countLabel)
-                .font(Theme.font(12))
-                .tracking(1)
-                .textCase(.uppercase)
-                .foregroundStyle(Theme.muted)
-        }
-    }
-
-    private var controls: some View {
-        HStack(spacing: 8) {
-            CapsuleButton(title: guidance.active ? "Recenter" : "Follow me", filled: follow, action: toggleFollow)
-            if guidance.active {
-                Button { guidance.voiceEnabled.toggle() } label: {
-                    Image(systemName: guidance.voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+    private var rainButton: some View {
+        Button { showRain.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: showRain ? "cloud.rain.fill" : "cloud.rain")
+                    .font(.system(size: 21))
+                if showRain {
+                    if let rainScan {
+                        Text(rainScan.date, style: .time).monospacedDigit()
+                    } else if radarUnavailable {
+                        Text("Unavailable")
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
                 }
-                .accessibilityLabel(guidance.voiceEnabled ? "Mute directions" : "Unmute directions")
-                Spacer()
-                CapsuleButton(title: "End", filled: false, action: stopNavigation)
-            } else {
-                CapsuleButton(title: tracker.checkingIn ? "Checking in" : "Check in now", filled: false) {
-                    tracker.checkInNow()
-                }
-                .disabled(tracker.checkingIn)
-                .opacity(tracker.checkingIn ? 0.45 : 1)
-                CapsuleButton(title: "Drive", filled: false) { navigation.driveMode = true }
             }
+            .font(Theme.font(12, weight: .medium))
+            .padding(.horizontal, showRain ? 12 : 0)
+            .frame(minWidth: 48, minHeight: 48)
+            .foregroundStyle(showRain ? Theme.background : Theme.ink)
+            .background(showRain ? Theme.accent : Theme.surface, in: Capsule())
         }
+        .accessibilityLabel(showRain ? "Hide rain radar" : "Show rain radar")
+        .accessibilityValue(showRain ? (rainScan?.date.formatted(date: .omitted, time: .shortened)
+                                       ?? (radarUnavailable ? "Unavailable" : "Loading")) : "Off")
     }
 
     @ViewBuilder
@@ -396,38 +461,9 @@ private struct LiveCheckInMap: View {
             }
             .font(Theme.font(14))
             if !guidance.status.isEmpty { Text(guidance.status).font(Theme.font(12)) }
-            Text(route.usesReasonableAvoidance ? route.cameraTradeoffSummary + (route.isFallback ? " " + route.fallbackSummary : "") : route.isFallback ? route.fallbackSummary : "Drag + handles to change route. Camera coverage may be incomplete.")
-                .font(Theme.font(12)).foregroundStyle(Theme.muted)
-        } else if !privacy.routeStatus.isEmpty && !privacy.busy {
-            Text(privacy.routeStatus).font(Theme.font(12)).foregroundStyle(Theme.muted)
-        }
-    }
-
-    @ViewBuilder
-    private var checkInStatus: some View {
-        if !clearError.isEmpty {
-            Text(clearError)
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.danger)
-        }
-        if follow, let fix = liveLocation.fix {
-            (Text("Latest location: ") + Text(fix.timestamp, style: .relative) + Text(" ago"))
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.muted)
-        }
-        if let lastCheckInAt {
-            (Text("Last saved check-in: ") + Text(lastCheckInAt, style: .relative) + Text(" ago"))
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.muted)
-        } else {
-            Text("No saved check-ins yet.")
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.muted)
-        }
-        if !tracker.lastEvent.isEmpty {
-            Text(tracker.lastEvent)
-                .font(Theme.font(14))
-                .foregroundStyle(Theme.muted)
+            if route.isFallback {
+                Text(route.fallbackSummary).font(Theme.font(12)).foregroundStyle(Theme.danger)
+            }
         }
     }
 
