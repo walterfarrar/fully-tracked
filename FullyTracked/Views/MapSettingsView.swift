@@ -9,6 +9,7 @@ struct MapSettingsView: View {
     @AppStorage("drive.cameraSounds.v1") private var cameraSounds = true
     @AppStorage("map.rain") private var showRain = false
     @AppStorage("drive.weatherEstimates") private var useWeather = true
+    @AppStorage(LiveSpeedLimits.preference) private var onlineLimits = true
     @ObservedObject private var tracker = LocationTracker.shared
     @ObservedObject private var speedProfile = DriveSpeedProfile.shared
     @ObservedObject private var roadMaps = OfflineRoadMaps.shared
@@ -61,6 +62,15 @@ struct MapSettingsView: View {
                 }
                 Section("Speed limits") {
                     Text(roadMonitor.status).font(.footnote)
+                    Toggle("Look up missing limits online", isOn: $onlineLimits)
+                        .onChange(of: onlineLimits) { _, enabled in
+                            if !enabled { Task { await LiveSpeedLimits.shared.cancelDownloads() } }
+                        }
+                    Text("When a limit is missing, Drive requests a small map area from Esri and U.S. DOT. Your approximate area is visible to those services. Matching happens on this phone. Cached roads work offline for up to 30 days.").font(.footnote)
+                    Button("Clear cached speed areas") {
+                        Task { await LiveSpeedLimits.shared.clear() }
+                    }
+                    Link("OpenStreetMap highways via Esri", destination: URL(string: "https://www.arcgis.com/home/item.html?id=7afec250e02845868db89c83949a672f")!)
                     if let reading = roadMonitor.currentReading, let key = reading.correctionKey,
                        (roadMonitor.speed ?? .infinity) < 1, abs(reading.timestamp.timeIntervalSinceNow) < 30 {
                         Menu("Save posted limit for this direction") {
@@ -77,14 +87,16 @@ struct MapSettingsView: View {
                 }
                 Section("Learned driving speeds") {
                     if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }
-                    Text("Drive learns your difference from posted limits by road type, daylight and precipitation. Only averages and sample durations are saved on this phone.").font(.footnote)
+                    Text("Drive learns your difference from posted limits by road type, daylight and precipitation. When the limit is missing, Drive saves your average moving speed separately for arrival estimates. Only averages and sample durations are saved on this phone.").font(.footnote)
                     ForEach(DriveRoadKind.allCases, id: \.self) { kind in
                         DisclosureGroup {
+                            LabeledContent("Without a mapped limit", value: cruiseSpeed(kind) ?? "—")
                             ForEach(DriveSpeedProfile.Context.allCases, id: \.self) { context in
                                 LabeledContent(context.rawValue, value: difference(context.key(kind)))
                             }
                         } label: {
-                            LabeledContent(kind.title, value: difference(kind.rawValue))
+                            LabeledContent(kind.title, value: speedProfile.averages[kind.rawValue] == nil
+                                ? (cruiseSpeed(kind).map { "Avg \($0)" } ?? "—") : difference(kind.rawValue))
                         }
                     }
                     Button("Reset learned speeds", role: .destructive) { speedProfile.reset() }
@@ -109,6 +121,11 @@ struct MapSettingsView: View {
             Text("Drive can use radar even when the overlay is hidden. For hourly forecasts, it requests areas along the route from Apple Weather, rounded to a tenth of a degree. Day and night work offline.").font(.footnote)
             WeatherAttributionView()
         }
+    }
+
+    private func cruiseSpeed(_ kind: DriveRoadKind) -> String? {
+        guard let sample = speedProfile.cruising[kind.rawValue] else { return nil }
+        return String(format: "%.1f mph", sample.speed / 0.44704)
     }
 
     private func difference(_ key: String) -> String {

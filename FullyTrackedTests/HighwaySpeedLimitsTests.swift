@@ -207,6 +207,14 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         road.kind = .local
         XCTAssertNil(index.reading(fixes: fixes, road: road, overture: true),
                      "A local frontage street must not inherit a primary highway's sign")
+        var serviceData = data
+        serviceData[22] = 4
+        let service = try XCTUnwrap(HighwaySpeedLimits(data: serviceData))
+        XCTAssertNil(service.reading(fixes: fixes, road: road, overture: true))
+        XCTAssertNil(service.reading(fixes: fixes, overture: true))
+        road.kind = .service
+        XCTAssertNil(index.reading(fixes: fixes, road: road, overture: true))
+        XCTAssertEqual(service.reading(fixes: fixes, road: road, overture: true)?.limit, 30 * 0.44704)
         data[4] = 2
         segment(x: 7840, mph: 40)
         XCTAssertNil(try XCTUnwrap(HighwaySpeedLimits(data: data)).reading(fixes: fixes))

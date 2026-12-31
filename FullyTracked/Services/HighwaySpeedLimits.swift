@@ -74,20 +74,26 @@ struct HighwaySpeedLimits {
             // Overture uses our own class codes. Keep motorway and arterial
             // signs off frontage streets. Secondary roads are classified as
             // local by Valhalla and highway by the bundled OSM graph.
-            if overture {
+            if overture && system == 4 {
+                // This code is exclusive to service streets in Overture packs.
+                // Never project a service-road sign onto an adjacent main road.
+                guard kind == .service else { return true }
+            } else if overture {
                 switch kind {
+                case .service, .dirt: return true
                 case .interstate where system != 1,
                      .highway where ![2, 3, 5].contains(system),
                      .local where system < 5, .neighborhood where system != 7,
                      nil where system < 5: return true
                 default: break
                 }
-            }
-            switch kind {
-            case .service, .dirt: return true
-            case .neighborhood where system < 5, .local where system < 3,
-                 .interstate where system > 3, .highway where system > 5: return true
-            default: break
+            } else {
+                switch kind {
+                case .service, .dirt: return true
+                case .neighborhood where system < 5, .local where system < 3,
+                     .interstate where system > 3, .highway where system > 5: return true
+                default: break
+                }
             }
             let ax = (a.lon - point.lon) * scale, ay = a.lat - point.lat
             let dx = (b.lon - a.lon) * scale, dy = b.lat - a.lat

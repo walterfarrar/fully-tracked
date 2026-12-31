@@ -63,6 +63,26 @@ final class DriveNavigationTests: XCTestCase {
         XCTAssertEqual(profile.estimatedSeconds(for: route), 110, accuracy: 0.001, "Never apply a learned offset to an unknown limit")
     }
 
+    func testCruiseAffectsOnlyUnmarkedRoadsOfTheSameKind() {
+        var trip = route()
+        trip.roads[0].limit = nil
+        trip.roads[0].kind = .neighborhood
+        profile.recordCruise(kind: .neighborhood, speed: 0, seconds: 10)
+        XCTAssertTrue(profile.cruising.isEmpty)
+        for _ in 0..<30 { profile.recordCruise(kind: .neighborhood, speed: 12, seconds: 10) }
+        XCTAssertEqual(profile.estimatedSeconds(for: trip), 1000 / 12.0 + 10, accuracy: 0.01)
+        XCTAssertNil(trip.roads[0].limit)
+        trip.roads[0].missingLimit = false
+        XCTAssertEqual(profile.expectedSpeed(for: trip.roads[0]), 10)
+        trip.roads[0].missingLimit = true
+        trip.roads[0].kind = .local
+        XCTAssertEqual(profile.expectedSpeed(for: trip.roads[0]), 10)
+        trip.roads[0].kind = .neighborhood
+        trip.roads[0].limit = 8
+        XCTAssertEqual(profile.expectedSpeed(for: trip.roads[0]), 8)
+        XCTAssertTrue(profile.averages.isEmpty)
+    }
+
     func testBadSamplesAndStopsDoNotCorruptCruisingAverages() {
         for (speed, limit, duration) in [(Double.nan, 10.0, 2.0), (12, 0, 2), (0, 10, 2), (12, 10, 0), (12, 10, 20), (100, 10, 2)] {
             profile.record(kind: .local, speed: speed, limit: limit, seconds: duration)

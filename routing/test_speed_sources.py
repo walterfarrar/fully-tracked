@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 import shapely as geo
 
-from build_speed_limits import ROOT
+from build_speed_limits import ROOT, route_ids
 import speed_sources as sources
-from update_regions import refresh
+from update_regions import REGIONS, refresh
 from urban_defaults import runs, street_key
 
 
@@ -31,13 +31,50 @@ class SpeedSourcesTests(unittest.TestCase):
         self.assertEqual([row["f_system"] for row in limits], [7, 7, 3, 2, 1])
         self.assertTrue(all(row["speed_limit"] == 25 for row in limits))
 
-    def test_only_unconditional_whole_road_limits(self):
+    def test_only_unambiguous_passenger_limits(self):
         rule = {"max_speed": {"value": 35, "unit": "mph"}}
-        self.assertEqual(sources.explicit([rule]), 35)
-        for invalid in [[], None, [rule, rule], [dict(rule, between=[.1, .9])],
+        truck = {"when": {"mode": ["hgv"]}, "max_speed": {"value": 25, "unit": "mph"}}
+        self.assertEqual(sources.speed_zones([rule, truck]), [(0, 1, 35)])
+        for invalid in [[], None, [rule, rule], [dict(rule, between=[.1, .9]), rule],
+                        [dict(rule, between=[-.1, .9])], [dict(rule, between=[.8, .7])],
                         [dict(rule, when={"heading": "forward"})], [dict(rule, when={"during": "Mo-Fr"})],
                         [dict(rule, is_max_speed_variable=True)], [{"max_speed": {"value": 80, "unit": "km/h"}}]]:
-            self.assertIsNone(sources.explicit(invalid))
+            self.assertFalse(sources.speed_zones(invalid))
+
+    def test_limits_follow_wgs84_distance_around_a_bend_and_leave_gaps(self):
+        shape = geo.LineString([(-86, 32), (-85.99, 32), (-85.99, 32.01)])
+        rules = [{"max_speed": {"value": mph, "unit": "mph"}, "between": span}
+                 for mph, span in [(25, [.5, .8]), (45, [0, .5]), (35, [.9, 1])]]
+        first, second, last = sources.zone_lines(shape, sources.speed_zones(rules))
+        self.assertEqual([first[0], second[0], last[0]], [45, 25, 35])
+        self.assertEqual(first[1][1], (-85.99, 32))
+        self.assertEqual(first[1][-1], second[1][0])
+        self.assertAlmostEqual(first[1][-1][1], 32.00074, places=5)
+        self.assertLess(second[1][-1][1], last[1][0][1])
+        self.assertEqual(last[1][-1], shape.coords[-1])
+
+    def test_large_pack_ids_are_reused_only_on_distant_roads(self):
+        groups = {(name, 7, 25): [[(x, 32), (x + .01, 32)]] for name, x in
+                  [("a", -86), ("b", -85.99), ("c", -85)]}
+        ids = route_ids(groups, capacity=2)
+        self.assertNotEqual(ids["a"], ids["b"])
+        self.assertEqual(ids["a"], ids["c"])
+        with self.assertRaises(ValueError):
+            route_ids(groups, capacity=1)
+
+    def test_all_regions_have_speed_sources_without_weekly_graph_rebuild(self):
+        for config in REGIONS.values():
+            self.assertTrue({"fhwa", "overture"}.issubset(config["sources"]))
+            self.assertFalse(sources.boundary(config["fips"]).is_empty)
+        with tempfile.TemporaryDirectory() as temp, patch("build_region.download") as download, \
+                patch("update_regions.revision_for") as source:
+            source.return_value = ("2026", "Source", lambda: [sources.section("A", 25, [[-84, 33], [-84, 33.001]])])
+            catalog = {"regions": [{"id": "georgia"}]}
+            _, assets, errors = refresh("georgia", REGIONS["georgia"], catalog, Path(temp),
+                                        "owner/repo", "1", False, speeds_only=True)
+            self.assertFalse(errors)
+            self.assertEqual(len(assets), 2)
+            download.assert_not_called()
 
     def test_urban_spacing_breaks_and_street_identity(self):
         intervals = [(i, i + 6) for i in range(0, 421, 35)]

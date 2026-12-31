@@ -164,12 +164,12 @@ final class SpeedPacks: @unchecked Sendable {
             return base
         }
         // No adjacent paved-road section limits on dirt or service roads.
-        if road?.kind == .service { return base }
         if road?.kind == .dirt {
             base?.useRoadEstimate(from: confirmed)
             return base
         }
         for source in [LimitSource.local, .overture, .fhwa, .urban] {
+            if road?.kind == .service && source != .overture { continue }
             if source == .urban && (base?.limit != nil || !(road?.kind == .neighborhood || road?.kind == .local)) { continue }
             if source == .local, let road, road.kind != .local && road.kind != .neighborhood { continue }
             for entry in indexes where entry.pack.kind == source {

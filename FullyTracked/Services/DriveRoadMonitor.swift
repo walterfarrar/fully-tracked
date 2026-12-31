@@ -15,6 +15,11 @@ struct DriveRoadReading {
     var correctionKey: String?
     var wayID: UInt32?
     var isRamp = false
+    var canRecordCruise = false
+    var allowsOnlineLimit = false
+    var unmarked: Bool {
+        canRecordCruise && !isRamp && (source?.isEstimate == true || (limit == nil && sectionRoute == nil))
+    }
     var source: LimitSource? { supplement ?? (isSectionLimit ? .fhwa : nil) }
 
     static func headingDifference(_ a: Double, _ b: Double) -> Double {
@@ -92,6 +97,7 @@ final class DriveRoadMonitor: ObservableObject {
     private var generation = UUID()
     private var lastAttempt = Date.distantPast
     private var usesPlannedLimit = false
+    private var allowsCruise = true
     private var lookAheadSeconds: TimeInterval?
     private var previewTask: Task<Void, Never>?
     private var lastPreviewAttempt = Date.distantPast
@@ -116,7 +122,8 @@ final class DriveRoadMonitor: ObservableObject {
         self.profile = profile; self.lookup = lookup; self.loadAhead = loadAhead
     }
 
-    func update(_ fix: LocationFix, plannedRoad: DriveRoadSpan? = nil, now: Date = Date()) {
+    func update(_ fix: LocationFix, plannedRoad: DriveRoadSpan? = nil, allowCruise: Bool = true, now: Date = Date()) {
+        allowsCruise = allowCruise && (plannedRoad?.learnable ?? true) && (plannedRoad?.missingLimit ?? true)
         // Update the lock even if the metadata engine is busy or offline.
         // Never count the same GPS sample twice as evidence for a turn.
         if let time = track?.timestamp, fix.timestamp <= time { return }
@@ -198,26 +205,30 @@ final class DriveRoadMonitor: ObservableObject {
         limit = value.limit
         currentReading = value
         if value.isSectionLimit {
-            previous = nil
             status = (value.source ?? .fhwa).description + " Follow posted signs."
-            return
+            if !value.unmarked { previous = nil; return }
+        } else {
+            status = value.limit == nil ? "Speed limit unavailable in map data." : "Posted speed limit from the current downloaded road."
         }
-        status = value.limit == nil ? "Speed limit unavailable in map data." : "Posted speed limit from the current downloaded road."
         // A recently cached sign can remain visible during a lookup, but only
         // a road match for this exact GPS sample may teach driving speeds.
         guard value.timestamp == fix.timestamp else { return }
+        if value.unmarked && !allowsCruise { previous = nil; return }
         defer { previous = (fix, value) }
-        guard value.learnable, let limit = value.limit, let old = previous,
-              old.reading.learnable, old.reading.id == value.id, old.reading.kind == value.kind,
-              old.reading.limit == value.limit, fix.timestamp > old.fix.timestamp,
+        guard let old = previous, old.reading.id == value.id, old.reading.kind == value.kind,
+              fix.timestamp > old.fix.timestamp,
               let speed = fix.speed, let oldSpeed = old.fix.speed, speed >= 2, oldSpeed >= 2,
               fix.accuracy <= 20, old.fix.accuracy <= 20,
               let accuracy = fix.speedAccuracy, let oldAccuracy = old.fix.speedAccuracy, accuracy >= 0, oldAccuracy >= 0,
               accuracy <= 3, oldAccuracy <= 3,
               fix.course.flatMap({ course in old.fix.course.map { DriveRoadReading.headingDifference(course, $0) <= 20 } }) == true
         else { return }
-        profile.record(kind: value.kind, speed: (speed + oldSpeed) / 2, limit: limit,
-                       seconds: fix.timestamp.timeIntervalSince(old.fix.timestamp), fix: fix)
+        let seconds = fix.timestamp.timeIntervalSince(old.fix.timestamp)
+        if value.unmarked && old.reading.unmarked {
+            profile.recordCruise(kind: value.kind, speed: (speed + oldSpeed) / 2, seconds: seconds)
+        } else if value.learnable, old.reading.learnable, let limit = value.limit, old.reading.limit == limit {
+            profile.record(kind: value.kind, speed: (speed + oldSpeed) / 2, limit: limit, seconds: seconds, fix: fix)
+        }
     }
 
     func setPreviewDeadline(_ deadline: Date?) {
@@ -318,6 +329,7 @@ final class DriveRoadMonitor: ObservableObject {
 
     func suspend() {
         reset(keepTrace: false)
+        Task { await LiveSpeedLimits.shared.cancelDownloads() }
         profile.flush()
     }
 

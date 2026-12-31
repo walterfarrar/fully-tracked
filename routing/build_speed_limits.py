@@ -4,6 +4,7 @@ Source: US DOT, Federal Highway Administration, Office of Highway Policy Informa
 2024_HPMS_All.geojson v1, public domain. Only two-way inventory sections in Alabama.
 """
 from collections import defaultdict
+import heapq
 import json
 import math
 from pathlib import Path
@@ -56,6 +57,34 @@ def segments(a, b):
         a = u, v
 
 
+def route_ids(groups, capacity=65536):
+    names = sorted({k[0] for k in groups})
+    if len(names) <= capacity:
+        return {name: i for i, name in enumerate(names)}
+    # Large states can exceed the format's UInt16 IDs. Only reuse an ID
+    # after the previous road ends over 0.2 degrees west of the next road.
+    # This is well beyond the matcher's search and GPS history windows.
+    bounds = {}
+    for (name, _, _), lines in groups.items():
+        west, east = bounds.get(name, (180, -180))
+        for line in lines:
+            for x, _ in line:
+                west, east = min(west, x), max(east, x)
+        bounds[name] = (west, east)
+    ids, active = {}, []
+    for name in sorted(names, key=bounds.get):
+        west, east = bounds[name]
+        if active and active[0][0] + 0.2 < west:
+            _, index = heapq.heappop(active)
+        elif len(active) < capacity:
+            index = len(active)
+        else:
+            raise ValueError("Too many overlapping roads for a single speed pack")
+        heapq.heappush(active, (east, index))
+        ids[name] = index
+    return ids
+
+
 def build(rows=None, output=OUTPUT):
     groups = defaultdict(list)
     for section in sections() if rows is None else rows:
@@ -64,7 +93,7 @@ def build(rows=None, output=OUTPUT):
             raise ValueError("Unexpected HPMS geometry")
         key = (section["route_id"], int(section["f_system"]), int(section["speed_limit"]))
         groups[key].append(line["coordinates"])
-    routes = {name: i for i, name in enumerate(sorted({k[0] for k in groups}))}
+    routes = route_ids(groups)
     records = []
     for (name, system, mph), lines in groups.items():
         # Merge only connected sections with identical limits. Reduce geometry

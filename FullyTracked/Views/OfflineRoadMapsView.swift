@@ -7,7 +7,7 @@ struct OfflineRoadMapsView: View {
     var body: some View {
         List {
             Section {
-                Text("Download and select one region covering your trip for offline routing and available speed limits. Alabama’s FHWA speed limits are included with the app.")
+                Text("A region download includes its available speed-limit packs. Alabama’s speed packs are built in. Some streets have no published limit.")
                 Text("Street lines, labels and buildings load separately over the internet. They may disappear without service, even in a downloaded region.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

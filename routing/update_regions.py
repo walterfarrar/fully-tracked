@@ -22,7 +22,7 @@ def revision_for(kind, config, pbf, digest, work):
         return version, "US DOT / FHWA HPMS " + version[:4], lambda: rows(state, work)
     if kind == "overture":
         release = sources.overture_release()
-        return release + "-v3", "Overture Maps Foundation, OpenStreetMap contributors · ODbL", lambda: sources.overture(release, state)
+        return release + "-v4", "Overture Maps Foundation, OpenStreetMap contributors · ODbL", lambda: sources.overture(release, state)
     if kind == "urban":
         rule = config["urban"]
         release = sources.overture_release()
@@ -43,26 +43,27 @@ def update(catalog, key, metadata):
     rows[:] = sorted([r for r in rows if r["id"] != metadata["id"]] + [metadata], key=lambda r: r["id"])
 
 
-def refresh(region, config, catalog, work, repository, run, force):
+def refresh(region, config, catalog, work, repository, run, force, *, speeds_only=False):
     tag = f"roads-{region}-{run}"
     pbf = work / "region.osm.pbf"
     previous = {r["id"]: r for key in ("regions", "speedPacks") for r in catalog.get(key, [])}
     assets, errors = [], []
     digest = None
-    try:
-        build_region.download(f"https://download.geofabrik.de/{config['extract']}-latest.osm.pbf", pbf)
-        digest = build_region.sha256(pbf)
-        if force or previous.get(region, {}).get("sourceRevision") != digest:
-            build_region.build(region, work, repository, tag, pbf)
-            path = work / f"{region}.json"
-            record = json.loads(path.read_bytes())
-            record["sourceRevision"] = digest
-            path.write_text(json.dumps(record, indent=2))
-            assets.extend([path, work / f"{region}-roads.tar"])
-            update(catalog, "regions", record)
-    except Exception:
-        traceback.print_exc()
-        errors.append(region)
+    if not speeds_only:
+        try:
+            build_region.download(f"https://download.geofabrik.de/{config['extract']}-latest.osm.pbf", pbf)
+            digest = build_region.sha256(pbf)
+            if force or previous.get(region, {}).get("sourceRevision") != digest:
+                build_region.build(region, work, repository, tag, pbf)
+                path = work / f"{region}.json"
+                record = json.loads(path.read_bytes())
+                record["sourceRevision"] = digest
+                path.write_text(json.dumps(record, indent=2))
+                assets.extend([path, work / f"{region}-roads.tar"])
+                update(catalog, "regions", record)
+        except Exception:
+            traceback.print_exc()
+            errors.append(region)
     for kind in config.get("sources", []):
         identity = f"{region}-{kind}"
         old = previous.get(identity, {})
@@ -108,11 +109,17 @@ def main():
     failures = []
     for key, config in REGIONS.items():
         weekly = args.region == "weekly"
-        if not (config.get("weekly") if weekly else key == args.region):
+        # Keep supplemental limits current for every published road region.
+        # Only the opt-in regions need their full routing graph rebuilt weekly.
+        speeds_only = weekly and not config.get("weekly")
+        if speeds_only and not any(r["id"] == key for r in catalog["regions"]):
+            continue
+        if not weekly and key != args.region:
             continue
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             before = json.dumps(catalog)
-            tag, assets, errors = refresh(key, config, catalog, Path(directory), args.repository, args.run, not weekly)
+            tag, assets, errors = refresh(key, config, catalog, Path(directory), args.repository, args.run,
+                                          not weekly, speeds_only=speeds_only)
             failures.extend(errors)
             if assets:
                 credits = [r["attribution"] for r in catalog.get("speedPacks", []) if r["region"] == key]

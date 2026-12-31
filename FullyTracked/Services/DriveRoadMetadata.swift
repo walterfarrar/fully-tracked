@@ -85,10 +85,15 @@ enum DriveRoadMetadata {
                 limit: limit, routerSpeed: units == "miles" ? speed * 0.44704 : speed / 3.6,
                 roadID: (edge["id"] as? NSNumber)?.stringValue,
                 learnable: !(edge["roundabout"] as? Bool ?? false) && !(edge["internal_intersection"] as? Bool ?? false)
-                    && use != "ramp" && use != "turn_channel"))
+                    && use != "ramp" && use != "turn_channel",
+                missingLimit: missingLimit(edge["speed_limit"])))
             lastEnd = end
         }
         return spans
+    }
+
+    private static func missingLimit(_ value: Any?) -> Bool {
+        value == nil || (value as? NSNumber)?.doubleValue == 0
     }
 
     /// Request mph so a 55 mph sign is returned as 55, rather than rounded to
@@ -112,19 +117,24 @@ enum DriveRoadMetadata {
 
     static func locate(fixes: [LocationFix]) async throws -> DriveRoadReading {
         guard fixes.count >= 2 else { throw RoutingFailure("Waiting for another GPS reading to identify the road.") }
+        let online = UserDefaults.standard.object(forKey: LiveSpeedLimits.preference) as? Bool ?? true
+        let local: DriveRoadReading
         do {
             guard UserDefaults.standard.string(forKey: OfflineRoadFiles.activeKey) != nil else {
                 throw RoutingFailure("No matching section. Download a region in Map settings → Road maps for more coverage.")
             }
             let points = fixes.map { DrivePoint(lat: $0.latitude, lon: $0.longitude) }
             let data = try await OnDeviceRouter.shared.route(payload: livePayload(fixes: fixes), points: points, attributes: true)
-            return try decodeLive(data, fixes: fixes)
+            local = try decodeLive(data, fixes: fixes)
         } catch {
             try Task.checkCancellation()
-            if let road = DriveRoadIndex.bundled?.reading(fixes: fixes) { return road }
-            if let section = SpeedPacks.shared.reading(fixes: fixes) { return section }
+            let fallback = DriveRoadIndex.bundled?.reading(fixes: fixes) ?? SpeedPacks.shared.reading(fixes: fixes)
+            if let result = await LiveSpeedLimits.shared.reading(fixes: fixes, road: fallback, online: online) {
+                return result
+            }
             throw error
         }
+        return await LiveSpeedLimits.shared.reading(fixes: fixes, road: local, online: online) ?? local
     }
 
     static func decodeLive(_ data: Data, fixes: [LocationFix]) throws -> DriveRoadReading {
@@ -154,7 +164,7 @@ enum DriveRoadMetadata {
         if let course = fix.course, (fix.speed ?? 0) >= 2,
            DriveRoadReading.headingDifference(course, match.heading) > 60 { throw RoutingFailure("Waiting for a road matching your direction of travel.") }
         let use = edge["use"] as? String ?? ""
-        let reading = DriveRoadReading(point: point, timestamp: fix.timestamp, id: id.stringValue,
+        var reading = DriveRoadReading(point: point, timestamp: fix.timestamp, id: id.stringValue,
             kind: .classify(roadClass: roadClass, unpaved: edge["unpaved"] as? Bool ?? false, use: use),
             limit: postedLimit(edge["speed_limit"], units: response["units"] as? String ?? "kilometers"), heading: match.heading,
             learnable: !(edge["roundabout"] as? Bool ?? false) && !(edge["internal_intersection"] as? Bool ?? false)
@@ -163,7 +173,9 @@ enum DriveRoadMetadata {
             isRamp: use == "ramp" || use == "turn_channel")
         // Respect explicit "unlimited" and never borrow a through road's limit
         // for ramps, service roads or intersections.
-        let missing = edge["speed_limit"] == nil || (edge["speed_limit"] as? NSNumber)?.doubleValue == 0
+        let missing = missingLimit(edge["speed_limit"])
+        reading.canRecordCruise = missing && reading.learnable
+        reading.allowsOnlineLimit = missing && (reading.learnable || use == "ramp")
         if ["road", "track", "living_street", "service_road"].contains(use), let section = SpeedPacks.shared.reading(
             fixes: fixes, road: reading, missing: missing) {
             return section

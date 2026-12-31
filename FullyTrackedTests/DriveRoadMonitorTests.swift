@@ -42,6 +42,39 @@ final class DriveRoadMonitorTests: XCTestCase {
         monitor.suspend()
     }
 
+    func testUnmarkedNeighborhoodLearnsOnlyMovingSpeedEvenWithAnEstimate() async throws {
+        let suite = "Cruise.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = DriveSpeedProfile(preferences: defaults)
+        let monitor = DriveRoadMonitor(profile: profile, lookup: { samples in
+            var value = self.reading(samples.last!, kind: .neighborhood, limit: nil)
+            value.canRecordCruise = true
+            if samples.count > 2 { value.useSupplement(25 * 0.44704, source: .roadEstimate) }
+            return value
+        })
+        monitor.update(fix(0), now: start)
+        for second in [2.0, 4.0, 6.0] {
+            let sample = fix(second)
+            let matched = expectation(description: "Matched neighborhood")
+            let observation = monitor.$currentReading.first { $0?.timestamp == sample.timestamp }
+                .sink { _ in matched.fulfill() }
+            monitor.update(sample, now: sample.timestamp)
+            await fulfillment(of: [matched], timeout: 2)
+            observation.cancel()
+        }
+        XCTAssertTrue(profile.averages.isEmpty)
+        XCTAssertEqual(profile.cruising["neighborhood"]?.seconds, 4)
+        XCTAssertEqual(profile.cruising["neighborhood"]?.speed, 12)
+        XCTAssertEqual(monitor.limit, 25 * 0.44704)
+        XCTAssertNil(DriveSpeedWarning.overageMPH(speed: 12, limit: monitor.limit, source: monitor.currentReading?.source))
+        monitor.suspend()
+        let loaded = DriveSpeedProfile(preferences: defaults)
+        XCTAssertEqual(loaded.cruising["neighborhood"]?.speed, 12)
+        loaded.reset()
+        XCTAssertTrue(DriveSpeedProfile(preferences: defaults).cruising.isEmpty)
+    }
+
     func testRouteLimitIsShownImmediatelyWithoutDuplicateSpeedLearning() throws {
         let suite = "RouteSpeed.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

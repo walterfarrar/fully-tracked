@@ -316,10 +316,6 @@ private struct LiveCheckInMap: View {
                         .accessibilityLabel("Exit drive mode")
                     }
                 }
-                if roadMonitor.limit == nil {
-                    Text(roadMonitor.status).font(Theme.font(11)).lineLimit(2)
-                        .padding(8).background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
-                }
                 Spacer(minLength: 20)
                 if !cameraAlerts.message.isEmpty {
                     Label(cameraAlerts.message, systemImage: "camera.fill")
@@ -675,7 +671,7 @@ private struct LiveCheckInMap: View {
     private func updateRoadSpeed() {
         guard (navigation.driveMode || guidance.active), navigation.screen == .map, scenePhase == .active,
               let fix = liveLocation.fix else { return }
-        roadMonitor.update(fix, plannedRoad: guidance.currentRoad)
+        roadMonitor.update(fix, plannedRoad: guidance.currentRoad, allowCruise: guidance.allowsCruiseLearning)
     }
 
     private func updateDriveCameraAlerts() {

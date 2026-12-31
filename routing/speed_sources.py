@@ -1,4 +1,5 @@
 """Public, offline speed sources. Only unconditional passenger-car limits."""
+from itertools import accumulate, pairwise
 import json
 import re
 import subprocess
@@ -73,16 +74,62 @@ def local_rows(data, area):
             yield section(props["street"], mph, list(line.coords))
 
 
-def explicit(rules):
-    if not rules or len(rules) != 1:
-        return None
-    rule = rules[0]
-    if rule.get("when") or rule.get("is_max_speed_variable") or rule.get("between") not in (None, [0, 1]):
-        return None
-    maximum = rule.get("max_speed") or {}
-    value = maximum.get("value")
-    if maximum.get("unit") == "mph" and isinstance(value, int) and 5 <= value <= 85:
-        return value
+def speed_zones(rules):
+    """Accept only unambiguous passenger-car limits in both directions."""
+    zones = []
+    for rule in rules or []:
+        when = rule.get("when") or {}
+        # A restriction exclusively on heavy goods vehicles does not change
+        # the underlying passenger-car limit.
+        if when.get("mode") == ["hgv"]:
+            continue
+        if when or rule.get("is_max_speed_variable"):
+            return []
+        bounds = rule.get("between")
+        if bounds is None:
+            bounds = [0, 1]
+        if (not isinstance(bounds, list) or len(bounds) != 2
+                or not all(type(n) in (int, float) for n in bounds) or not 0 <= bounds[0] < bounds[1] <= 1):
+            return []
+        maximum = rule.get("max_speed") or {}
+        value = maximum.get("value")
+        if maximum.get("unit") != "mph" or type(value) is not int or not 5 <= value <= 85:
+            return []
+        zones.append((*bounds, value))
+    zones.sort()
+    if any(a[1] > b[0] for a, b in pairwise(zones)):
+        return []
+    return zones
+
+
+def zone_lines(shape, zones):
+    """Overture fractions measure distance along the WGS84 ellipsoid."""
+    if not zones:
+        return
+    points = list(shape.coords)
+    if zones[0][:2] == (0, 1):
+        yield zones[0][2], points
+        return
+    from bisect import bisect_right
+    from geographiclib.geodesic import Geodesic
+    geod = Geodesic.WGS84
+    legs = [geod.Inverse(y, x, v, u) for (x, y), (u, v) in pairwise(points)]
+    distances = list(accumulate((leg["s12"] for leg in legs), initial=0.0))
+    if distances[-1] <= 0:
+        return
+
+    def at(meters):
+        i = bisect_right(distances, meters) - 1
+        if meters == distances[i]:
+            return points[i]
+        x, y = points[i]
+        position = geod.Direct(y, x, legs[i]["azi1"], meters - distances[i])
+        return position["lon2"], position["lat2"]
+
+    for start, end, mph in zones:
+        low, high = start * distances[-1], end * distances[-1]
+        interior = [p for d, p in zip(distances, points) if low < d < high]
+        yield mph, [at(low), *interior, at(high)]
 
 
 def overture_release():
@@ -121,8 +168,9 @@ def partitions(release, area, theme, collection, columns, predicate=None):
 def overture(release, state):
     import pyarrow.dataset as ds
     area = boundary(state)
+    # Code 4 is reserved for service streets in Overture packs only.
     classes = {"residential": 7, "unclassified": 7, "living_street": 7, "tertiary": 6, "secondary": 5,
-               "primary": 3, "trunk": 2, "motorway": 1}
+               "service": 4, "primary": 3, "trunk": 2, "motorway": 1}
     predicate = (ds.field("class").isin(list(classes)) & ds.field("speed_limits").is_valid()
                  & (ds.field("subtype") == "road"))
     columns = ["id", "names", "geometry", "speed_limits", "class", "subclass"]
@@ -131,9 +179,10 @@ def overture(release, state):
             # Keep unnamed streets separate. A common placeholder would
             # incorrectly join nearby roads with different posted limits.
             name = (row["names"] or {}).get("primary") or row["id"]
-            speed = explicit(row["speed_limits"])
-            if not name or not speed or row["subclass"] in ("link", "alley", "parking_aisle", "driveway"):
+            zones = speed_zones(row["speed_limits"])
+            if not name or not zones or row["subclass"] in ("link", "alley", "parking_aisle", "driveway"):
                 continue
             shape = geo.from_wkb(row["geometry"])
             if shape.geom_type == "LineString" and area.contains(shape):
-                yield section(name, speed, list(shape.coords), classes[row["class"]])
+                for speed, coordinates in zone_lines(shape, zones):
+                    yield section(name, speed, coordinates, classes[row["class"]])

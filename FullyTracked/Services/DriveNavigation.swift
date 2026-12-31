@@ -36,6 +36,7 @@ struct DriveRoadSpan {
     var routerSpeed: Double // m/s
     var roadID: String? = nil // directed graph edge, shared with live matching
     var learnable = true
+    var missingLimit = true // false for explicit "unlimited" and other unusable tags
 }
 
 struct DriveManeuver {
@@ -44,12 +45,18 @@ struct DriveManeuver {
     var distance: Double // cumulative meters to the maneuver
 }
 
-/// Only time-weighted speed differences and sample durations are persisted.
+/// Only time-weighted averages and sample durations are persisted.
 /// No locations, trip paths, or individual speed readings are written to disk.
 @MainActor
 final class DriveSpeedProfile: ObservableObject {
     static let shared = DriveSpeedProfile()
     static let key = "drive.speedDifferences.v1"
+    private static let cruiseKey = "drive.unmarkedSpeeds.v1"
+    struct Cruise: Codable {
+        var speed: Double // actual m/s, never a speed limit
+        var seconds: Double
+    }
+    @Published private(set) var cruising: [String: Cruise] = [:]
     struct Average: Codable {
         var delta: Double // m/s above/below the posted limit
         var seconds: Double
@@ -66,6 +73,11 @@ final class DriveSpeedProfile: ObservableObject {
 
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        if let data = preferences.data(forKey: Self.cruiseKey),
+           let saved = try? JSONDecoder().decode([String: Cruise].self, from: data) {
+            cruising = saved.filter { DriveRoadKind(rawValue: $0.key) != nil && (2...70).contains($0.value.speed)
+                && $0.value.seconds.isFinite && $0.value.seconds > 0 }
+        }
         if let data = preferences.data(forKey: Self.key),
            let saved = try? JSONDecoder().decode([String: Average].self, from: data) {
             let keys = Set(DriveRoadKind.allCases.flatMap { kind in
@@ -103,8 +115,26 @@ final class DriveSpeedProfile: ObservableObject {
         if unsavedSeconds >= 30 { flush() }
     }
 
+    func recordCruise(kind: DriveRoadKind, speed: Double, seconds: Double) {
+        guard (2...70).contains(speed), (1...10).contains(seconds) else { return }
+        let old = cruising[kind.rawValue] ?? Cruise(speed: speed, seconds: 0)
+        let weight = min(old.seconds, 36_000)
+        cruising[kind.rawValue] = Cruise(speed: (old.speed * weight + speed * seconds) / (weight + seconds),
+                                         seconds: weight + seconds)
+        unsavedSeconds += seconds
+        if unsavedSeconds >= 30 { flush() }
+    }
+
     func expectedSpeed(for span: DriveRoadSpan, day: Bool? = nil, wetChance: Double? = nil) -> Double {
-        guard let limit = span.limit else { return span.routerSpeed }
+        guard let limit = span.limit else {
+            guard span.learnable, span.missingLimit, let sample = cruising[span.kind.rawValue] else {
+                return span.routerSpeed
+            }
+            // Keep the router's distinction between faster and slower streets
+            // of the same type. Ease in over five minutes of moving samples.
+            let change = min(0.25 * span.routerSpeed, max(-0.25 * span.routerSpeed, sample.speed - span.routerSpeed))
+            return span.routerSpeed + change * min(1, sample.seconds / 300)
+        }
         var delta = averages[span.kind.rawValue]?.delta ?? 0
         // Ease in a more specific average over its first minute of observations.
         func blended(_ context: Context, fallback: Double) -> Double {
@@ -131,7 +161,7 @@ final class DriveSpeedProfile: ObservableObject {
         var seconds = route.seconds * remaining / total
         let hasConditions = averages.keys.contains { $0.contains(".") }
         if !hasConditions {
-            for span in route.roads where span.routerSpeed > 0 && span.limit != nil {
+            for span in route.roads where span.routerSpeed > 0 {
                 let length = max(0, span.end - max(progress, span.start))
                 seconds += length / expectedSpeed(for: span) - length / span.routerSpeed
             }
@@ -171,16 +201,23 @@ final class DriveSpeedProfile: ObservableObject {
             cursor = span.end
         }
         // Preserve the engine's modeled turn/delay time while replacing only
-        // known-limit cruising times. Unknown limits retain the engine estimate.
+        // cruising times with a known limit or a separate unmarked-road sample.
         return max(0, seconds)
     }
 
     func flush() {
         if let data = try? JSONEncoder().encode(averages) { preferences.set(data, forKey: Self.key) }
+        if let data = try? JSONEncoder().encode(cruising) { preferences.set(data, forKey: Self.cruiseKey) }
         unsavedSeconds = 0
     }
 
-    func reset() { averages = [:]; preferences.removeObject(forKey: Self.key); unsavedSeconds = 0 }
+    func reset() {
+        averages = [:]
+        cruising = [:]
+        preferences.removeObject(forKey: Self.key)
+        preferences.removeObject(forKey: Self.cruiseKey)
+        unsavedSeconds = 0
+    }
 }
 
 enum DriveGeometry {
@@ -421,6 +458,11 @@ final class DriveNavigation: ObservableObject {
     @Published private(set) var status = ""
     @Published var voiceEnabled = true { didSet { if !voiceEnabled { voice.stop() } } }
     var active: Bool { route != nil }
+    var allowsCruiseLearning: Bool {
+        guard let route else { return true }
+        return !arrived && !rerouting && offRouteCount == 0 &&
+            !route.maneuvers.contains { abs($0.distance - progress) < 40 }
+    }
     var currentRoad: DriveRoadSpan? {
         guard active, !arrived, offRouteCount == 0, speed != nil else { return nil }
         return route?.roads.first { progress >= $0.start && progress < $0.end }

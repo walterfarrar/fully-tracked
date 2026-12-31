@@ -169,9 +169,11 @@ struct DriveRoadIndex {
             kind: edge.kind, limit: nil, heading: edge.heading, learnable: !edge.ramp && !edge.circle,
             wayID: edge.way, isRamp: edge.ramp)
         let confirmed = confirmedSpeedEdge(fixes: fixes, hit: hit)
+        result.allowsOnlineLimit = edge.mph == 0 && !edge.circle
         if let mph = confirmed?.postedMPH {
             result.useSupplement(Double(mph) * 0.44704, source: .osm)
         } else if edge.mph == 0, result.learnable {
+            result.canRecordCruise = hit.score <= 12
             result = SpeedPacks.shared.reading(fixes: fixes, road: result) ?? result
             result.useRoadEstimate(from: confirmed)
         }

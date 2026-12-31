@@ -14,9 +14,9 @@
     "region": "alabama",
     "kind": "overture",
     "format": 1,
-    "bytes": 1965272,
-    "sha256": "eb52dafadd3cf37d33e0f61f889449c598d4daa1ab0d73c640db065b4a711780",
-    "builtAt": "2026-12-31T17:55:50.289012+00:00",
+    "bytes": 2120856,
+    "sha256": "bba947ddcecfeabfcd866a72a8deeb1a138adb7dd450892d56f010f8607bf839",
+    "builtAt": "2026-12-31T23:12:02.948695+00:00",
     "attribution": "Overture Maps Foundation, OpenStreetMap contributors \u00b7 ODbL (2026-12-16.0)"
   },
   {
