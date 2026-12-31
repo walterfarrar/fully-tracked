@@ -74,8 +74,63 @@ final class DriveRoadIndexTests: XCTestCase {
             XCTAssertEqual(road.source, .osm)
             XCTAssertFalse(road.learnable)
             XCTAssertNotNil(index.continuation(road: road, meters: 600))
-            XCTAssertNil(index.postedMPH(fixes: [first, second], way: 1))
+            XCTAssertNil(index.confirmedSpeedEdge(fixes: [first, second], way: 1))
         }
+    }
+
+    func testAlabamaEstimatesNeedTwoFixesAndYieldToOtherSources() throws {
+        let index = try XCTUnwrap(DriveRoadIndex.bundled)
+        // Midpoints of public roads in the packaged OSM extract.
+        let examples: [(Double, Double, Double, LimitSource)] = [
+            (31.413610, -85.931037, 35, .roadEstimate),
+            (31.411674, -88.432471, 25, .roadEstimate),
+            (31.456338, -85.4593485, 45, .roadEstimate),
+            (31.410732, -87.428891, 55, .fhwa),
+            (31.792050, -85.957065, 30, .urban)
+        ]
+        for (lat, lon, mph, source) in examples {
+            var first = LocationFix(latitude: lat - 0.0002, longitude: lon, accuracy: 4,
+                                    altitude: nil, timestamp: Date())
+            first.course = 0
+            first.speed = 11
+            var second = first
+            second.latitude = lat
+            second.timestamp = first.timestamp.addingTimeInterval(2)
+            XCTAssertNil(index.reading(fixes: [first])?.limit)
+            var halfway = first
+            halfway.latitude += 0.0001
+            halfway.timestamp = first.timestamp.addingTimeInterval(1)
+            XCTAssertNil(index.reading(fixes: [first, halfway])?.limit)
+            let road = try XCTUnwrap(index.reading(fixes: [first, second]))
+            XCTAssertEqual(road.source, source)
+            XCTAssertEqual(road.limit, mph * 0.44704)
+            XCTAssertFalse(road.learnable)
+            XCTAssertTrue(road.isSectionLimit)
+            if source.isEstimate {
+                XCTAssertNil(DriveSpeedWarning.overageMPH(speed: 40, limit: road.limit, source: source))
+            }
+        }
+    }
+
+    func testFallbackNeverReplacesASignOrCrossesASpeedZone() {
+        let point = DrivePoint(lat: 31.411674, lon: -88.432471)
+        let edge = DriveRoadIndex.Edge(a: point, b: point, way: 1, flags: 3, mph: 0, estimate: 25)
+        var road = DriveRoadReading(point: point, timestamp: Date(), id: "test", kind: .neighborhood,
+                                    limit: 20 * 0.44704, heading: 0, wayID: 1)
+        road.useRoadEstimate(from: edge)
+        XCTAssertEqual(road.limit, 20 * 0.44704)
+        road.limit = nil
+        road.sectionRoute = 2
+        road.useRoadEstimate(from: edge)
+        XCTAssertNil(road.limit)
+        road.sectionRoute = nil
+        road.isRamp = true
+        road.useRoadEstimate(from: edge)
+        XCTAssertNil(road.limit)
+        road.isRamp = false
+        road.wayID = 2
+        road.useRoadEstimate(from: edge)
+        XCTAssertNil(road.limit)
     }
 
     func testStayOnMainRoadPastExitAndStopAtT() {

@@ -56,7 +56,7 @@ enum DriveSpeedWarning {
     }
 
     static func overageMPH(speed: Double?, limit: Double?, source: LimitSource? = nil) -> Double? {
-        guard source != .urban else { return nil }
+        guard source?.isEstimate != true else { return nil }
         guard let speed = milesPerHour(speed), let limit = milesPerHour(limit), limit.rounded() > 0 else { return nil }
         // Compare to the same whole-mph sign the driver sees. OSM stores mph
         // signs as rounded km/h (e.g. 55 mph becomes 89 km/h).

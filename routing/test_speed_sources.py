@@ -22,11 +22,13 @@ class SpeedSourcesTests(unittest.TestCase):
                 rule = {"max_speed": {"value": 25, "unit": "mph"}}
                 row = {"id": "first", "names": None, "geometry": geo.to_wkb(line), "speed_limits": [rule],
                        "class": "living_street", "subclass": None}
-                return [row, dict(row, id="second"), dict(row, id="ramp", subclass="link")]
+                return [row, dict(row, id="second"), dict(row, id="ramp", subclass="link")] + [
+                    dict(row, id=kind, **{"class": kind}) for kind in ("primary", "trunk", "motorway")]
 
         with patch("speed_sources.partitions", return_value=[Batch()]):
             limits = list(sources.overture("test", "01"))
-        self.assertEqual([row["route_id"] for row in limits], ["first", "second"])
+        self.assertEqual([row["route_id"] for row in limits], ["first", "second", "primary", "trunk", "motorway"])
+        self.assertEqual([row["f_system"] for row in limits], [7, 7, 3, 2, 1])
         self.assertTrue(all(row["speed_limit"] == 25 for row in limits))
 
     def test_only_unconditional_whole_road_limits(self):

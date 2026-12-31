@@ -121,7 +121,8 @@ def partitions(release, area, theme, collection, columns, predicate=None):
 def overture(release, state):
     import pyarrow.dataset as ds
     area = boundary(state)
-    classes = {"residential": 7, "unclassified": 7, "living_street": 7, "tertiary": 6, "secondary": 5}
+    classes = {"residential": 7, "unclassified": 7, "living_street": 7, "tertiary": 6, "secondary": 5,
+               "primary": 3, "trunk": 2, "motorway": 1}
     predicate = (ds.field("class").isin(list(classes)) & ds.field("speed_limits").is_valid()
                  & (ds.field("subtype") == "road"))
     columns = ["id", "names", "geometry", "speed_limits", "class", "subclass"]

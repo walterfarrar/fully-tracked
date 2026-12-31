@@ -27,6 +27,9 @@ struct DriveRoadIndex {
         let way: UInt32
         let flags: UInt8
         let mph: UInt8
+        var estimate: UInt8 = 0
+
+        var postedMPH: UInt8? { (5...85).contains(mph) ? mph : nil }
 
         var heading: Double { DriveFollowCamera.bearing(from: a, to: b) }
         var ramp: Bool { flags & 8 != 0 }
@@ -77,9 +80,10 @@ struct DriveRoadIndex {
                     let a = point(offset), b = point(offset + 4)
                     let way = UInt32(littleEndian: record.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self))
                     let flags = record[offset + 12]
-                    edges.append(Edge(a: a, b: b, way: way, flags: flags, mph: record[offset + 13]))
+                    let estimate = record[offset + 15]
+                    edges.append(Edge(a: a, b: b, way: way, flags: flags, mph: record[offset + 13], estimate: estimate))
                     if flags & 16 == 0 {
-                        edges.append(Edge(a: b, b: a, way: way, flags: flags, mph: record[offset + 14]))
+                        edges.append(Edge(a: b, b: a, way: way, flags: flags, mph: record[offset + 14], estimate: estimate))
                     }
                 }
                 return edges
@@ -133,22 +137,25 @@ struct DriveRoadIndex {
         return best
     }
 
-    func postedMPH(fixes: [LocationFix], way: UInt32) -> UInt8? {
+    func confirmedSpeedEdge(fixes: [LocationFix], way: UInt32) -> Edge? {
         guard let fix = fixes.last, let course = fix.course,
               let hit = match(DrivePoint(lat: fix.latitude, lon: fix.longitude), heading: course),
               hit.edge.way == way else { return nil }
-        return postedMPH(fixes: fixes, hit: hit)
+        return confirmedSpeedEdge(fixes: fixes, hit: hit)
     }
 
-    private func postedMPH(fixes: [LocationFix], hit: Hit) -> UInt8? {
-        guard (5...85).contains(hit.edge.mph), hit.score <= 12,
+    private func confirmedSpeedEdge(fixes: [LocationFix], hit: Hit) -> Edge? {
+        guard hit.edge.postedMPH != nil || hit.edge.estimate > 0, hit.score <= 12,
               let fix = fixes.last, (0...15).contains(fix.accuracy), (fix.speed ?? 0) >= 1,
               let prior = fixes.dropLast().last, (0...15).contains(prior.accuracy),
               (0.1...5).contains(fix.timestamp.timeIntervalSince(prior.timestamp)), let bearing = prior.course,
               let previous = match(DrivePoint(lat: prior.latitude, lon: prior.longitude), heading: bearing),
               previous.score <= 12, previous.edge.way == hit.edge.way,
-              previous.edge.mph == hit.edge.mph else { return nil }
-        return hit.edge.mph
+              previous.edge.mph == hit.edge.mph, previous.edge.estimate == hit.edge.estimate else { return nil }
+        // Give the real section sources their 18 m observation window before
+        // displaying any road-class guess, especially after a stop or turn.
+        if hit.edge.postedMPH == nil, HighwaySpeedLimits.observationStart(fixes: fixes, endingAt: fix) == nil { return nil }
+        return hit.edge
     }
 
     /// Fallback when the downloaded graph isn't available. A geometry match
@@ -161,10 +168,12 @@ struct DriveRoadIndex {
         var result = DriveRoadReading(point: hit.point, timestamp: fix.timestamp, id: "osm-\(edge.way)",
             kind: edge.kind, limit: nil, heading: edge.heading, learnable: !edge.ramp && !edge.circle,
             wayID: edge.way, isRamp: edge.ramp)
-        if let mph = postedMPH(fixes: fixes, hit: hit) {
+        let confirmed = confirmedSpeedEdge(fixes: fixes, hit: hit)
+        if let mph = confirmed?.postedMPH {
             result.useSupplement(Double(mph) * 0.44704, source: .osm)
         } else if edge.mph == 0, result.learnable {
             result = SpeedPacks.shared.reading(fixes: fixes, road: result) ?? result
+            result.useRoadEstimate(from: confirmed)
         }
         result.learnable = false
         return result

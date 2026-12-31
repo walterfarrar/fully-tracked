@@ -12,11 +12,14 @@ import sys
 import zlib
 
 import osmium
+import shapely as geo
 from shapely import LineString
 
 from build_speed_limits import segments
+from speed_sources import boundary
 
-RECORD = struct.Struct("<hhhhIBBBx")
+# The last byte was zero padding in DRV2. Keep estimates separate from signs.
+RECORD = struct.Struct("<hhhhIBBBB")
 CELL = struct.Struct("<III")
 LINK, ONE_WAY, CIRCLE = 8, 16, 32
 ROADS = {"motorway": 0, "trunk": 1, "primary": 1, "secondary": 1, "tertiary": 4,
@@ -60,6 +63,69 @@ def speed(tags, direction):
     return mph if 5 <= mph <= 85 else 255
 
 
+def alabama_estimate(tags):
+    """Display only. ALEA speed categories and Alabama Code 32-5A-171.
+    Map classifications alone cannot establish the applicable legal limit.
+    """
+    road = tags.get("highway")
+    if road not in ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential"):
+        return 0
+    if any("maxspeed" in k or "speed_limit" in k or "school" in k or "construction" in k
+           for k in tags) or any(k in tags for k in ("junction", "service", "access", "motor_vehicle",
+                                                      "motorcar", "vehicle", "traffic_calming", "zone:traffic")):
+        return 0
+    refs = [ref.strip() for ref in tags.get("ref", "").upper().split(";") if ref.strip()]
+    county = any(re.fullmatch(r"CR[ -]?\d+[A-Z]?", ref) for ref in refs) or bool(
+        re.match(r"COUNTY (ROAD|RD\.?|HIGHWAY|HWY\.?) \d", tags.get("name", "").upper()))
+    surface = tags.get("surface")
+    if county:
+        if surface in DIRT:
+            return 35
+        return 45 if surface in ("paved", "asphalt", "concrete") else 0
+    if surface in DIRT:
+        return 0
+    if road == "residential" and not refs and tags.get("name"):
+        return 25
+    if road == "motorway" and any(re.fullmatch(r"I[ -]?\d+", ref) for ref in refs):
+        return 70
+    if road in ("trunk", "primary", "secondary") and any(re.fullmatch(r"(AL|US)[ -]?\d+", ref) for ref in refs):
+        # No inference from the opposing carriageway of a divided highway.
+        return 65 if tags.get("lanes") in ("4", "5", "6", "7", "8") and not tags.get("oneway") else 55
+    return 0
+
+
+def estimate_areas(pbf):
+    # Apply geographic exclusions offline, without location queries on the phone.
+    area = boundary("01").buffer(-0.005)
+    geo.prepare(area)
+    schools, towns = [], []
+    selected = osmium.filter.TagFilter(("admin_level", "8"), ("landuse", "residential"),
+                                       ("amenity", "school"), ("amenity", "kindergarten"), ("building", "school"))
+    factory = osmium.geom.WKBFactory()
+    for item in osmium.FileProcessor(str(pbf)).with_areas(selected).with_filter(selected):
+        school = item.tags.get("amenity") in ("school", "kindergarten") or item.tags.get("building") == "school"
+        if item.is_node() and school:
+            schools.append(geo.Point(item.location.lon, item.location.lat))
+        elif item.is_area() and item.num_rings()[0]:
+            shape = geo.from_wkb(factory.create_multipolygon(item))
+            (schools if school else towns).append(shape)
+    if not schools or not towns:
+        raise ValueError("Missing Alabama school or town exclusions")
+    schools, towns = geo.STRtree(schools), geo.STRtree(towns)
+
+    def estimate(tags, nodes):
+        mph = alabama_estimate(tags)
+        if not mph:
+            return 0
+        line = LineString([(x / 1e6, y / 1e6) for _, (x, y) in nodes])
+        if not area.contains(line) or len(schools.query(line, predicate="dwithin", distance=0.0035)):
+            return 0
+        if mph > 25 and len(towns.query(line, predicate="intersects")):
+            return 0
+        return mph
+    return estimate
+
+
 def junctions(pbf):
     seen, shared = set(), set()
     for way in osmium.FileProcessor(str(pbf), osmium.osm.WAY):
@@ -92,6 +158,7 @@ def simplified(points):
 
 
 def build(pbf, output):
+    estimate = estimate_areas(pbf)
     shared = junctions(pbf)
     print(len(shared), "junctions", flush=True)
     cells = {}
@@ -107,13 +174,16 @@ def build(pbf, output):
             continue
         tags = dict(way.tags)
         fwd, back = speed(tags, "forward"), speed(tags, "backward")
+        fallback = estimate(tags, nodes) if not fwd and not back else 0
         if tags.get("oneway") == "-1":
             nodes.reverse()
             fwd, back = back, fwd
         if kind & ONE_WAY:
             back = 0
         for segment in simplify(nodes, shared):
-            cells.setdefault(segment[0], bytearray()).extend(RECORD.pack(*segment[1:], way.id, kind, fwd, back))
+            cells.setdefault(segment[0], bytearray()).extend(RECORD.pack(*segment[1:], way.id, kind, fwd, back, fallback))
+            if fallback:
+                counts[f"estimated {fallback}"] += 1
             counts[kind & 7] += 1
             counts["ramps"] += bool(kind & LINK)
             if any(5 <= mph <= 85 for mph in (fwd, back)):

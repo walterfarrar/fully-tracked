@@ -198,7 +198,15 @@ final class HighwaySpeedLimitsTests: XCTestCase {
         }
         append(UInt32(1))
         segment(x: 7800, mph: 30)
-        XCTAssertNotNil(try XCTUnwrap(HighwaySpeedLimits(data: data)).reading(fixes: fixes))
+        let index = try XCTUnwrap(HighwaySpeedLimits(data: data))
+        XCTAssertNotNil(index.reading(fixes: fixes))
+        let fix = try XCTUnwrap(fixes.last)
+        var road = DriveRoadReading(point: DrivePoint(lat: fix.latitude, lon: fix.longitude), timestamp: fix.timestamp,
+                                    id: "primary", kind: .highway, limit: nil, heading: 181)
+        XCTAssertEqual(index.reading(fixes: fixes, road: road, overture: true)?.limit, 30 * 0.44704)
+        road.kind = .local
+        XCTAssertNil(index.reading(fixes: fixes, road: road, overture: true),
+                     "A local frontage street must not inherit a primary highway's sign")
         data[4] = 2
         segment(x: 7840, mph: 40)
         XCTAssertNil(try XCTUnwrap(HighwaySpeedLimits(data: data)).reading(fixes: fixes))

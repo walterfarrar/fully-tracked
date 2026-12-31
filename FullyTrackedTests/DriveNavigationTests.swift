@@ -377,14 +377,18 @@ final class DriveNavigationTests: XCTestCase {
             }
             changeSpeed(2, at: 0)
             _ = motion.step(at: 0)
-            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 120, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost30).lon * 111_320, 60, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon * 111_320, 120, accuracy: 0.01)
             for second in 0...1 {
                 changeSpeed(second == 0 ? 10 : 2, at: Double(second))
-                var previous = try XCTUnwrap(motion.ghost)
+                var previous = try XCTUnwrap(motion.ghost60)
                 for frame in 1...rate {
                     _ = motion.step(at: Double(second) + Double(frame) / Double(rate))
-                    let current = try XCTUnwrap(motion.ghost)
+                    let current = try XCTUnwrap(motion.ghost60)
                     let x = current.lon * 111_320, y = current.lat * 111_320
+                    let near = try XCTUnwrap(motion.ghost30)
+                    XCTAssertEqual(near.lat, 0, accuracy: 1e-9)
+                    XCTAssertEqual(near.lon * 111_320, (x + y) / 2, accuracy: 0.3)
                     XCTAssertTrue(abs(x - 300) < 0.01 || abs(y) < 0.01)
                     XCTAssertLessThan(LocalRouteRefinement.distance(previous, current), 900 / Double(rate))
                     if second == 0 { XCTAssertGreaterThan(x + y, (previous.lon + previous.lat) * 111_320) }
@@ -400,9 +404,11 @@ final class DriveNavigationTests: XCTestCase {
             }
             changeSpeed(0, at: 2)
             XCTAssertTrue(motion.step(at: 2.05))
-            XCTAssertNotNil(motion.ghost)
+            XCTAssertNotNil(motion.ghost30)
+            XCTAssertNotNil(motion.ghost60)
             for frame in 1...(rate * 5) { _ = motion.step(at: 2.05 + Double(frame) / Double(rate)) }
-            XCTAssertNil(motion.ghost)
+            XCTAssertNil(motion.ghost30)
+            XCTAssertNil(motion.ghost60)
             XCTAssertFalse(motion.step(at: 8))
         }
     }
@@ -417,7 +423,8 @@ final class DriveNavigationTests: XCTestCase {
         motion.update(target: pose, preview: track.cameraPreview(at: now, seconds: 60), fix: initial, age: 0, now: 0)
         _ = motion.step(at: 2)
         XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.driver), point(15, north: 5)), 0.01)
-        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost), point(15, north: 605)), 0.01)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), point(15, north: 305)), 0.01)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost60), point(15, north: 605)), 0.01)
 
         for second in [2.0, 4.0, 7.0] {
             let weak = fix(100, at: now.addingTimeInterval(second), accuracy: 90, speed: 0)
@@ -426,7 +433,8 @@ final class DriveNavigationTests: XCTestCase {
             motion.update(target: pose, preview: preview, fix: weak, age: 0, now: second)
             _ = motion.step(at: second + 1)
             XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.driver), point(15, north: 15)), 0.01)
-            XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost), point(15, north: 615)), 0.01)
+            XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), point(15, north: 315)), 0.01)
+            XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost60), point(15, north: 615)), 0.01)
         }
         let recovered = fix(15, at: now.addingTimeInterval(8), north: 65, speed: 10, course: 0)
         XCTAssertTrue(track.advance(recovered))
@@ -482,9 +490,9 @@ final class DriveNavigationTests: XCTestCase {
         let preview = navigation.cameraPreview(fix: sample, roadAhead: road)
         motion.update(target: pose, preview: preview, fix: sample, age: 0.3, now: 0)
         XCTAssertTrue(motion.step(at: 0.5))
-        XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 605, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon * 111_320, 605, accuracy: 0.01)
         _ = motion.step(at: 2)
-        XCTAssertEqual(try XCTUnwrap(motion.ghost).lon * 111_320, 605, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon * 111_320, 605, accuracy: 0.01)
     }
 
     func testChangedRoadSnapsBothPucksWithoutCrossingTheField() throws {
@@ -504,14 +512,16 @@ final class DriveNavigationTests: XCTestCase {
         for frame in 1...60 {
             _ = motion.step(at: 1 + Double(frame) / 60)
             XCTAssertEqual(try XCTUnwrap(motion.driver).lon, 0, accuracy: 1e-9)
-            XCTAssertEqual(try XCTUnwrap(motion.ghost).lon, 0, accuracy: 1e-9)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost30).lon, 0, accuracy: 1e-9)
+            XCTAssertEqual(try XCTUnwrap(motion.ghost60).lon, 0, accuracy: 1e-9)
         }
         let field = fix(80, at: now.addingTimeInterval(2), north: 100, speed: 8, course: 0)
         let lost = navigation.cameraPreview(fix: field, roadAhead: north)
         XCTAssertNil(lost)
         motion.update(target: pose, preview: lost, fix: field, age: 0, now: 2)
         _ = motion.step(at: 2.1)
-        XCTAssertNil(motion.ghost)
+        XCTAssertNil(motion.ghost30)
+        XCTAssertNil(motion.ghost60)
     }
 
     func testDownloadedRampAndTrackAreUsableWithoutSpeedLearning() throws {
@@ -643,16 +653,31 @@ final class DriveNavigationTests: XCTestCase {
         let later = now.addingTimeInterval(30)
         let beforeTurn = fix(300, at: later, speed: 10)
         navigation.update(beforeTurn, now: later)
+        XCTAssertEqual(navigation.turnMeters, 500, accuracy: 0.01)
+        XCTAssertEqual(navigation.remainingMeters, 1500, accuracy: 0.01)
+        XCTAssertEqual(navigation.remainingSeconds, 150, accuracy: 0.01, "ETA includes the road after the turn")
         let target = try XCTUnwrap(navigation.cameraTarget(fix: beforeTurn, roadAhead: nil))
         XCTAssertLessThan(LocalRouteRefinement.distance(target, shape[1]), 0.01)
         let preview = try XCTUnwrap(navigation.cameraPreview(fix: beforeTurn, roadAhead: nil))
         XCTAssertEqual(preview.point(preview.meters + 10), target)
+        // The turn is 50 seconds away. Only the 60-second sphere stops there.
+        let pose = DriveFollowCamera.pose(user: point(300), ahead: target, fallbackHeading: 90, speed: 10)
+        var motion = DriveFollowMotion(start: pose, now: 0)
+        motion.update(target: pose, preview: preview, fix: beforeTurn, age: 0, now: 0)
+        _ = motion.step(at: 0)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), point(600)), 0.01)
+        XCTAssertEqual(motion.ghost60, target)
         let timer = CheckInTimerState(anchor: later, intervalMinutes: 1, now: later)
         let checkIn = try XCTUnwrap(navigation.checkInProjection(fix: beforeTurn, timer: timer, now: later))
         XCTAssertLessThan(LocalRouteRefinement.distance(checkIn, point(800, north: 100)), 0.01)
 
         let approaching = fix(600, at: later.addingTimeInterval(30), speed: 10)
         navigation.update(approaching, now: approaching.timestamp)
+        let close = try XCTUnwrap(navigation.cameraPreview(fix: approaching, roadAhead: nil))
+        motion.update(target: pose, preview: close, fix: approaching, age: 0, now: 30)
+        for frame in 1...180 { _ = motion.step(at: 30 + Double(frame) / 30) }
+        XCTAssertEqual(motion.ghost30, motion.ghost60)
+        XCTAssertLessThan(LocalRouteRefinement.distance(try XCTUnwrap(motion.ghost30), shape[1]), 0.01)
         let afterTurn = fix(800, at: later.addingTimeInterval(55), north: 50, speed: 10, course: 0)
         navigation.update(afterTurn, now: afterTurn.timestamp)
         let next = try XCTUnwrap(navigation.cameraTarget(fix: afterTurn, roadAhead: nil))

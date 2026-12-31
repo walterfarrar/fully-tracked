@@ -25,7 +25,8 @@ struct VectorCheckInMap: UIViewRepresentable {
     let position: MapCameraPosition
     let positionRevision: Int
     let location: DrivePoint?
-    let ghost: DrivePoint?
+    let ghost30: DrivePoint?
+    let ghost60: DrivePoint?
     let driveBarTop: CGFloat?
     let driveMode: Bool
     let window: CheckInCellWindow?
@@ -114,8 +115,7 @@ struct VectorCheckInMap: UIViewRepresentable {
         private var previousHandles: [DriveRouteHandle] = []
         private var locationPin: MapPin?
         private weak var positionPuck: PositionPuck?
-        private var ghostPin: MapPin?
-        private weak var ghostPuck: PositionPuck?
+        private var spherePins: [DriveSphere: MapPin] = [:]
         private var cameraPins: [String: MapPin] = [:]
         private var routePins: [String: MapPin] = [:]
         private weak var handlePan: UIPanGestureRecognizer?
@@ -205,7 +205,6 @@ struct VectorCheckInMap: UIViewRepresentable {
                                            longitudeDelta: min(360, longitudeSpan)))
                 let camera = map.camera
                 self.positionPuck?.setPitch(camera.pitch)
-                self.ghostPuck?.setPitch(camera.pitch)
                 self.input.viewport(region, MapCamera(centerCoordinate: camera.centerCoordinate,
                     distance: camera.viewingDistance, heading: camera.heading, pitch: Double(camera.pitch)), map.zoomLevel)
             }
@@ -352,11 +351,50 @@ struct VectorCheckInMap: UIViewRepresentable {
             source.shape = MLNShapeCollectionFeature(shapes: features)
         }
 
+        private func updateSpheres(on map: MLNMapView) {
+            guard input.ghost30 != nil || input.ghost60 != nil || !spherePins.isEmpty else { return }
+            func place(_ sphere: DriveSphere, at point: DrivePoint?) {
+                guard let point else {
+                    if let pin = spherePins.removeValue(forKey: sphere) { map.removeAnnotation(pin) }
+                    return
+                }
+                if let pin = spherePins[sphere] {
+                    pin.move(to: point.coordinate)
+                } else {
+                    let pin = MapPin(kind: .sphere(sphere), coordinate: point.coordinate)
+                    spherePins[sphere] = pin
+                    map.addAnnotation(pin)
+                }
+            }
+
+            // Keep the blue puck clear. On a pitched map, widely separated
+            // points on a switchback can still cover one another on screen.
+            let driver = locationPin.map { map.convert($0.coordinate, toPointTo: map) }
+            func visible(_ point: DrivePoint?, clearOf other: CGPoint? = nil) -> DrivePoint? {
+                guard let point, point.valid else { return nil }
+                let center = map.convert(point.coordinate, toPointTo: map)
+                if let driver, hypot(center.x - driver.x, center.y - driver.y) < 26 { return nil }
+                if let other, hypot(center.x - other.x, center.y - other.y) < DriveSphere.size { return nil }
+                return point
+            }
+            let far = visible(input.ghost60)
+            let waiting: Bool
+            if let near = input.ghost30, let far {
+                waiting = LocalRouteRefinement.distance(near, far) < 0.5
+            } else {
+                waiting = false
+            }
+            let farCenter = far.map { map.convert($0.coordinate, toPointTo: map) }
+            place(.thirty, at: waiting ? nil : visible(input.ghost30, clearOf: farCenter))
+            place(.sixty, at: waiting ? nil : far)
+            place(.waiting, at: waiting ? far : nil)
+        }
+
         func updateMarkers(on map: MLNMapView) {
             if let point = input.location, point.valid {
                 if let pin = locationPin { pin.move(to: point.coordinate) }
                 else {
-                    let pin = MapPin(kind: .puck(ghost: false), coordinate: point.coordinate)
+                    let pin = MapPin(kind: .puck, coordinate: point.coordinate)
                     locationPin = pin
                     map.addAnnotation(pin)
                 }
@@ -365,17 +403,7 @@ struct VectorCheckInMap: UIViewRepresentable {
                 locationPin = nil
             }
 
-            if let point = input.ghost, point.valid {
-                if let pin = ghostPin { pin.move(to: point.coordinate) }
-                else {
-                    let pin = MapPin(kind: .puck(ghost: true), coordinate: point.coordinate)
-                    ghostPin = pin
-                    map.addAnnotation(pin)
-                }
-            } else if let pin = ghostPin {
-                map.removeAnnotation(pin)
-                ghostPin = nil
-            }
+            updateSpheres(on: map)
 
             if previousCameras != input.cameras || cameraWindowID != input.window?.id {
                 previousCameras = input.cameras
@@ -421,8 +449,7 @@ struct VectorCheckInMap: UIViewRepresentable {
             guard let pin = annotation as? MapPin else { return nil }
             let view = MapBadgeView(pin: pin) { [weak self] index in self?.input.removeVia(index) }
             if let puck = view.puck {
-                if case .puck(ghost: true) = pin.kind { ghostPuck = puck }
-                else { positionPuck = puck }
+                positionPuck = puck
                 puck.setPitch(mapView.camera.pitch)
             }
             return view
@@ -507,9 +534,65 @@ struct VectorCheckInMap: UIViewRepresentable {
     }
 }
 
+/// Fixed-size, front-facing markers. Only the driver's puck tilts with the map.
+private enum DriveSphere {
+    case thirty, sixty, waiting
+    static let size: CGFloat = 25
+
+    @MainActor func configure(_ view: UIView) {
+        let teal = UIColor(red: 0.00, green: 0.46, blue: 0.45, alpha: 1)
+        let violet = UIColor(red: 0.38, green: 0.24, blue: 0.79, alpha: 1)
+        let highlight = self == .sixty ? UIColor(red: 0.86, green: 0.80, blue: 1, alpha: 1)
+                                      : UIColor(red: 0.65, green: 1, blue: 0.93, alpha: 1)
+        let shade = self == .thirty ? UIColor(red: 0, green: 0.15, blue: 0.21, alpha: 1)
+                                    : UIColor(red: 0.14, green: 0.07, blue: 0.35, alpha: 1)
+        let globe = CAGradientLayer()
+        globe.frame = view.bounds
+        globe.cornerRadius = Self.size / 2
+        globe.masksToBounds = true
+        globe.type = .radial
+        globe.startPoint = CGPoint(x: 0.34, y: 0.19)
+        globe.endPoint = CGPoint(x: 1.04, y: 0.96)
+        globe.colors = [UIColor.white.cgColor, highlight.cgColor,
+                        (self == .sixty ? violet : teal).cgColor,
+                        (self == .thirty ? teal : violet).cgColor, shade.cgColor]
+        globe.locations = [0, 0.09, 0.30, 0.51, 0.94]
+        globe.borderWidth = 1.3
+        globe.borderColor = UIColor.white.cgColor
+        view.layer.addSublayer(globe)
+        view.layer.zPosition = 0.5
+        view.layer.shadowPath = UIBezierPath(ovalIn: view.bounds).cgPath
+        view.layer.shadowOffset = CGSize(width: 0, height: 2)
+        view.layer.shadowOpacity = 0.4
+        view.layer.shadowRadius = 2
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = true
+        if self == .waiting {
+            let pause = UIImageView(image: UIImage(systemName: "pause.fill"))
+            pause.frame = view.bounds.insetBy(dx: 6.5, dy: 6.5)
+            pause.contentMode = .scaleAspectFit
+            pause.tintColor = .white
+            view.addSubview(pause)
+            view.accessibilityLabel = "Both forecasts wait here for the next direction or more road data"
+        } else {
+            let label = UILabel(frame: view.bounds.offsetBy(dx: 0, dy: 0.5))
+            let seconds = self == .thirty ? 30 : 60
+            label.text = String(seconds)
+            label.textAlignment = .center
+            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .heavy)
+            label.textColor = .white
+            label.shadowColor = UIColor.black.withAlphaComponent(0.5)
+            label.shadowOffset = CGSize(width: 0, height: 0.5)
+            view.addSubview(label)
+            view.accessibilityLabel = "Drive forecast, up to \(seconds) seconds ahead"
+        }
+    }
+}
+
 private final class MapPin: MLNPointAnnotation {
     enum Kind {
-        case puck(ghost: Bool)
+        case puck
+        case sphere(DriveSphere)
         case camera(MappedCamera)
         case handle(DriveRouteHandle)
     }
@@ -544,17 +627,20 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
         super.init(annotation: pin, reuseIdentifier: nil)
         let size: CGFloat
         switch pin.kind {
-        case .puck(let ghost):
-            size = ghost ? 22 : 28
+        case .puck:
+            size = 28
             let marker = PositionPuck(frame: CGRect(x: 0, y: 0, width: size, height: size))
-            marker.alpha = ghost ? 0.6 : 1
             frame.size = marker.bounds.size
             addSubview(marker)
             puck = marker
-            layer.zPosition = ghost ? 0.5 : 1
-            isUserInteractionEnabled = !ghost
-            accessibilityLabel = ghost ? "Drive target, up to 60 seconds ahead" : "Current position"
+            layer.zPosition = 1
+            accessibilityLabel = "Current position"
             isAccessibilityElement = true
+            return
+        case .sphere(let sphere):
+            size = DriveSphere.size
+            frame.size = CGSize(width: size, height: size)
+            sphere.configure(self)
             return
         case .camera(let camera):
             size = 25

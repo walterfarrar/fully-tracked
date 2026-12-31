@@ -182,8 +182,7 @@ private struct LiveCheckInMap: View {
                     .foregroundStyle(Theme.muted)
             }
             controls
-            if guidance.active { navigationBanner }
-            else {
+            if !guidance.active {
                 Text(privacy.busy || privacy.isDraggingRoute ? privacy.routeStatus : privacy.cameraStatus)
                     .font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
@@ -240,7 +239,6 @@ private struct LiveCheckInMap: View {
                     Text(roadMonitor.status).font(Theme.font(11)).lineLimit(2)
                         .padding(8).background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
-                if guidance.active { navigationBanner }
                 Spacer(minLength: 20)
                 if !cameraAlerts.message.isEmpty {
                     Label(cameraAlerts.message, systemImage: "camera.fill")
@@ -270,30 +268,33 @@ private struct LiveCheckInMap: View {
     }
 
     private var driveDestinationBar: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button { showRoutes = true } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "magnifyingglass")
-                    Text(privacy.to.isEmpty ? "Where to?" : privacy.to).lineLimit(1)
-                    Spacer()
-                    Image(systemName: "chevron.up")
-                }
-                .font(Theme.font(18, weight: .medium))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Search destinations and navigation")
+        VStack(alignment: .leading, spacing: guidance.active ? 8 : 12) {
             if guidance.active {
-                routeSummary
-                HStack {
-                    Text(guidance.route?.cameraStrategy?.title ?? "Navigating")
-                    Spacer()
-                    Button("End navigation", action: stopNavigation).frame(minHeight: 44)
-                }.font(Theme.font(14))
-            } else if privacy.activeRoute != nil { routeSummary }
-            Text(privacy.cameraStatus).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(2)
+                navigationDetails
+            } else {
+                Button { showRoutes = true } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "magnifyingglass")
+                        Text(privacy.to.isEmpty ? "Where to?" : privacy.to).lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.up")
+                    }
+                    .font(Theme.font(18, weight: .medium))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Search destinations and navigation")
+                if privacy.activeRoute != nil { routeSummary }
+            }
+            HStack(spacing: 8) {
+                if guidance.active, let strategy = guidance.route?.cameraStrategy {
+                    Text(strategy.title).foregroundStyle(Theme.accent).fixedSize()
+                }
+                Text(privacy.cameraStatus).foregroundStyle(Theme.muted).lineLimit(2)
+            }
+            .font(Theme.font(11))
         }
-        .padding(16)
+        .padding(.horizontal, 16).padding(.vertical, guidance.active ? 12 : 16)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20))
     }
 
@@ -384,15 +385,7 @@ private struct LiveCheckInMap: View {
     @ViewBuilder
     private var routeSummary: some View {
         if guidance.active {
-            HStack {
-                Text("\(guidance.remainingMeters / 1609.344, specifier: "%.1f") mi · \(Int(ceil(guidance.remainingSeconds / 60))) min")
-                Spacer()
-                if !guidance.arrived {
-                    Text(Date().addingTimeInterval(guidance.remainingSeconds), style: .time)
-                }
-            }
-            .font(Theme.font(14))
-            if !guidance.status.isEmpty { Text(guidance.status).font(Theme.font(12)) }
+            navigationDetails
         } else if let route = privacy.activeRoute {
             HStack {
                 Button("\(route.miles, specifier: "%.1f") mi · \(Int(ceil(speedProfile.estimatedSeconds(for: route) / 60))) min · Directions") {
@@ -548,17 +541,72 @@ private struct LiveCheckInMap: View {
         camera.follow(target, preview: preview, fix: fix, age: age, current: viewport.camera)
     }
 
-    private var navigationBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !guidance.arrived {
-                Text(guidance.turnMeters < 160 ? "\(Int((guidance.turnMeters * 3.28084 / 10).rounded()) * 10) ft" : String(format: "%.1f mi", guidance.turnMeters / 1609.344))
-                    .font(Theme.font(14))
+    private var navigationDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                if guidance.arrived {
+                    Image(systemName: "checkmark.circle.fill").font(.title).foregroundStyle(Theme.accent)
+                } else {
+                    Text(nextTurnDistance)
+                        .font(Theme.font(18, weight: .bold)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .frame(width: 76, height: 44)
+                        .foregroundStyle(Theme.background)
+                        .background(Theme.accent, in: RoundedRectangle(cornerRadius: 12))
+                }
+                Text(guidance.instruction)
+                    .font(Theme.font(20, weight: .medium))
+                    .lineLimit(3).minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text(guidance.instruction).font(Theme.font(20, weight: .medium))
-                .accessibilityAddTraits(.updatesFrequently)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.updatesFrequently)
+            Rectangle().fill(Theme.line).frame(height: 1)
+            HStack(spacing: 10) {
+                Button { showRoutes = true } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "flag.checkered").foregroundStyle(Theme.accent)
+                            Text(privacy.to).font(Theme.font(16, weight: .medium)).lineLimit(1)
+                            Image(systemName: "chevron.up").font(.caption2).foregroundStyle(Theme.muted)
+                        }
+                        if !guidance.arrived { tripEstimate }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Open destination and route details")
+                Button(action: stopNavigation) {
+                    Text("End").font(Theme.font(16, weight: .medium))
+                        .frame(width: 60, height: 44)
+                        .foregroundStyle(Theme.danger)
+                        .background(Theme.danger.opacity(0.12), in: Capsule())
+                }
+                .accessibilityLabel("End navigation")
+            }
+            if !guidance.status.isEmpty {
+                Text(guidance.status).font(Theme.font(12)).foregroundStyle(Theme.accent)
+            }
         }
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var nextTurnDistance: String {
+        let meters = guidance.turnMeters
+        if meters < 160 { return "\(Int((meters * 3.28084 / 10).rounded()) * 10) ft" }
+        return String(format: "%.1f mi", meters / 1609.344)
+    }
+
+    private var tripEstimate: some View {
+        let arrival = Date().addingTimeInterval(guidance.remainingSeconds)
+        return HStack(spacing: 6) {
+            Text("ETA \(arrival, style: .time)").foregroundStyle(Theme.accent)
+                .layoutPriority(1)
+            Text("· \(Int(ceil(guidance.remainingSeconds / 60))) min · \(guidance.remainingMeters / 1609.344, specifier: "%.1f") mi")
+                .foregroundStyle(Theme.ink)
+        }
+        .font(Theme.font(14, weight: .medium)).monospacedDigit()
+        .lineLimit(1).minimumScaleFactor(0.8)
     }
 
     private func startNavigation() {

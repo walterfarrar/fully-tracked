@@ -25,28 +25,35 @@ struct HighwaySpeedLimits {
         let mph: Int
     }
 
-    /// Keep the route identity across speed zones, but require two readings
-    /// in the same zone before displaying a section limit.
-    func reading(fixes: [LocationFix], road: DriveRoadReading? = nil, allowSectionLimit: Bool = true) -> DriveRoadReading? {
-        guard let fix = fixes.last, fix.accuracy >= 0, fix.accuracy <= 15,
-              let course = fix.course, (0..<360).contains(course), (fix.speed ?? 0) >= 2 else { return nil }
+    static func observationStart(fixes: [LocationFix], endingAt fix: LocationFix) -> LocationFix? {
         let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
-        guard point.valid, let prior = fixes.dropLast().reversed().first(where: {
+        guard point.valid, (fix.speed ?? 0) >= 2 else { return nil }
+        return fixes.dropLast().reversed().first {
             let age = fix.timestamp.timeIntervalSince($0.timestamp)
             return age > 0 && age <= 8 && $0.accuracy >= 0 && $0.accuracy <= 15 &&
                 LocalRouteRefinement.distance(point, DrivePoint(lat: $0.latitude, lon: $0.longitude)) >= 18
-        }) else { return nil }
+        }
+    }
+
+    /// Keep the route identity across speed zones, but require two readings
+    /// in the same zone before displaying a section limit.
+    func reading(fixes: [LocationFix], road: DriveRoadReading? = nil, allowSectionLimit: Bool = true,
+                 overture: Bool = false) -> DriveRoadReading? {
+        guard let fix = fixes.last, fix.accuracy >= 0, fix.accuracy <= 15,
+              let course = fix.course, (0..<360).contains(course),
+              let prior = Self.observationStart(fixes: fixes, endingAt: fix) else { return nil }
+        let point = DrivePoint(lat: fix.latitude, lon: fix.longitude)
         let start = DrivePoint(lat: prior.latitude, lon: prior.longitude)
         let dx = (point.lon - start.lon) * cos(point.lat * .pi / 180)
         let bearing = (atan2(dx, point.lat - start.lat) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
         guard start.valid, DriveRoadReading.headingDifference(bearing, course) <= 25,
-              let section = match(point, heading: course, kind: road?.kind),
-              let priorSection = match(start, heading: bearing, kind: road?.kind),
+              let section = match(point, heading: course, kind: road?.kind, overture: overture),
+              let priorSection = match(start, heading: bearing, kind: road?.kind, overture: overture),
               priorSection.route == section.route else { return nil }
         let useLimit = allowSectionLimit && road?.limit == nil && priorSection == section
         if var road {
             guard road.learnable, road.applies(to: fix),
-                  match(road.point, heading: road.heading, kind: road.kind) == section else { return nil }
+                  match(road.point, heading: road.heading, kind: road.kind, overture: overture) == section else { return nil }
             road.sectionRoute = section.route
             if useLimit {
                 road.limit = Double(section.mph) * 0.44704
@@ -60,10 +67,22 @@ struct HighwaySpeedLimits {
             learnable: false, isSectionLimit: useLimit, sectionRoute: section.route)
     }
 
-    private func match(_ point: DrivePoint, heading: Double, kind: DriveRoadKind?) -> Section? {
+    private func match(_ point: DrivePoint, heading: Double, kind: DriveRoadKind?, overture: Bool) -> Section? {
         let scale = cos(point.lat * .pi / 180)
         var result: Section?
         let unambiguous = visit(near: point, radius: 1) { a, b, system, candidate in
+            // Overture uses our own class codes. Keep motorway and arterial
+            // signs off frontage streets. Secondary roads are classified as
+            // local by Valhalla and highway by the bundled OSM graph.
+            if overture {
+                switch kind {
+                case .interstate where system != 1,
+                     .highway where ![2, 3, 5].contains(system),
+                     .local where system < 5, .neighborhood where system != 7,
+                     nil where system < 5: return true
+                default: break
+                }
+            }
             switch kind {
             case .service, .dirt: return true
             case .neighborhood where system < 5, .local where system < 3,

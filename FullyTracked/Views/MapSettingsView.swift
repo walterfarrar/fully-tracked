@@ -16,7 +16,7 @@ struct MapSettingsView: View {
             Form {
                 Section("Driving") {
                     Toggle("Drive mode", isOn: $driveMode)
-                    Text("The smaller blue puck follows the road up to 60 seconds ahead. It waits at uncertain turns and hides if Drive loses the road.")
+                    Text("The teal 30 and violet 60 spheres show up to 30 and 60 seconds ahead. A pause symbol appears when both reach the next turn or the end of the known road.")
                         .font(.footnote)
                     Toggle("Spoken directions", isOn: $guidance.voiceEnabled)
                     Toggle("Camera warning and shutter sounds", isOn: $cameraSounds)
@@ -63,7 +63,7 @@ struct MapSettingsView: View {
                         }
                     }
                     Text("When stopped on a matched road without a mapped sign, you can save a posted limit for that segment and direction. It stays on this phone and expires when the road map changes.").font(.footnote)
-                    Text("OSM and Overture show mapped limits. FHWA is a daytime section limit. Estimated defaults use mapped building density and never trigger speed warnings. Always follow posted signs.").font(.footnote)
+                    Text("OSM and Overture show mapped limits. FHWA shows a daytime section limit. Gold estimates use Alabama road details or building density. They never trigger speed warnings or affect ETA. Always follow posted signs.").font(.footnote)
                 }
                 Section("Learned driving speeds") {
                     if let route = guidance.route, !route.roadMetadataStatus.isEmpty { Text(route.roadMetadataStatus).font(.footnote) }

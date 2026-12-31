@@ -20,8 +20,8 @@ struct DriveSpeedHUD: View {
         HStack(spacing: 6) {
             tile(title: "YOUR\nSPEED", value: label(speed), background: speedColor)
                 .accessibilityLabel("Your speed: \(label(speed)) miles per hour. \(warningText)")
-            tile(title: source == .urban ? "ESTIMATED\nDEFAULT" : "\(source?.label.uppercased() ?? "SPEED")\nLIMIT",
-                 value: label(limit), background: .white)
+            tile(title: source?.isEstimate == true ? "ESTIMATED\nDEFAULT" : "\(source?.label.uppercased() ?? "SPEED")\nLIMIT",
+                 value: label(limit), background: source?.isEstimate == true ? Theme.accent : .white)
                 .accessibilityLabel(limitLabel)
         }
     }

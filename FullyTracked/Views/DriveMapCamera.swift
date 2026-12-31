@@ -7,24 +7,27 @@ import QuartzCore
 private struct DriveGhostMotion {
     private var preview: DriveCameraPreview?
     private var meters = 0.0
+    private var targetMeters = 0.0
     private var returning = false
     private(set) var point: DrivePoint?
 
-    mutating func update(_ next: DriveCameraPreview?, travel: Double, stopped: Bool, wasStopped: Bool) {
+    mutating func update(_ next: DriveCameraPreview?, travel: Double, stopped: Bool, wasStopped: Bool,
+                         maxMeters: Double = .infinity) {
         guard let next else {
             if stopped { returning = true }
             else { self = DriveGhostMotion() }
             return
         }
+        targetMeters = min(maxMeters, next.meters)
         if let point {
             if let along = next.offset(point, meters + travel) {
                 meters = max(0, along - travel)
             } else {
                 // A new branch has no valid interpolation from the old one.
-                meters = min(meters, next.meters)
+                meters = min(meters, targetMeters)
             }
         } else {
-            meters = wasStopped ? 0 : next.meters
+            meters = wasStopped ? 0 : targetMeters
         }
         preview = next
         returning = stopped
@@ -32,7 +35,7 @@ private struct DriveGhostMotion {
 
     mutating func step(travel: Double, elapsed: Double) -> Bool {
         guard let preview else { return false }
-        let goal = returning ? 0 : preview.meters
+        let goal = returning ? 0 : targetMeters
         let decay = exp(-elapsed / DriveFollowCamera.blendSeconds)
         meters = goal + (meters - goal) * decay
         if returning && meters < 5 {
@@ -51,10 +54,12 @@ struct DriveFollowMotion {
     static let horizon = 1.25
     private(set) var pose: DriveFollowPose
     private(set) var driver: DrivePoint?
-    private var ghostMotion = DriveGhostMotion()
+    private var nearMotion = DriveGhostMotion()
+    private var farMotion = DriveGhostMotion()
     private var driverPath: DriveCameraPreview?
     private var coastHorizon = Self.horizon
-    var ghost: DrivePoint? { ghostMotion.point }
+    var ghost30: DrivePoint? { nearMotion.point }
+    var ghost60: DrivePoint? { farMotion.point }
     private var target: DriveFollowPose
     private var turnHeading: Double
     private var origin: DrivePoint
@@ -114,7 +119,12 @@ struct DriveFollowMotion {
            LocalRouteRefinement.distance(point, snapped) <= min(20, max(12, fix.accuracy)) {
             driverPath = preview
         }
-        ghostMotion.update(preview, travel: speed * min(coastHorizon, max(0, age)), stopped: stopped, wasStopped: wasStopped)
+        // Cap each horizon separately. A turn 40 seconds away should leave
+        // the nearer sphere at 30 seconds, not halfway to the turn.
+        let travel = speed * min(coastHorizon, max(0, age))
+        nearMotion.update(preview, travel: travel, stopped: stopped, wasStopped: wasStopped,
+                          maxMeters: max(0, displaySpeed ?? 0) * 30)
+        farMotion.update(preview, travel: travel, stopped: stopped, wasStopped: wasStopped)
         return true
     }
 
@@ -154,8 +164,9 @@ struct DriveFollowMotion {
                 translated(current, seconds: delta), translated(origin, seconds: travel),
                 1 - exp(-elapsed / 0.18))
         }
-        let ghostMoving = ghostMotion.step(travel: speed * travel, elapsed: dt)
-        return (speed > 0 && age < coastHorizon) || ghostMoving || pose != goal || turnHeading != target.heading
+        let nearMoving = nearMotion.step(travel: speed * travel, elapsed: dt)
+        let farMoving = farMotion.step(travel: speed * travel, elapsed: dt)
+        return (speed > 0 && age < coastHorizon) || nearMoving || farMoving || pose != goal || turnHeading != target.heading
     }
 }
 
@@ -169,7 +180,8 @@ final class DriveMapCamera: ObservableObject {
     private(set) var positionRevision = 0
     // Publish one change per frame, with the marker and camera in sync.
     private(set) var driver: DrivePoint?
-    private(set) var ghost: DrivePoint?
+    private(set) var ghost30: DrivePoint?
+    private(set) var ghost60: DrivePoint?
     private var motion: DriveFollowMotion?
     private var link: CADisplayLink?
 
@@ -203,10 +215,11 @@ final class DriveMapCamera: ObservableObject {
         link?.invalidate()
         link = nil
         motion = nil
-        if driver != nil || ghost != nil {
+        if driver != nil || ghost30 != nil || ghost60 != nil {
             objectWillChange.send()
             driver = nil
-            ghost = nil
+            ghost30 = nil
+            ghost60 = nil
         }
     }
 
@@ -216,7 +229,8 @@ final class DriveMapCamera: ObservableObject {
         self.motion = motion
         let pose = motion.pose
         driver = motion.driver
-        ghost = motion.ghost
+        ghost30 = motion.ghost30
+        ghost60 = motion.ghost60
         position = .camera(MapCamera(centerCoordinate: pose.point.coordinate, distance: pose.distance,
                                      heading: pose.heading, pitch: pose.pitch))
         if !running {
