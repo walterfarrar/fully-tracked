@@ -16,7 +16,7 @@ struct MapSettingsView: View {
             Form {
                 Section("Driving") {
                     Toggle("Drive mode", isOn: $driveMode)
-                    Text("The teal 30 and violet 60 spheres show up to 30 and 60 seconds ahead. A pause symbol appears when both reach the next turn or the end of the known road.")
+                    Text("The teal sphere looks up to 30 seconds ahead and the violet sphere up to 60 seconds. They wait at the next turn or the end of the known road.")
                         .font(.footnote)
                     Toggle("Spoken directions", isOn: $guidance.voiceEnabled)
                     Toggle("Camera warning and shutter sounds", isOn: $cameraSounds)

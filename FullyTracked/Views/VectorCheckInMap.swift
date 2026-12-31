@@ -373,21 +373,15 @@ struct VectorCheckInMap: UIViewRepresentable {
             func visible(_ point: DrivePoint?, clearOf other: CGPoint? = nil) -> DrivePoint? {
                 guard let point, point.valid else { return nil }
                 let center = map.convert(point.coordinate, toPointTo: map)
-                if let driver, hypot(center.x - driver.x, center.y - driver.y) < 26 { return nil }
+                let clearance = (PositionPuck.size + DriveSphere.size) / 2
+                if let driver, hypot(center.x - driver.x, center.y - driver.y) < clearance { return nil }
                 if let other, hypot(center.x - other.x, center.y - other.y) < DriveSphere.size { return nil }
                 return point
             }
             let far = visible(input.ghost60)
-            let waiting: Bool
-            if let near = input.ghost30, let far {
-                waiting = LocalRouteRefinement.distance(near, far) < 0.5
-            } else {
-                waiting = false
-            }
             let farCenter = far.map { map.convert($0.coordinate, toPointTo: map) }
-            place(.thirty, at: waiting ? nil : visible(input.ghost30, clearOf: farCenter))
-            place(.sixty, at: waiting ? nil : far)
-            place(.waiting, at: waiting ? far : nil)
+            place(.thirty, at: visible(input.ghost30, clearOf: farCenter))
+            place(.sixty, at: far)
         }
 
         func updateMarkers(on map: MLNMapView) {
@@ -536,56 +530,45 @@ struct VectorCheckInMap: UIViewRepresentable {
 
 /// Fixed-size, front-facing markers. Only the driver's puck tilts with the map.
 private enum DriveSphere {
-    case thirty, sixty, waiting
-    static let size: CGFloat = 25
+    case thirty, sixty
+    static let size: CGFloat = 14
 
     @MainActor func configure(_ view: UIView) {
-        let teal = UIColor(red: 0.00, green: 0.46, blue: 0.45, alpha: 1)
-        let violet = UIColor(red: 0.38, green: 0.24, blue: 0.79, alpha: 1)
-        let highlight = self == .sixty ? UIColor(red: 0.86, green: 0.80, blue: 1, alpha: 1)
-                                      : UIColor(red: 0.65, green: 1, blue: 0.93, alpha: 1)
-        let shade = self == .thirty ? UIColor(red: 0, green: 0.15, blue: 0.21, alpha: 1)
-                                    : UIColor(red: 0.14, green: 0.07, blue: 0.35, alpha: 1)
+        // Broad, colored light across the face and soft falloff at the rim.
+        let colors: [UIColor] = self == .thirty
+            ? [UIColor(red: 0.27, green: 0.81, blue: 0.74, alpha: 1),
+               UIColor(red: 0.04, green: 0.59, blue: 0.56, alpha: 1),
+               UIColor(red: 0.01, green: 0.29, blue: 0.32, alpha: 1)]
+            : [UIColor(red: 0.69, green: 0.57, blue: 0.96, alpha: 1),
+               UIColor(red: 0.49, green: 0.33, blue: 0.81, alpha: 1),
+               UIColor(red: 0.26, green: 0.15, blue: 0.51, alpha: 1)]
         let globe = CAGradientLayer()
         globe.frame = view.bounds
         globe.cornerRadius = Self.size / 2
         globe.masksToBounds = true
         globe.type = .radial
-        globe.startPoint = CGPoint(x: 0.34, y: 0.19)
-        globe.endPoint = CGPoint(x: 1.04, y: 0.96)
-        globe.colors = [UIColor.white.cgColor, highlight.cgColor,
-                        (self == .sixty ? violet : teal).cgColor,
-                        (self == .thirty ? teal : violet).cgColor, shade.cgColor]
-        globe.locations = [0, 0.09, 0.30, 0.51, 0.94]
-        globe.borderWidth = 1.3
-        globe.borderColor = UIColor.white.cgColor
+        globe.startPoint = CGPoint(x: 0.34, y: 0.28)
+        globe.endPoint = CGPoint(x: 1, y: 0.94)
+        globe.colors = colors.map(\.cgColor)
+        globe.locations = [0, 0.55, 1]
+        let falloff = CAGradientLayer()
+        falloff.frame = globe.bounds
+        falloff.type = .radial
+        falloff.startPoint = CGPoint(x: 0.5, y: 0.5)
+        falloff.endPoint = CGPoint(x: 1, y: 1)
+        falloff.colors = [UIColor.clear.cgColor, UIColor.black.withAlphaComponent(0.22).cgColor]
+        falloff.locations = [0.72, 1]
+        globe.addSublayer(falloff)
         view.layer.addSublayer(globe)
         view.layer.zPosition = 0.5
         view.layer.shadowPath = UIBezierPath(ovalIn: view.bounds).cgPath
-        view.layer.shadowOffset = CGSize(width: 0, height: 2)
-        view.layer.shadowOpacity = 0.4
-        view.layer.shadowRadius = 2
+        view.layer.shadowOffset = CGSize(width: 0, height: 1)
+        view.layer.shadowOpacity = 0.28
+        view.layer.shadowRadius = 1.5
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = true
-        if self == .waiting {
-            let pause = UIImageView(image: UIImage(systemName: "pause.fill"))
-            pause.frame = view.bounds.insetBy(dx: 6.5, dy: 6.5)
-            pause.contentMode = .scaleAspectFit
-            pause.tintColor = .white
-            view.addSubview(pause)
-            view.accessibilityLabel = "Both forecasts wait here for the next direction or more road data"
-        } else {
-            let label = UILabel(frame: view.bounds.offsetBy(dx: 0, dy: 0.5))
-            let seconds = self == .thirty ? 30 : 60
-            label.text = String(seconds)
-            label.textAlignment = .center
-            label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .heavy)
-            label.textColor = .white
-            label.shadowColor = UIColor.black.withAlphaComponent(0.5)
-            label.shadowOffset = CGSize(width: 0, height: 0.5)
-            view.addSubview(label)
-            view.accessibilityLabel = "Drive forecast, up to \(seconds) seconds ahead"
-        }
+        let seconds = self == .thirty ? 30 : 60
+        view.accessibilityLabel = "Drive forecast, up to \(seconds) seconds ahead"
     }
 }
 
@@ -628,7 +611,7 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
         let size: CGFloat
         switch pin.kind {
         case .puck:
-            size = 28
+            size = PositionPuck.size
             let marker = PositionPuck(frame: CGRect(x: 0, y: 0, width: size, height: size))
             frame.size = marker.bounds.size
             addSubview(marker)
@@ -693,6 +676,7 @@ private final class MapBadgeView: MLNAnnotationView, UIContextMenuInteractionDel
 /// The base stays centered on the fix. Tilting reveals the side of the puck
 /// without changing its screen width or moving the annotation.
 private final class PositionPuck: UIView {
+    static let size: CGFloat = 28
     private let face = CAGradientLayer()
     private let side = CAGradientLayer()
     private let silhouette = CAShapeLayer()
