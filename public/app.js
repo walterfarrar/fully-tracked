@@ -1995,12 +1995,21 @@ function cellPopup(cell) {
   const wrap = document.createElement('div');
   const text = document.createElement('p');
   text.textContent = points.length === 1 ? '1 check-in in this cell' : `${points.length} check-ins in this cell`;
+  const times = document.createElement('ul');
+  times.className = 'cell-times';
+  const formatter = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short' });
+  const dates = points.map(point => Date.parse(point.occurredAt)).filter(Number.isFinite).sort((a, b) => b - a);
+  for (const date of dates) {
+    const row = document.createElement('li');
+    row.textContent = formatter.format(date);
+    times.append(row);
+  }
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'clear-cell';
   button.textContent = 'Clear this cell';
   button.addEventListener('click', () => { void clearMapCell(cell); });
-  wrap.append(text, button);
+  wrap.append(text, times, button);
   return wrap;
 }
 

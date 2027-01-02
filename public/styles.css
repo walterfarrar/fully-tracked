@@ -383,6 +383,17 @@ button:disabled { opacity: 0.45; cursor: wait; }
 
 .leaflet-popup-content p { margin: 0; }
 
+.cell-times {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  max-height: min(10rem, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cell-times li + li { margin-top: 0.5rem; }
+
 .leaflet-popup-content .clear-cell {
   display: block;
   margin: 0.7rem 0 0;

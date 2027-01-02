@@ -58,6 +58,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     let liveMapLocation = LiveMapLocation()
     private var mapVisible = false
     private var navigationActive = false
+    private var mapCheck = MapCheckInRequest()
     private var driveCheck: DriveCheckInWindow?
     private var driveDeadlineTask: Task<Void, Never>?
     private var latestFix: LocationFix? {
@@ -132,7 +133,10 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     func setMapVisible(_ visible: Bool) {
         mapVisible = visible
         if visible { liveMapLocation.fix = latestFix }
-        if !visible { setNavigationActive(false) }
+        if !visible {
+            mapCheck = MapCheckInRequest()
+            setNavigationActive(false)
+        }
     }
 
     /// Foreground navigation uses its own high-accuracy stream. Check-in save
@@ -140,6 +144,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
     func setNavigationActive(_ active: Bool) {
         guard active != navigationActive else { return }
         navigationActive = active
+        mapCheck = MapCheckInRequest()
         scheduleDriveCheck()
         UIApplication.shared.isIdleTimerDisabled = active
         if active {
@@ -154,12 +159,19 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
         }
     }
 
-    /// A foreground map refresh never creates an extra journal entry.
-    func refreshMapLocation() {
-        guard !navigationActive else { return }
-        guard UIApplication.shared.applicationState == .active else { return }
-        guard manager.authorizationStatus == .authorizedAlways
-            || manager.authorizationStatus == .authorizedWhenInUse else { return }
+    var locationAuthorized: Bool {
+        manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse
+    }
+
+    /// Recenter requests can also cover a due check. Periodic calls only
+    /// request a reading when the normal location stream hasn't covered it.
+    func refreshMapLocation(onlyIfDue: Bool = false) {
+        guard mapVisible, !navigationActive, locationAuthorized,
+              UIApplication.shared.applicationState == .active else { return }
+        let requested = trackingEnabled && !manualCheckIn && mapCheck.beginIfDue(
+            now: Date(), intervalMinutes: intervalMinutes,
+            lastCheckedAt: lastAutomaticCheckAt, lastSavedAt: lastAcceptedAt)
+        guard requested || !onlyIfDue else { return }
         mapManager.delegate = self
         mapManager.desiredAccuracy = kCLLocationAccuracyBest
         mapManager.requestLocation()
@@ -174,6 +186,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
 
     func setTrackingEnabled(_ enabled: Bool) {
         trackingEnabled = enabled
+        mapCheck = MapCheckInRequest()
         scheduleDriveCheck()
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if !configured {
@@ -271,7 +284,14 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
                     receivedAfterDeadline: fixes.contains { $0.timestamp >= deadline && $0.timestamp <= now })
             }
             if fromMap {
-                if let scheduled { self.consume(scheduled, manual: false) }
+                if let scheduled {
+                    self.consume(scheduled, manual: false)
+                } else if self.mapVisible, !self.navigationActive, !self.manualCheckIn,
+                          self.trackingEnabled, self.locationAuthorized,
+                          let fix = self.mapCheck.measurement(fixes.last, now: now) {
+                    // Recheck cadence in case the normal stream got here first.
+                    self.consume(fix, manual: false)
+                }
                 return
             }
             let fromFloor = managerID == ObjectIdentifier(self.floorManager)
@@ -347,6 +367,7 @@ final class LocationTracker: NSObject, ObservableObject, CLLocationManagerDelega
                 manager.requestLocation()
             }
         case .denied, .restricted:
+            mapCheck = MapCheckInRequest()
             driveDeadlineTask?.cancel()
             driveCheck = nil
             releaseAlwaysSession()

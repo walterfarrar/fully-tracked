@@ -50,6 +50,25 @@ test('map quarters each save cell and draws only occupied quarters', () => {
   assert.equal(negative[0].west, 0);
 });
 
+test('cell popup lists recorded weekdays, dates and times newest first for just the tapped quarter', () => {
+  const { sandbox } = browser();
+  sandbox.document.createElement = tag => ({
+    tag, children: [], append(...children) { this.children.push(...children); }, addEventListener() {},
+  });
+  const first = { type: 'location', ...point, occurredAt: new Date(start).toISOString() };
+  const later = start + 86400000;
+  sandbox.entries = [
+    first, { ...first, occurredAt: new Date(later).toISOString() },
+    { ...first, latitude: point.latitude + 0.0007 }, { ...first, type: 'meal' },
+  ];
+  const popup = vm.runInContext('allEntries = entries; cellPopup(mapCell(entries[0].latitude, entries[0].longitude))', sandbox);
+  const [heading, times, clear] = popup.children;
+  assert.equal(heading.textContent, '2 check-ins in this cell');
+  const format = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short' });
+  assert.deepEqual(times.children.map(row => row.textContent), [format.format(later), format.format(start)]);
+  assert.equal(clear.textContent, 'Clear this cell');
+});
+
 test('grid boundaries use floor for negative coordinates and distinguish adjacent cells', () => {
   assert.equal(gridCell(-0.0001, 0.0001).south, -0.00125);
   assert.equal(gridCell(-0.0001, 0.0001).west, 0);

@@ -45,6 +45,28 @@ enum LocationCheckInPolicy {
     }
 }
 
+/// A quiet location stream can leave the ordinary map waiting past the
+/// deadline. Space out one-shot requests, including after errors or timeouts.
+struct MapCheckInRequest {
+    private static let retryInterval: TimeInterval = 30
+    private var requestedAt: Date?
+
+    mutating func beginIfDue(now: Date, intervalMinutes: Int, lastCheckedAt: Date?, lastSavedAt: Date?) -> Bool {
+        guard now.timeIntervalSince(requestedAt ?? .distantPast) >= Self.retryInterval,
+              LocationCheckInPolicy.isCheckDue(now: now, intervalMinutes: intervalMinutes,
+                                              lastCheckedAt: lastCheckedAt, lastSavedAt: lastSavedAt) else { return false }
+        requestedAt = now
+        return true
+    }
+
+    func measurement(_ fix: LocationFix?, now: Date) -> LocationFix? {
+        guard let requestedAt, now.timeIntervalSince(requestedAt) < Self.retryInterval,
+              let fix, fix.isRecordable(now: now),
+              fix.timestamp >= requestedAt.addingTimeInterval(-5) else { return nil }
+        return fix
+    }
+}
+
 /// A single real measurement near the upcoming deadline. The nominal drive
 /// stream is 1 Hz, so a fix within half a second can be used at the deadline.
 /// Otherwise compare the fixes on either side when the next sample arrives.
@@ -82,6 +104,13 @@ struct CheckInTimerState {
 
     let progress: Double
     let remaining: TimeInterval
+
+    func mapCountdown(trackingEnabled: Bool, locationAuthorized: Bool) -> (text: String, accessibility: String) {
+        guard trackingEnabled else { return ("Off", "Automatic check-ins off") }
+        guard locationAuthorized else { return ("No GPS", "Location access needed") }
+        guard remaining > 0 else { return ("GPS…", "Waiting for location") }
+        return countdown
+    }
 
     var countdown: (text: String, accessibility: String) {
         let total = Int(ceil(remaining))

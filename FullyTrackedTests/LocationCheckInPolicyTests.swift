@@ -120,6 +120,41 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(first.remaining, 0)
     }
 
+    func testMapRequestsOnlyWhenDueAndRetriesWithoutAdvancingTheCheck() {
+        var request = MapCheckInRequest()
+        let due = start.addingTimeInterval(60)
+        func begin(_ offset: Double, checked: Date? = nil) -> Bool {
+            request.beginIfDue(now: due.addingTimeInterval(offset), intervalMinutes: 1,
+                               lastCheckedAt: checked, lastSavedAt: start)
+        }
+        func fix(_ offset: Double, accuracy: Double = 5) -> LocationFix {
+            LocationFix(latitude: 41, longitude: -87, accuracy: accuracy, altitude: nil,
+                        timestamp: due.addingTimeInterval(offset))
+        }
+        XCTAssertFalse(begin(-1))
+        XCTAssertNil(request.measurement(fix(-1), now: due))
+        XCTAssertTrue(begin(0))
+        XCTAssertNil(request.measurement(fix(-60), now: due))
+        XCTAssertNil(request.measurement(fix(0, accuracy: -1), now: due))
+        XCTAssertFalse(begin(2))
+        XCTAssertFalse(begin(29))
+        XCTAssertTrue(begin(30))
+        let checked = due.addingTimeInterval(31)
+        XCTAssertEqual(request.measurement(fix(31), now: checked)?.timestamp, checked)
+        // Even when the same-cell save is skipped, the next check waits a full minute.
+        XCTAssertFalse(begin(61, checked: checked))
+        XCTAssertTrue(begin(91, checked: checked))
+    }
+
+    func testMapRingShowsWaitingAndResumesAfterACheck() {
+        let due = CheckInTimerState(anchor: nil, intervalMinutes: 1, now: start)
+        XCTAssertEqual(due.mapCountdown(trackingEnabled: true, locationAuthorized: true).text, "GPS…")
+        XCTAssertEqual(due.mapCountdown(trackingEnabled: false, locationAuthorized: true).text, "Off")
+        XCTAssertEqual(due.mapCountdown(trackingEnabled: true, locationAuthorized: false).text, "No GPS")
+        let running = CheckInTimerState(anchor: start, intervalMinutes: 1, now: start)
+        XCTAssertEqual(running.mapCountdown(trackingEnabled: true, locationAuthorized: true).text, "1:00")
+    }
+
     func testDriveDeadlineDoesNotFireEarlyOrUseUnreliableFixes() throws {
         let due = try XCTUnwrap(LocationCheckInPolicy.deadline(anchor: start, intervalMinutes: 1))
         func fix(_ offset: Double, accuracy: Double = 5) -> LocationFix {
@@ -176,6 +211,24 @@ final class LocationCheckInPolicyTests: XCTestCase {
         XCTAssertEqual(joined.count, 1)
         XCTAssertEqual(fills.filter { $0.count == 2 }.count, 1)
         XCTAssertEqual(ring[0].east, ring[1].west)
+    }
+
+    @MainActor
+    func testCellPopupUsesOnlyMatchingCheckInsInMeasurementOrder() {
+        func entry(_ offset: Double, latitude: Double = 0.0001) -> JournalEntry {
+            let result = JournalEntry(type: .location, occurredAt: start.addingTimeInterval(offset))
+            result.latitude = latitude
+            result.longitude = -0.0001
+            return result
+        }
+        let first = entry(0)
+        let recent = entry(86400)
+        first.savedAt = recent.savedAt.addingTimeInterval(60)
+        let trip = entry(10)
+        trip.source = "trip"
+        let tapped = HeatCell(latitude: 0.0001, longitude: -0.0001)
+        let matches = tapped.checkIns(in: [first, entry(20, latitude: 0.0008), trip, recent])
+        XCTAssertEqual(matches.map(\.id), [recent.id, first.id])
     }
 
     @MainActor

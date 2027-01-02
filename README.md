@@ -44,7 +44,11 @@ Automatic checks keep running on the chosen interval, including while the phone 
 
 On the first launch of the updated iOS app, a one-time cleanup deletes old trip points and arrival/departure records, along with cached place coordinates that no remaining entry needs. Interval check-ins (including those triggered by significant changes), manual check-ins, and other journal entries are preserved. Failed cleanups retry on the next launch.
 
-On iOS, Always location access and background location updates support check-ins while the phone is locked. The interval is a minimum gap between automatic saves, not a guaranteed background timer: late or missing system readings can leave gaps. Returning to the foreground reasserts tracking. The map starts near the latest known location and requests a fresh foreground reading without saving an extra check-in. The countdown in the upper left works on both maps. Tap it to check in manually. Check-in status is in **Map settings**.
+On iOS, Always location access and background location updates support check-ins while the phone is locked. The interval sets a minimum gap between automatic saves. Late or missing system readings can leave gaps. Returning to the foreground reasserts tracking. The map starts near the latest known location and requests a fresh foreground reading without saving an extra check-in. The countdown in the upper left works on both maps. Tap it to check in manually. Check-in status is in **Map settings**.
+
+While the regular iPhone map is open, the countdown shows **GPS…** when a check is due and waiting for a location. If iOS hasn't sent an update, the map requests one and retries every 30 seconds until it gets a usable reading. A successful check restarts the countdown even if the same-cell rule skips the save.
+
+Tap a visited cell at street zoom to see the weekday, date and local time of each check-in, newest first. **Clear this cell** asks for confirmation before removing those entries from the journal. Cell popups are disabled in Drive mode.
 
 Live map fixes notify only the visible map. The saved grid is computed separately from live camera updates. Location lookups fetch the needed record instead of loading the full journal. Motion batches and Health step journal writes run in utility tasks with their own SwiftData contexts; unchanged step totals are left untouched. Automatic insight refreshes run only while Analyze is selected.
 

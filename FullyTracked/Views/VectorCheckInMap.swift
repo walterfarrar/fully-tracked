@@ -41,7 +41,7 @@ struct VectorCheckInMap: UIViewRepresentable {
     let editing: Bool
     let viewport: (MKCoordinateRegion, MapCamera, Double) -> Void
     let stopFollowing: () -> Void
-    let selectCell: (CLLocationCoordinate2D) -> Void
+    let selectCell: (CLLocationCoordinate2D, CGPoint) -> Void
     let beginDrag: () -> Void
     let endDrag: () -> Void
     let previewDrag: (DriveRouteHandle, CLLocationCoordinate2D) -> Void
@@ -521,7 +521,8 @@ struct VectorCheckInMap: UIViewRepresentable {
 
         @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
             guard let map = recognizer.view as? MLNMapView, drag == nil else { return }
-            input.selectCell(map.convert(recognizer.location(in: map), toCoordinateFrom: map))
+            let point = recognizer.location(in: map)
+            input.selectCell(map.convert(point, toCoordinateFrom: map), point)
         }
 
         @objc private func dragged(_ recognizer: UIPanGestureRecognizer) {

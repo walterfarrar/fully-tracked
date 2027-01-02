@@ -21,7 +21,6 @@ struct MapScreen: View {
 
 private struct LiveCheckInMap: View {
     @Environment(AppNavigation.self) private var navigation
-    @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var tracker: LocationTracker
     @ObservedObject private var liveLocation = LocationTracker.shared.liveMapLocation
@@ -34,8 +33,8 @@ private struct LiveCheckInMap: View {
     @State private var signalTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var cameraTimer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
     @State private var appliedToken: UUID?
-    @State private var cellToClear: HeatCell?
-    @State private var clearError = ""
+    @State private var selectedCell: HeatCell?
+    @State private var cellTap = CGRect.zero
     @StateObject private var privacy = PrivacyMapModel()
     @State private var showRoutes = false
     @State private var showSettings = false
@@ -63,24 +62,6 @@ private struct LiveCheckInMap: View {
     var body: some View {
         weatherMap
             .toolbarVisibility(navigation.driveMode ? .hidden : .visible, for: .tabBar)
-            .alert("Unable to clear check-ins", isPresented: Binding(
-                get: { !clearError.isEmpty }, set: { if !$0 { clearError = "" } }
-            )) { Button("OK", role: .cancel) {} } message: { Text(clearError) }
-            .confirmationDialog(
-                clearTitle,
-                isPresented: Binding(
-                    get: { cellToClear != nil },
-                    set: { if !$0 { cellToClear = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let cell = cellToClear {
-                    Button("Clear this cell", role: .destructive) { clear(cell) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("These check-ins are removed from the journal.")
-            }
             .sheet(isPresented: $showRoutes, onDismiss: fitActiveRoute) {
                 PrivacyRoutePanel(model: privacy, current: currentDrivePoint, go: startNavigation, focusDestination: true)
             }
@@ -98,12 +79,14 @@ private struct LiveCheckInMap: View {
                 rainScan = nil
                 speedProfile.weather = DriveWeather()
                 projectedCell = nil
+                selectedCell = nil
                 camera.stop()
                 navigation.driveMode = false; tracker.setMapVisible(false)
             }
             .onChange(of: navigation.driveMode) { _, enabled in
                 privacy.monitorCameras = enabled
                 if enabled {
+                    selectedCell = nil
                     follow = true; privacy.nearby(currentDrivePoint)
                     roadMonitor.setLookAheadSeconds(guidance.active ? nil : DriveFollowCamera.lookAheadSeconds)
                     followLatestLocation()
@@ -144,6 +127,9 @@ private struct LiveCheckInMap: View {
             }
             .onChange(of: navigation.mapFocus?.token) { _, _ in applyFocusIfNeeded() }
             .onReceive(signalTimer) { now in
+                if !navigation.driveMode, scenePhase == .active, navigation.screen == .map {
+                    tracker.refreshMapLocation(onlyIfDue: true)
+                }
                 if guidance.active, scenePhase == .active { guidance.checkSignal(now: now) }
                 if navigation.driveMode, scenePhase == .active {
                     roadMonitor.checkSignal(now: now)
@@ -247,6 +233,11 @@ private struct LiveCheckInMap: View {
         VStack(spacing: 8) {
             ZStack(alignment: .top) {
                 mapCanvas
+                    .popover(item: $selectedCell, attachmentAnchor: .rect(.rect(cellTap))) { cell in
+                        CheckInCellPopup(checkIns: cell.checkIns(in: entries))
+                            .presentationCompactAdaptation(.popover)
+                            .presentationBackground(Theme.surface)
+                    }
                 HStack(alignment: .top, spacing: 6) {
                     checkInRing
                     Spacer(minLength: 0)
@@ -287,8 +278,9 @@ private struct LiveCheckInMap: View {
             rainScan: showRain ? rainScan : nil,
             driveBarTop: destinationTop.map { $0 - driveMapTop },
             location: liveLocation.fix?.isRecordable() == true ? currentDrivePoint : nil,
-            accessibilityLabel: mapAccessLabel) { cell in
-                clearError = ""; cellToClear = cell
+            accessibilityLabel: mapAccessLabel) { cell, point in
+                cellTap = CGRect(origin: point, size: CGSize(width: 1, height: 1))
+                selectedCell = cell
             }
     }
 
@@ -377,7 +369,8 @@ private struct LiveCheckInMap: View {
             let anchor = tracker.checkInCadenceAnchor
             let interval = tracker.intervalMinutes
             let timer = CheckInTimerState(anchor: anchor, intervalMinutes: interval, now: now)
-            let countdown = timer.countdown
+            let countdown = navigation.driveMode ? timer.countdown :
+                timer.mapCountdown(trackingEnabled: tracker.trackingEnabled, locationAuthorized: tracker.locationAuthorized)
             let preview = projectedCheckIn(timer: timer, now: now)
             Button { tracker.checkInNow() } label: {
                 ZStack {
@@ -504,34 +497,6 @@ private struct LiveCheckInMap: View {
 
     private var mapAccessLabel: String {
         checkInCount == 1 ? "1 location check-in" : "\(checkInCount) location check-ins"
-    }
-
-    private var clearTitle: String {
-        guard let cell = cellToClear else { return "Clear this cell?" }
-        let count = grid.cells.first { $0.id == cell.id }?.count ?? 0
-        if count == 1 { return "Clear 1 check-in in this cell?" }
-        return "Clear \(count) check-ins in this cell?"
-    }
-
-    private func belongs(_ entry: JournalEntry, to cell: HeatCell) -> Bool {
-        guard entry.isLocationCheckIn,
-              let latitude = entry.latitude, let longitude = entry.longitude else { return false }
-        return cell.contains(latitude: latitude, longitude: longitude)
-    }
-
-    private func clear(_ cell: HeatCell) {
-        let matches = entries.filter { belongs($0, to: cell) }
-        guard !matches.isEmpty else { return }
-        for entry in matches {
-            context.delete(entry)
-        }
-        do {
-            try context.save()
-            tracker.reloadSavedCheckIn()
-            clearError = ""
-        } catch {
-            clearError = "The cell could not be cleared."
-        }
     }
 
     // A straight-down region fit hides the sides of nearby buildings.
@@ -693,6 +658,70 @@ private struct LiveCheckInMap: View {
     }
 }
 
+private struct CheckInCellPopup: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var context
+    @EnvironmentObject private var tracker: LocationTracker
+    @State private var confirmClear = false
+    @State private var clearFailed = false
+    let checkIns: [JournalEntry]
+
+    private var title: String {
+        checkIns.count == 1 ? "1 check-in" : "\(checkIns.count) check-ins"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(Theme.font(17, weight: .medium))
+                Spacer()
+                Button("Done") { dismiss() }.foregroundStyle(Theme.accent)
+            }
+            Divider().overlay(Theme.line)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(checkIns, id: \.id) { entry in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.occurredAt, format: .dateTime.weekday(.wide).month(.abbreviated).day().year())
+                            Text(entry.occurredAt, style: .time).foregroundStyle(Theme.accent)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(4, checkIns.count)) * 52)
+            .scrollBounceBehavior(.basedOnSize)
+            Divider().overlay(Theme.line)
+            Button("Clear this cell", role: .destructive) { confirmClear = true }
+                .foregroundStyle(Theme.danger)
+                .confirmationDialog("Clear \(title) in this cell?", isPresented: $confirmClear, titleVisibility: .visible) {
+                    Button("Clear this cell", role: .destructive, action: clear)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("These check-ins are removed from the journal.")
+                }
+        }
+        .font(Theme.font(16))
+        .foregroundStyle(Theme.ink)
+        .padding(16)
+        .frame(width: 280)
+        .alert("Unable to clear check-ins", isPresented: $clearFailed) {
+            Button("OK", role: .cancel) {}
+        }
+    }
+
+    private func clear() {
+        for entry in checkIns { context.delete(entry) }
+        do {
+            try context.save()
+            tracker.reloadSavedCheckIn()
+            dismiss()
+        } catch {
+            clearFailed = true
+        }
+    }
+}
+
 struct CheckInGrid {
     let id = UUID()
     let cells: [HeatCell]
@@ -756,6 +785,14 @@ struct HeatCell: Identifiable, Equatable {
     func contains(latitude: Double, longitude: Double) -> Bool {
         guard latitude >= -90, latitude <= 90, longitude >= -180, longitude <= 180 else { return false }
         return id == ID(latitude: latitude, longitude: longitude)
+    }
+
+    func checkIns(in entries: [JournalEntry]) -> [JournalEntry] {
+        entries.filter { entry in
+            guard entry.isLocationCheckIn,
+                  let latitude = entry.latitude, let longitude = entry.longitude else { return false }
+            return contains(latitude: latitude, longitude: longitude)
+        }.sorted { $0.occurredAt > $1.occurredAt }
     }
 
     static func make(from entries: [JournalEntry]) -> [HeatCell] {

@@ -84,7 +84,7 @@ struct CheckInMapCanvas: View {
     var driveBarTop: CGFloat?
     var location: DrivePoint?
     var accessibilityLabel: String
-    var selectCell: (HeatCell) -> Void
+    var selectCell: (HeatCell, CGPoint) -> Void
     @State private var window: CheckInCellWindow?
     @State private var mapFailed = false
     @State private var level = HeatLevel.cell
@@ -128,7 +128,7 @@ struct CheckInMapCanvas: View {
             editing: privacy.isDraggingRoute,
             viewport: updateViewport,
             stopFollowing: stopFollowing,
-            selectCell: selectCell,
+            selectCell: selectCell(at:point:),
             beginDrag: {
                 stopFollowing()
                 privacy.beginRouteDrag()
@@ -193,12 +193,12 @@ struct CheckInMapCanvas: View {
         if let region = viewport.region { privacy.updateCameraAim(in: region) }
     }
 
-    private func selectCell(at coordinate: CLLocationCoordinate2D) {
+    private func selectCell(at coordinate: CLLocationCoordinate2D, point: CGPoint) {
         guard level == .cell, !driveMode, navigationRoute == nil, !privacy.isDraggingRoute,
               let cell = window?.cells.first(where: {
                   $0.contains(latitude: coordinate.latitude, longitude: coordinate.longitude)
               }) else { return }
-        selectCell(cell)
+        selectCell(cell, point)
     }
 
     private func stopFollowing() {

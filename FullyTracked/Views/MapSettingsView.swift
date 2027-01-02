@@ -21,7 +21,7 @@ struct MapSettingsView: View {
                 Section("Check-ins") {
                     Text(tracker.statusLine).font(.footnote)
                     if !tracker.lastEvent.isEmpty { Text(tracker.lastEvent).font(.footnote) }
-                    Text("Tap the countdown to check in now. Tap a cell at street zoom to review or clear it. Darker counties and states have more check-ins.").font(.footnote)
+                    Text("Tap the countdown to check in now. On the regular map, GPS… means a check is waiting for a location. Tap a cell at street zoom to see check-in dates and times or clear the cell. Darker counties and states have more check-ins.").font(.footnote)
                 }
                 weatherSettings
                 Section("Driving") {
